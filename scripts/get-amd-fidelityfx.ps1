@@ -11,8 +11,7 @@ $sdk = if ($To) { $To } else { Join-Path (Resolve-Path (Join-Path $PSScriptRoot 
 $bin = Join-Path $sdk 'FidelityFX\bin'
 $files = @(
     @{ Remote = "Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"; Local = "amd_fidelityfx_loader_dx12.dll"; Optional = $false },
-    @{ Remote = "Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll"; Local = "amd_fidelityfx_framegeneration_dx12.dll"; Optional = $false },
-    @{ Remote = "Kits/FidelityFX/LICENSE.txt"; Local = "LICENSE.txt"; Optional = $true }
+    @{ Remote = "Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll"; Local = "amd_fidelityfx_framegeneration_dx12.dll"; Optional = $false }
 )
 
 function Get-File([string]$Url, [string]$ToPath) {

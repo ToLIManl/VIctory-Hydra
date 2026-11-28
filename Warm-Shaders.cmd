@@ -6,13 +6,17 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=6"
+if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=4031"
+if not defined VICTORY_LDS_ANALYZE set "VICTORY_LDS_ANALYZE=1"
+if not defined VICTORY_LDS_WRITE_ONLY_OK set "VICTORY_LDS_WRITE_ONLY_OK=1"
+if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
 set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
-  echo Build the runtime first: cargo build --release --locked -p victory 1>&2
+  echo Build the runtime first: .\Setup-VIctory.cmd  ^(or: cargo build --release --locked -p victory^) 1>&2
   exit /b 2
 )
 
@@ -25,15 +29,16 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 )
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
-  echo Without it, D3D12 fails with 0x887E0003. See README.md ^(Requirements ^& Dependencies^). 1>&2
+  echo Run .\Get-Agility-SDK.cmd or .\Setup-VIctory.cmd to download it automatically. 1>&2
   exit /b 2
 )
 
 echo ============================================================================
-echo VIctory-Hydra Offline Shader ^& Pipeline Pre-Compiler
-echo Cache dir: %VICTORY_CACHE_DIR%
-echo Workers  : %VICTORY_PIPELINE_WORKERS% processes (resume-safe)
+echo VIctory-Hydra Offline Shader ^& Pipeline Pre-Compiler ^(Stage 14^)
+echo Cache dir : %VICTORY_CACHE_DIR%
+echo Shader opt: %VICTORY_SHADER_OPT% ^(LDS_ANALYZE=%VICTORY_LDS_ANALYZE%^)
+echo Jobs      : %VICTORY_PIPELINE_WORKERS% processes ^(resume-safe^)
 echo ============================================================================
 
-"%runner%" warm --used --workers %VICTORY_PIPELINE_WORKERS% %*
+"%runner%" warm --used --jobs %VICTORY_PIPELINE_WORKERS% %*
 exit /b %errorlevel%

@@ -28,7 +28,7 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 )
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
-  echo Without it, D3D12 fails with 0x887E0003. See README.md ^(Requirements ^& Dependencies^). 1>&2
+  echo Run .\Setup-VIctory.cmd or .\Get-Agility-SDK.cmd to download it automatically. 1>&2
   exit /b 2
 )
 
@@ -36,6 +36,16 @@ set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_ENHANCED_BARRIERS=1"
+set "VICTORY_VRS=soft"
+set "VICTORY_SHADER_OPT=4031"
+set "VICTORY_LDS_ANALYZE=1"
+set "VICTORY_LDS_WRITE_ONLY_OK=1"
+if not defined VICTORY_LOW_SHADOWS set "VICTORY_LOW_SHADOWS=1024"
+if not defined VICTORY_LOW_VOLUMETRIC set "VICTORY_LOW_VOLUMETRIC=1"
+if not defined VICTORY_LOD_SCALE set "VICTORY_LOD_SCALE=0.35"
+if not defined VICTORY_SMALL_CULL set "VICTORY_SMALL_CULL=2.5"
+if not defined VICTORY_VEHICLE_LOD_BIAS set "VICTORY_VEHICLE_LOD_BIAS=0.5"
 set "VICTORY_RELAY=2"
 set "VICTORY_WIDE_BACK=1"
 set "VICTORY_CARD_REHASH_RUNS=1"
@@ -58,7 +68,7 @@ set "VICTORY_LEVELS_ON_DEMAND=1"
 set "VICTORY_CARD_BUFFERS_MIN_KB=4096"
 set "VICTORY_CARD_BUFFERS_MB=256"
 set "VICTORY_D3D12_BACKGROUND=0"
-if not defined VICTORY_AUTO_A set "VICTORY_AUTO_A=90"
+if not defined VICTORY_AUTO_A set "VICTORY_AUTO_A=300"
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute %*

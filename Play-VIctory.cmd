@@ -34,7 +34,7 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 )
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
-  echo Without it, D3D12 fails with 0x887E0003. See README.md ^(Requirements ^& Dependencies^). 1>&2
+  echo Run .\Setup-VIctory.cmd or .\Get-Agility-SDK.cmd to download it automatically. 1>&2
   exit /b 2
 )
 
@@ -47,7 +47,7 @@ if not defined VICTORY_PORT_DESCRIPTORS set "VICTORY_PORT_DESCRIPTORS=1"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 if not defined VICTORY_PORT_GUARD set "VICTORY_PORT_GUARD=1"
 if not defined VICTORY_PORT_JOURNAL set "VICTORY_PORT_JOURNAL=1"
-if not defined VICTORY_AUTO_A set "VICTORY_AUTO_A=90"
+if not defined VICTORY_AUTO_A set "VICTORY_AUTO_A=300"
 if not defined VICTORY_UP_QUEUE set "VICTORY_UP_QUEUE=1"
 if not defined VICTORY_JOIN_BARRIERS set "VICTORY_JOIN_BARRIERS=1"
 if not defined VICTORY_READBACK_POOL set "VICTORY_READBACK_POOL=1"
@@ -55,7 +55,7 @@ if not defined VICTORY_TEXBACK_ASYNC set "VICTORY_TEXBACK_ASYNC=1"
 if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_LIBRARY_SAVE_S set "VICTORY_LIBRARY_SAVE_S=120"
 
-:: Lighting, Reflection & Texture Stability (Directional SH GI + Specular Reflections + Crisp Textures)
+:: Lighting, Reflection, Texture Stability & Stage 11-14 Optimizations
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
 if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1"
 if not defined VICTORY_AMBIENT_SPECULAR_ALPHA set "VICTORY_AMBIENT_SPECULAR_ALPHA=0"
@@ -70,8 +70,18 @@ if not defined VICTORY_TEXTURE_BACK_MODES set "VICTORY_TEXTURE_BACK_MODES=0"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_GPU_DETILE set "VICTORY_GPU_DETILE=1"
 if not defined VICTORY_CARD_TOUCHED set "VICTORY_CARD_TOUCHED=1"
-if not defined VICTORY_CARD_COMPARE_EVERY set "VICTORY_CARD_COMPARE_EVERY=0"
-if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=191"
+if not defined VICTORY_ENHANCED_BARRIERS set "VICTORY_ENHANCED_BARRIERS=1"
+if not defined VICTORY_VRS set "VICTORY_VRS=soft"
+if not defined VICTORY_CARD_COMPARE_EVERY set "VICTORY_CARD_COMPARE_EVERY=8"
+if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=4031"
+if not defined VICTORY_LDS_ANALYZE set "VICTORY_LDS_ANALYZE=1"
+if not defined VICTORY_LDS_WRITE_ONLY_OK set "VICTORY_LDS_WRITE_ONLY_OK=1"
+:: Stage 12-14 imperceptible-quality RAGE 9 GPU tuning (also live/restart-toggleable in F1 menu)
+if not defined VICTORY_LOW_SHADOWS set "VICTORY_LOW_SHADOWS=1280"
+if not defined VICTORY_LOW_VOLUMETRIC set "VICTORY_LOW_VOLUMETRIC=1"
+if not defined VICTORY_LOD_SCALE set "VICTORY_LOD_SCALE=0.35"
+if not defined VICTORY_SMALL_CULL set "VICTORY_SMALL_CULL=2.5"
+if not defined VICTORY_VEHICLE_LOD_BIAS set "VICTORY_VEHICLE_LOD_BIAS=0.5"
 if exist "%~dp0mods" if not defined VICTORY_MODS_DIR set "VICTORY_MODS_DIR=%~dp0mods"
 
 :: Multithreaded Submission & Memory Residency
@@ -174,8 +184,8 @@ if not defined VICTORY_STREAMLINE_DIR (
 )
 if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
   if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
-  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=quality"
-  if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=k"
+  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=balanced"
+  if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=e"
 )
 if not defined VICTORY_FIDELITYFX_DIR (
   if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
