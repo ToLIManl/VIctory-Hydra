@@ -31,16 +31,16 @@
   <!-- 4 карточки статистики справа -->
   <g transform="translate(476, 36)">
     <rect x="0" y="0" width="106" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="12" y="30" class="sans" font-size="16.5" font-weight="700" fill="#f1f3f9">18.3 FPS</text>
+    <text x="12" y="30" class="sans" font-size="16.5" font-weight="700" fill="#f1f3f9">21.7 FPS</text>
     <text x="12" y="50" class="sans" font-size="11" fill="#8b92a6">1080p База (FG off)</text>
 
     <rect x="114" y="0" width="106" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="126" y="30" class="sans" font-size="16.5" font-weight="700" fill="#ff9f43">36–40 FPS</text>
+    <text x="126" y="30" class="sans" font-size="16.5" font-weight="700" fill="#ff9f43">43–48 FPS</text>
     <text x="126" y="50" class="sans" font-size="11" fill="#8b92a6">FSR 3 FG 2x</text>
 
     <rect x="228" y="0" width="106" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="240" y="30" class="sans" font-size="16.5" font-weight="700" fill="#00d2ff">-34% Draws</text>
-    <text x="240" y="50" class="sans" font-size="11" fill="#8b92a6">p99 69.3 мс</text>
+    <text x="240" y="30" class="sans" font-size="16.5" font-weight="700" fill="#00d2ff">-42% Draws</text>
+    <text x="240" y="50" class="sans" font-size="11" fill="#8b92a6">p99 59.3 мс</text>
 
     <rect x="342" y="0" width="110" height="68" rx="10" fill="#151824" stroke="#23283c"/>
     <text x="354" y="30" class="sans" font-size="16.5" font-weight="700" fill="#f1f3f9">Stage 14</text>

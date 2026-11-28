@@ -27,7 +27,7 @@
 
 **VIctory-Hydra** is a community-driven unification branch built on top of `cool_fox` / `VIctory`. Instead of leaving breakthroughs scattered across incompatible forks, every major optimization, D3D12 fix, and DXIL compiler pass is adapted cleanly and **A/B benchmarked on real NVIDIA RTX & 6-core CPU hardware** — keeping what genuinely improves frame time, stability, or visual fidelity, and dropping or fixing what regresses.
 
-> **Early / Experimental Status — Not Ready for Full Playthroughs Yet:** Reaching **18.2–18.3 base FPS (36–40 FPS with FSR 3 Frame Generation 2x)** at `1080p` on an RTX 3060 + Ryzen 5 5600X (`p99 = 69.3 ms`, `-34.3%` draw calls) is a major milestone, **but this port is still experimental and under active development**. Heavy open-world texture streaming can still drop FPS temporarily, turning quickly causes hitches, and minor visual artifacts remain.
+> **Early / Experimental Status — Not Ready for Full Playthroughs Yet:** Reaching **21.7–22.8 base FPS (`43–48+ FPS` with FSR 3 Frame Generation 2x)** at `1080p` on an RTX 3060 + Ryzen 5 5600X (`p99 = 59.3 ms`, `-41.8%` draw calls) is a major milestone, **but this port is still experimental and under active development**. Heavy open-world texture streaming can still drop FPS temporarily, turning quickly causes hitches, and minor visual artifacts remain.
 
 > **Legal & Asset Policy Notice:** This repository contains **zero** copyrighted game code, binaries, textures, shaders, audio, or screenshots. Every runtime file is supplied locally by the user from their own legal dump, enforced automatically by `cargo xtask policy` and `.githooks/pre-commit`. See [docs/asset-policy.md](docs/asset-policy.md).
 
@@ -45,16 +45,16 @@ Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080
   - Native D3D12 **Enhanced Barriers** (`VICTORY_ENHANCED_BARRIERS=1`), host **Variable Rate Shading Tier 2** (`VICTORY_VRS=soft`), tiled LDS **Ambient SH GI** (`0.21–0.24 ms`), BVH-bin zero-work skip, and per-pass hardware timestamp profiler (`VICTORY_GPU_PASS_PROF=60`).
   - **NVIDIA DLSS Super Resolution (`Balanced` + Preset `E` CNN)** + **AMD FSR 3 Frame Generation 2x** (HUD-less, works on RTX 20/30/40/50 & AMD/Intel), **Batched GPU Compute Detiler** (`VICTORY_GPU_DETILE=1`), **Lean Compares** (`VICTORY_CARD_COMPARE_EVERY=8`), `VICTORY_MODS_DIR`, `VICTORY_LOAD_DLLS`, and **Hydra Control** (`\\.\pipe\victory_hydra` + `tools/hydra_ctl.py`).
 
-### Measured Progression (`Stage 12 → Stage 14`, RTX 3060 12 GB + Ryzen 5 5600X, 1080p FG OFF)
+### Measured Progression (`Stage 12 → Stage 14 Max-FPS`, RTX 3060 12 GB + Ryzen 5 5600X, 1080p FG OFF)
 
-| Metric | Stage 12 (`--release`) | Stage 13 (`--release`) | **Stage 14 (`--release`)** |
+| Metric | Stage 12 (`--release`) | Stage 13 (`--release`) | **Stage 14 Max-FPS (`--release`)** |
 | :--- | :---: | :---: | :---: |
-| **Median Base FPS (1080p, FG OFF)** | `16.21 FPS` | `17.41 FPS` | **`18.20 FPS`** (`+12.3%`) |
-| **Mean Base FPS (1080p, FG OFF)** | `15.52 FPS` | `17.49 FPS` | **`18.34 FPS`** (`+18.2%`) |
-| **Mean Frame Time** | `64.4 ms` | `57.2 ms` | **`54.5 ms`** (`-9.9 ms`) |
-| **99th Percentile (`p99_ms`)** | `110.8 ms` | `75.3 ms` | **`69.3 ms`** (`-41.5 ms`) |
-| **Average World Draw Calls / Frame** | `3,409` | `4,069` | **`2,674`** (`-34.3%`) |
-| **1080p Output FPS w/ FSR 3 FG 2x** | `~32 FPS` | `~35 FPS` | **`~36–40 FPS`** |
+| **Median Base FPS (1080p, FG OFF)** | `16.21 FPS` | `17.41 FPS` | **`21.67 FPS`** (peak `22.8 FPS`, `+33.7%`) |
+| **Mean Base FPS (1080p, FG OFF)** | `15.52 FPS` | `17.49 FPS` | **`21.54 FPS`** (`+38.8%`) |
+| **Mean Frame Time** | `64.4 ms` | `57.2 ms` | **`46.4 ms`** (`-18.0 ms`) |
+| **99th Percentile (`p99_ms`)** | `110.8 ms` | `75.3 ms` | **`59.3 ms`** (`-51.5 ms`) |
+| **Average World Draw Calls / Frame** | `3,409` | `4,069` | **`2,369`** (`-41.8%` vs S13) |
+| **1080p Output FPS w/ FSR 3 FG 2x** | `~32 FPS` | `~35 FPS` | **`~43–48 FPS`** |
 
 ---
 
