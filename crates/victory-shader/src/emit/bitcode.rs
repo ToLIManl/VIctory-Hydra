@@ -549,6 +549,200 @@ impl Module {
         self.named.push((name.into(), nodes));
     }
 
+    /// Constant `u32` value of `v` if `v` is an integer constant or a small
+    /// constant-folded expression (e.g. `and(Const(3), Const(31))` before `FOLD`).
+    pub(crate) fn known_u32(&self, v: V) -> Option<u32> {
+        self.known_u32_depth(v, 4)
+    }
+
+    fn known_u32_depth(&self, v: V, depth: u8) -> Option<u32> {
+        match v {
+            V::Const(c) => match self.consts.get(c as usize)?.1 {
+                Const::Int(x) => Some(x as u32),
+                _ => None,
+            },
+            V::Inst(i) if depth > 0 => match &self.insts.get(i as usize)?.op {
+                Op::Bin(op, a, b) => {
+                    let x = self.known_u32_depth(*a, depth - 1)?;
+                    let y = self.known_u32_depth(*b, depth - 1)?;
+                    Some(match op {
+                        Bin::Add => x.wrapping_add(y),
+                        Bin::Sub => x.wrapping_sub(y),
+                        Bin::Mul => x.wrapping_mul(y),
+                        Bin::And => x & y,
+                        Bin::Or => x | y,
+                        Bin::Xor => x ^ y,
+                        Bin::Shl => x.wrapping_shl(y & 31),
+                        Bin::LShr => x.wrapping_shr(y & 31),
+                        _ => return None,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Sound upper bound on the unsigned 32-bit value of `v` (bounded recursion).
+    pub(crate) fn known_u32_max(&self, v: V, depth: u8) -> Option<u32> {
+        if let Some(c) = self.known_u32(v) {
+            return Some(c);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let V::Inst(i) = v else {
+            return None;
+        };
+        match &self.insts.get(i as usize)?.op {
+            Op::Call(f, args) => match self.funcs.get(*f as usize)?.name.as_str() {
+                // D3D12 guarantees thread-group size <= 1024 (indices 0..=1023).
+                "dx.op.threadIdInGroup.i32" | "dx.op.flattenedThreadIdInGroup.i32" => Some(1023),
+                "dx.op.binary.i32" if args.len() == 3 && self.known_u32(args[0]) == Some(40) => {
+                    // UMin(a, b)
+                    match (
+                        self.known_u32_max(args[1], depth - 1),
+                        self.known_u32_max(args[2], depth - 1),
+                    ) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    }
+                }
+                _ => None,
+            },
+            Op::Bin(Bin::And, a, b) => match (
+                self.known_u32_max(*a, depth - 1),
+                self.known_u32_max(*b, depth - 1),
+            ) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+            Op::Bin(Bin::LShr, a, b) => {
+                let k = self.known_u32(*b)?;
+                if k >= 32 {
+                    return Some(0);
+                }
+                let x = self.known_u32_max(*a, depth - 1).unwrap_or(u32::MAX);
+                Some(x >> k)
+            }
+            Op::Bin(Bin::Add, a, b) | Op::Bin(Bin::Or, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                x.checked_add(y)
+            }
+            Op::Bin(Bin::Shl, a, b) => {
+                let k = self.known_u32(*b)?;
+                if k >= 32 {
+                    return Some(0);
+                }
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let shifted = (u64::from(x)) << k;
+                u32::try_from(shifted).ok()
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                x.checked_mul(y)
+            }
+            Op::Select(_, a, b) => {
+                let x = self.known_u32_max(*a, depth - 1)?;
+                let y = self.known_u32_max(*b, depth - 1)?;
+                Some(x.max(y))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `Some(stride)` (multiple of 4, `8..=256`) when `v` is proven to
+    /// satisfy `v % stride == 0` AND `(v + off) % stride == off % stride` for
+    /// every valid LDS byte offset `off <= 65535` (taking 32-bit wrap-around
+    /// into account: power-of-two strides never wrap mod `stride`; non-power-of-two
+    /// strides additionally require a proven no-wrap upper bound on `v`).
+    pub(crate) fn known_u32_stride(&self, v: V) -> Option<u32> {
+        let V::Inst(i) = v else {
+            return None;
+        };
+        let valid_stride = |s: u32, max_v: Option<u32>| -> Option<u32> {
+            if !(8..=256).contains(&s) || !s.is_multiple_of(4) {
+                return None;
+            }
+            if s.is_power_of_two() {
+                return Some(s);
+            }
+            let max_v = max_v?;
+            if u64::from(max_v) + 65536 <= u64::from(u32::MAX) {
+                Some(s)
+            } else {
+                None
+            }
+        };
+        match &self.insts.get(i as usize)?.op {
+            Op::Bin(Bin::Shl, _, b) => {
+                let k = self.known_u32(*b)?;
+                if (3..=8).contains(&k) {
+                    Some(1u32 << k)
+                } else {
+                    None
+                }
+            }
+            Op::Bin(Bin::Mul, a, b) => {
+                let (base, c) = if let Some(c) = self.known_u32(*b) {
+                    (*a, c)
+                } else {
+                    (*b, self.known_u32(*a)?)
+                };
+                if !(8..=256).contains(&c) || !c.is_multiple_of(4) {
+                    return None;
+                }
+                if c.is_power_of_two() {
+                    return Some(c);
+                }
+                let ub = self.known_u32_max(base, 10)?;
+                let max_v = ub.checked_mul(c)?;
+                valid_stride(c, Some(max_v))
+            }
+            Op::Bin(Bin::Add, a, b) => {
+                // Pattern 1: `(x << k1) + (x << k2)` (e.g. `x*8 + x*4 = x*12`).
+                if let (V::Inst(ia), V::Inst(ib)) = (*a, *b)
+                    && let (
+                        Op::Bin(Bin::Shl, xa, ka),
+                        Op::Bin(Bin::Shl, xb, kb),
+                    ) = (&self.insts[ia as usize].op, &self.insts[ib as usize].op)
+                    && xa == xb
+                    && let (Some(ka), Some(kb)) = (self.known_u32(*ka), self.known_u32(*kb))
+                    && ka <= 7
+                    && kb <= 7
+                    && ka != kb
+                {
+                    let s = (1u32 << ka) + (1u32 << kb);
+                    let ub = self.known_u32_max(*xa, 10)?;
+                    let max_v = ub.checked_mul(s)?;
+                    if let Some(res) = valid_stride(s, Some(max_v)) {
+                        return Some(res);
+                    }
+                }
+                // Pattern 2: `strided_base + c` where `c % s == 0`.
+                let (base, c) = if let Some(c) = self.known_u32(*b) {
+                    (*a, c)
+                } else {
+                    (*b, self.known_u32(*a)?)
+                };
+                let s = self.known_u32_stride(base)?;
+                if !c.is_multiple_of(s) {
+                    return None;
+                }
+                if s.is_power_of_two() {
+                    return Some(s);
+                }
+                let max_v = self.known_u32_max(v, 10)?;
+                valid_stride(s, Some(max_v))
+            }
+            _ => None,
+        }
+    }
+
     /// The module as bitcode.
     /// Which instructions are written: every body instruction, the branch
     /// conditions, and whatever they read, transitively (a phi nothing reads

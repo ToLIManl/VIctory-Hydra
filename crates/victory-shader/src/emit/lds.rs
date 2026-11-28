@@ -28,6 +28,187 @@ use crate::native::ComputeIo;
 use crate::resource::{Address, CODE, MEMORY, Resources, inline};
 use crate::structure::{Atom, LaneExit, Structured};
 
+use super::bitcode::{Module, V};
+
+/// Intra-block `split_lds` barrier elision phase (active only under `opt::BARRIERS`).
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SplitLdsPhase {
+    #[default]
+    Unknown,
+    /// Immediately after a group-syncing `s_barrier` (with no intervening LDS op).
+    Synced,
+    /// After a `split_lds` meeting + `ds_read*` with no intervening LDS write/atomic.
+    Reading,
+    /// After one or more writes / non-returning 32-bit atomics to known constant
+    /// dword slots `< 128` (each bit `k` marks dword `k` touched since the last
+    /// meeting barrier). Subsequent writes / non-returning atomics to strictly
+    /// disjoint constant dword slots cannot alias across any lanes or waves.
+    DisjointConst { mask: u128 },
+    /// After one or more writes / non-returning 32-bit atomics using the same
+    /// SSA base address `addr` proven to satisfy `addr % stride == 0` without
+    /// wrap-around (`stride` a multiple of 4 in `8..=256`). Bit `k` marks dword
+    /// residue `k = (off % stride) / 4` touched since the last meeting barrier.
+    DisjointStride {
+        addr: Value,
+        stride: u32,
+        mask: u64,
+    },
+}
+
+fn split_lds_write_ranges(name: &str, offset0: u8, offset1: u8) -> Option<[(u32, u32); 2]> {
+    let off = u32::from(offset0) | (u32::from(offset1) << 8);
+    if let Some(rest) = name.strip_prefix("ds_write") {
+        let w = match name.rsplit('_').next() {
+            Some("b64") => 2,
+            Some("b96") => 3,
+            Some("b128") => 4,
+            Some("b32") => 1,
+            _ => return None,
+        };
+        if rest.starts_with('2') {
+            let scale = 4 * w * if name.contains("st64") { 64 } else { 1 };
+            return Some([
+                (u32::from(offset0) * scale, w),
+                (u32::from(offset1) * scale, w),
+            ]);
+        }
+        if matches!(rest, "_b32" | "_b64" | "_b96" | "_b128") {
+            return Some([(off, w), (0, 0)]);
+        }
+        return None;
+    }
+    if matches!(
+        name,
+        "ds_add_u32"
+            | "ds_sub_u32"
+            | "ds_and_b32"
+            | "ds_or_b32"
+            | "ds_xor_b32"
+            | "ds_min_i32"
+            | "ds_max_i32"
+            | "ds_min_u32"
+            | "ds_max_u32"
+            | "ds_min_f32"
+            | "ds_max_f32"
+            | "ds_wrxchg_b32"
+            | "ds_cmpst_b32"
+    ) {
+        return Some([(off, 1), (0, 0)]);
+    }
+    None
+}
+
+/// Decides whether a `split_lds` meeting barrier before `inst` can be elided
+/// under `opt::BARRIERS`, returning `(skip_barrier, next_phase)`.
+pub(super) fn split_lds_step(
+    phase: SplitLdsPhase,
+    inst: &Inst,
+    opt_barriers: bool,
+    looped: bool,
+    m: &Module,
+    addr_v: Option<(Value, V)>,
+) -> (bool, SplitLdsPhase) {
+    if !opt_barriers || looped {
+        return (false, SplitLdsPhase::Unknown);
+    }
+    let name = inst.name();
+    if name.starts_with("ds_read") {
+        let skip = phase == SplitLdsPhase::Synced || phase == SplitLdsPhase::Reading;
+        return (skip, SplitLdsPhase::Reading);
+    }
+    let write_key = if let Fields::Ds {
+        offset0,
+        offset1,
+        gds: false,
+        ..
+    } = inst.fields
+        && let Some(ranges) = split_lds_write_ranges(name, offset0, offset1)
+        && let Some((addr_val, v)) = addr_v
+    {
+        if let Some(base) = m.known_u32(v) {
+            let mut mask = 0u128;
+            let mut ok = true;
+            for (off, w) in ranges {
+                for k in 0..w {
+                    match base.checked_add(off).and_then(|b| b.checked_add(4 * k)) {
+                        Some(byte) if byte.is_multiple_of(4) && (byte / 4) < 128 => {
+                            mask |= 1u128 << (byte / 4);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            (ok && mask != 0).then_some(SplitLdsPhase::DisjointConst { mask })
+        } else if let Some(stride) = m.known_u32_stride(v) {
+            let mut mask = 0u64;
+            let mut ok = true;
+            for (off, w) in ranges {
+                for k in 0..w {
+                    match off.checked_add(4 * k) {
+                        Some(byte) if byte.is_multiple_of(4) && ((byte % stride) / 4) < 64 => {
+                            mask |= 1u64 << ((byte % stride) / 4);
+                        }
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            (ok && mask != 0).then_some(SplitLdsPhase::DisjointStride {
+                addr: addr_val,
+                stride,
+                mask,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(key) = write_key {
+        match (phase, key) {
+            (SplitLdsPhase::Synced, k) => (true, k),
+            (
+                SplitLdsPhase::DisjointConst { mask: prev },
+                SplitLdsPhase::DisjointConst { mask: cur },
+            ) if (prev & cur) == 0 => (true, SplitLdsPhase::DisjointConst { mask: prev | cur }),
+            (
+                SplitLdsPhase::DisjointStride {
+                    addr: pa,
+                    stride: ps,
+                    mask: pm,
+                },
+                SplitLdsPhase::DisjointStride {
+                    addr: ca,
+                    stride: cs,
+                    mask: cm,
+                },
+            ) if pa == ca && ps == cs && (pm & cm) == 0 => (
+                true,
+                SplitLdsPhase::DisjointStride {
+                    addr: ca,
+                    stride: cs,
+                    mask: pm | cm,
+                },
+            ),
+            (_, k) => (false, k),
+        }
+    } else {
+        (phase == SplitLdsPhase::Synced, SplitLdsPhase::Unknown)
+    }
+}
+
 /// Upper bound (1 MiB) on symbolic byte offsets and per-group lane footprints so 32-bit
 /// address addition cannot wrap modulo 2^32.
 const MAX_OFFSET: u64 = 1 << 20;

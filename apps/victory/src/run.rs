@@ -257,6 +257,15 @@ fn apply_menu_settings() {
         if std::env::var_os("VICTORY_LOW_VOLUMETRIC").is_none() {
             std::env::set_var("VICTORY_LOW_VOLUMETRIC", "0");
         }
+        if std::env::var_os("VICTORY_LOD_SCALE").is_none() {
+            std::env::set_var("VICTORY_LOD_SCALE", "0");
+        }
+        if std::env::var_os("VICTORY_SMALL_CULL").is_none() {
+            std::env::set_var("VICTORY_SMALL_CULL", "0");
+        }
+        if std::env::var_os("VICTORY_VEHICLE_LOD_BIAS").is_none() {
+            std::env::set_var("VICTORY_VEHICLE_LOD_BIAS", "0");
+        }
     }
 }
 

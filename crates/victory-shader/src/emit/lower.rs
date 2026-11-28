@@ -353,16 +353,7 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
-/// Intra-block `split_lds` barrier elision phase (active only under `opt::BARRIERS`).
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum SplitLdsPhase {
-    #[default]
-    Unknown,
-    /// Immediately after a group-syncing `s_barrier` (with no intervening LDS op).
-    Synced,
-    /// After a `split_lds` meeting + `ds_read*` with no intervening LDS write/atomic.
-    Reading,
-}
+use super::lds::{SplitLdsPhase, split_lds_step};
 
 struct Lower<'a> {
     s: Shader,
@@ -6163,23 +6154,33 @@ impl<'a> Lower<'a> {
             // half wrote is visible, and what it still reads is not overwritten (not in a loop
             // the host waves take each on its own: there a fence, no wait)
             let looped = self.lds_looped.contains(&(b, i));
-            let is_read = name.starts_with("ds_read");
             let opt_barriers = super::shader_opt() & super::bitcode::opt::BARRIERS != 0;
-            let skip = opt_barriers
-                && !looped
-                && (self.split_lds_phase == SplitLdsPhase::Synced
-                    || (is_read && self.split_lds_phase == SplitLdsPhase::Reading));
+            let addr_v = if let Fields::Ds {
+                addr: Some(Operand::Vector { reg, .. }),
+                ..
+            } = inst.fields
+                && let Some(addr_val) = inst.read(Reg::V(reg))
+                && let Some(&Val::I32(v)) = self.vals.get(&addr_val)
+            {
+                Some((addr_val, v))
+            } else {
+                None
+            };
+            let (skip, next_phase) = split_lds_step(
+                self.split_lds_phase,
+                inst,
+                opt_barriers,
+                looped,
+                &self.s.m,
+                addr_v,
+            );
             if !skip {
                 let mode = if looped { 8 } else { meeting_mode() };
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
                 self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
             }
-            self.split_lds_phase = if !looped && is_read {
-                SplitLdsPhase::Reading
-            } else {
-                SplitLdsPhase::Unknown
-            };
+            self.split_lds_phase = next_phase;
         } else if matches!(
             inst.fields,
             Fields::Buffer { .. }

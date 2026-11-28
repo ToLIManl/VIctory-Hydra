@@ -7095,6 +7095,259 @@ mod tests {
                 }
             }
 
+            // Stage 14: disjoint strided writes & disjoint constant-slot writes/atomics.
+            let lower_split_lds_256 = |body: &[u32], passes: u32| -> HostShader {
+                let mut words = vec![
+                    0xBE85_0380, // s_mov_b32 s5, 0
+                    0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+                    125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+                ];
+                words.extend_from_slice(body);
+                words.push(0xBF81_0000); // s_endpgm
+                let native = NativeProgram {
+                    stage: HwStage::Cs,
+                    wave64: true,
+                    vgprs: 16,
+                    layout: vec![
+                        RootParam {
+                            root: RootType::Constants,
+                            table_offset_dwords: 0,
+                            sgprs: 4,
+                            base_register: 0,
+                            user_data: 0,
+                            slot: 0,
+                        },
+                        RootParam {
+                            root: RootType::Table,
+                            table_offset_dwords: 0,
+                            sgprs: 1,
+                            base_register: 0,
+                            user_data: 4,
+                            slot: 1,
+                        },
+                    ],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav,
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        lower_bound: 0,
+                        stride: 0,
+                        dwords: 4,
+                        user_data: 4,
+                        slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: (5 << 1) | (2 << 15), // 5 user SGPRs + 256 dwords LDS
+                        threads: [64, 1, 1],
+                    }),
+                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                };
+                let lowered = with_shader_opt(passes, || {
+                    let p =
+                        ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                    let st = structure::structure(&p).expect("structure");
+                    let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                        .expect("resource::track");
+                    let io = io::raise(&p, &native).expect("io::raise");
+                    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+                    let res_lower = lower::lower(&lower::Parts {
+                        native: &native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    });
+                    lower::TEST_HOST_WAVE.set(was);
+                    res_lower.expect("lower split_lds Wave32 (256dw)")
+                });
+                assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds");
+                let shader = HostShader {
+                    stage: HwStage::Cs,
+                    dxil: lowered.dxil,
+                    user_data: lowered.user_data,
+                    samplers: lowered.samplers,
+                    static_samplers: Vec::new(),
+                    root_cbvs: lowered.root_cbvs,
+                    root_srvs: lowered.root_srvs,
+                    root_uavs: lowered.root_uavs,
+                    root_indexed_views: Vec::new(),
+                };
+                validate_dxil(&shader.dxil);
+                shader
+            };
+
+            // 1) Disjoint stride-12 writes: `v2 = (t<<3)+(t<<2) = t*12`, write +8 then write2 +0/+4.
+            //    Read back from `(t^32)*12 + {0, 4, 8}`.
+            let disjoint_stride12: [u32; 25] = [
+                0x3404_0083, // v2 = t << 3
+                0x3406_0082, // v3 = t << 2
+                0x4A04_0702, // v2 = v2 + v3 (= t * 12)
+                0x3A0E_00A0, // v7 = t ^ 32
+                0x3410_0E83, // v8 = (t ^ 32) << 3
+                0x3412_0E82, // v9 = (t ^ 32) << 2
+                0x4A10_1308, // v8 = v8 + v9 (= (t ^ 32) * 12)
+                0x4A14_0099, // v10 = t + 25
+                0x4A16_00B2, // v11 = t + 50
+                0xD834_0008,
+                0x0000_0B02, // ds_write_b32 v2+8, v11
+                0xD838_0100,
+                0x000A_0002, // ds_write2_b32 v2+0, v0, v2+4, v10
+                0xD8D8_0000,
+                0x0400_0008, // ds_read_b32 v4, v8+0
+                0xD8D8_0004,
+                0x0500_0008, // ds_read_b32 v5, v8+4
+                0xD8D8_0008,
+                0x0600_0008, // ds_read_b32 v6, v8+8
+                0xE070_1000,
+                0x8002_0403, // out[t] = v4
+                0xE070_1100,
+                0x8002_0503, // out[64+t] = v5
+                0xE070_1200,
+                0x8002_0603, // out[128+t] = v6
+            ];
+
+            // 2) Disjoint constant-slot writes & non-returning atomics on lds[1..=3].
+            let disjoint_const_atomics: [u32; 29] = [
+                0x3406_0082, // v3 = t * 4
+                0x7E04_0280, // v2 = 0
+                0x7E0E_0281, // v7 = 1
+                0x7E10_0282, // v8 = 2
+                0x7E12_0284, // v9 = 4
+                0xD834_0004,
+                0x0000_0202, // ds_write_b32 lds[1], 0
+                0xD834_0008,
+                0x0000_0202, // ds_write_b32 lds[2], 0
+                0xD834_000C,
+                0x0000_0202, // ds_write_b32 lds[3], 0
+                0xD800_000C,
+                0x0000_0902, // ds_add_u32 lds[3], 4 (overlaps lds[3] -> barrier!)
+                0xD800_0008,
+                0x0000_0802, // ds_add_u32 lds[2], 2 (disjoint from lds[3] -> elided!)
+                0xD800_0004,
+                0x0000_0702, // ds_add_u32 lds[1], 1 (disjoint from lds[2,3] -> elided!)
+                0xD8D8_0004,
+                0x0400_0002, // ds_read_b32 v4, lds[1]
+                0xD8D8_0008,
+                0x0500_0002, // ds_read_b32 v5, lds[2]
+                0xD8D8_000C,
+                0x0600_0002, // ds_read_b32 v6, lds[3]
+                0xE070_1000,
+                0x8002_0403, // out[t] = v4 (== 64)
+                0xE070_1100,
+                0x8002_0503, // out[64+t] = v5 (== 128)
+                0xE070_1200,
+                0x8002_0603, // out[128+t] = v6 (== 256)
+            ];
+
+            // 3) Negative control: overlapping stride-8 writes (`+0` then `+8`, both ≡ 0 mod 8).
+            let neg_overlap_stride8: [u32; 15] = [
+                0x3404_0083, // v2 = t << 3
+                0x3406_0082, // v3 = t << 2
+                0x4A14_0099, // v10 = t + 25
+                0xD834_0000,
+                0x0000_0002, // ds_write_b32 v2+0, v0
+                0xD834_0008,
+                0x0000_0A02, // ds_write_b32 v2+8, v10 (8 % 8 == 0 -> MUST keep barrier!)
+                0xD8D8_0000,
+                0x0400_0002, // ds_read_b32 v4, v2+0
+                0xD8D8_0008,
+                0x0500_0002, // ds_read_b32 v5, v2+8
+                0xE070_1000,
+                0x8002_0403,
+                0xE070_1100,
+                0x8002_0503,
+            ];
+
+            for (label, body, unopt_pat, opt_pat) in [
+                (
+                    "disjoint_stride12",
+                    disjoint_stride12.as_slice(),
+                    "BWBWWBRBRBR",
+                    "BWWWBRRR",
+                ),
+                (
+                    "disjoint_const_atomics",
+                    disjoint_const_atomics.as_slice(),
+                    "BWBWBWBABABABRBRBR",
+                    "BWWWBAAABRRR",
+                ),
+                (
+                    "neg_overlap_stride8",
+                    neg_overlap_stride8.as_slice(),
+                    "BWBWBRBR",
+                    "BWBWBRR",
+                ),
+            ] {
+                let s0 = lower_split_lds_256(body, 0);
+                let sd = lower_split_lds_256(body, DEFAULT);
+                let sb = lower_split_lds_256(body, BARRIERS);
+                let sa = lower_split_lds_256(body, OPT_ALL);
+                if let Some(p0) = dump_lds_pattern(&s0.dxil) {
+                    let pd = dump_lds_pattern(&sd.dxil).expect("DEFAULT dump");
+                    let pb = dump_lds_pattern(&sb.dxil).expect("BARRIERS dump");
+                    let pa = dump_lds_pattern(&sa.dxil).expect("OPT_ALL dump");
+                    assert_eq!(p0, unopt_pat, "{label} mask=0 pattern");
+                    assert_eq!(pd, unopt_pat, "{label} mask=DEFAULT(63) leaves BARRIERS off");
+                    assert_eq!(pb, opt_pat, "{label} mask=BARRIERS pattern");
+                    assert_eq!(pa, opt_pat, "{label} mask=OPT_ALL pattern");
+                    eprintln!(
+                        "{label}: opt=0 `{p0}`, DEFAULT `{pd}` -> BARRIERS `{pb}`, OPT_ALL `{pa}`"
+                    );
+                }
+                for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
+                    let Some(h) = host_opt else { continue };
+                    let Ok((r0, p0)) = h.compute_pipeline(&s0) else {
+                        continue;
+                    };
+                    let (rb, pb) = h.compute_pipeline(&sb).expect("BARRIERS PSO");
+                    let (ra, pa) = h.compute_pipeline(&sa).expect("OPT_ALL PSO");
+                    let run_one = |r: &_, p: &_, sh: &HostShader| -> Vec<u32> {
+                        let ud = vec![0u32; sh.user_data_dwords().max(1) as usize];
+                        h.dispatch(
+                            r,
+                            p,
+                            &Dispatch {
+                                roots: vec![(0, Root::Constants(ud))],
+                                views: &[View::RawUav(192)],
+                                samplers: &[],
+                                groups: [1, 1, 1],
+                            },
+                        )
+                        .expect("dispatch")[0]
+                            .clone()
+                    };
+                    let out0 = run_one(&r0, &p0, &s0);
+                    let outb = run_one(&rb, &pb, &sb);
+                    let outa = run_one(&ra, &pa, &sa);
+                    assert_eq!(outb, out0, "{label} ({host_name}): BARRIERS vs 0 mismatch");
+                    assert_eq!(outa, out0, "{label} ({host_name}): OPT_ALL vs 0 mismatch");
+                    if label == "disjoint_stride12" {
+                        for t in 0..64u32 {
+                            let i = t as usize;
+                            let peer = t ^ 32;
+                            assert_eq!(
+                                [outa[i], outa[64 + i], outa[128 + i]],
+                                [peer, peer + 25, peer + 50],
+                                "{label} ({host_name}) thread {t}"
+                            );
+                        }
+                    } else if label == "disjoint_const_atomics" {
+                        for t in 0..64u32 {
+                            let i = t as usize;
+                            assert_eq!(
+                                [outa[i], outa[64 + i], outa[128 + i]],
+                                [64, 128, 256],
+                                "{label} ({host_name}) thread {t}"
+                            );
+                        }
+                    }
+                }
+            }
+
             // Prefer WARP (wave-width-neutral SM 6.6); fall back to hardware D3D12
             // when inbox WARP on the host OS is older than SM 6.6.
             let warp = Host::new(true)

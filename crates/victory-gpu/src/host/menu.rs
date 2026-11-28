@@ -223,6 +223,38 @@ const ITEMS: &[Item] = &[
         live: false,
     },
     Item {
+        var: "VICTORY_LOD_SCALE",
+        label: "RAGE9 WORLD LOD SCALE",
+        values: &[
+            ("0", "STOCK (0.50 / 525M)"),
+            ("0.35", "OPT (0.35 / 382M)"),
+            ("0.25", "LOW (0.25 / 287M)"),
+            ("0.15", "PERF (0.15 / 192M)"),
+        ],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_SMALL_CULL",
+        label: "RAGE9 SMALL-OBJ CULL",
+        values: &[
+            ("0", "STOCK (1.0)"),
+            ("2.0", "OPT (2.0)"),
+            ("3.0", "PERF (3.0)"),
+            ("4.5", "MAX (4.5)"),
+        ],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_VEHICLE_LOD_BIAS",
+        label: "RAGE9 VEHICLE LOD BIAS",
+        values: &[
+            ("0", "STOCK (0.0)"),
+            ("0.5", "OPT (+0.5)"),
+            ("1.0", "PERF (+1.0)"),
+        ],
+        live: false,
+    },
+    Item {
         var: "VICTORY_MENU_DLSS",
         label: "DLSS SUPER RES",
         values: &[
@@ -376,6 +408,9 @@ fn engine_status_tag(var: &str, value: &str) -> &'static str {
     let status_var = match var {
         "VICTORY_LOW_SHADOWS" => "VICTORY_ENGINE_STATUS_LOW_SHADOWS",
         "VICTORY_LOW_VOLUMETRIC" => "VICTORY_ENGINE_STATUS_LOW_VOLUMETRIC",
+        "VICTORY_LOD_SCALE" => "VICTORY_ENGINE_STATUS_LOD_SCALE",
+        "VICTORY_SMALL_CULL" => "VICTORY_ENGINE_STATUS_SMALL_CULL",
+        "VICTORY_VEHICLE_LOD_BIAS" => "VICTORY_ENGINE_STATUS_VEHICLE_LOD_BIAS",
         _ => return "",
     };
     match std::env::var(status_var).as_deref() {
