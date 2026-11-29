@@ -17,7 +17,7 @@ if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
   echo Build the runtime first: .\Setup-VIctory.cmd  ^(or: cargo build --release --locked -p victory^) 1>&2
-  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
+  if "%~1"=="" pause
   exit /b 2
 )
 
@@ -31,7 +31,7 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
   echo Run .\Get-Agility-SDK.cmd or .\Setup-VIctory.cmd to download it automatically. 1>&2
-  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
+  if "%~1"=="" pause
   exit /b 2
 )
 
@@ -49,11 +49,11 @@ if not exist "%VICTORY_CACHE_DIR%\pipelines\known-pipelines.bin" if not exist "%
   echo Launch the game once via Play-VIctory.cmd, load into the world, exit,
   echo and then run Warm-Shaders.cmd again to pre-compile all shaders offline.
   echo.
-  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
+  if "%~1"=="" pause
   exit /b 0
 )
 
 "%runner%" warm --used --jobs %VICTORY_PIPELINE_WORKERS% %*
 set "rc=%errorlevel%"
-echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
+if "%~1"=="" pause
 exit /b %rc%
