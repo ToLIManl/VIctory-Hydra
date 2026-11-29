@@ -77,7 +77,8 @@ fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn bvh_only_skin(shaders: &[Arc<Shader>]) -> bool {
-    named(shaders, b"CSComputeSkinning") || named(shaders, b"CSGenerateHairVB")
+    named(shaders, b"CSComputeSkinning")
+        || (!super::hair_enabled() && named(shaders, b"CSGenerateHairVB"))
 }
 
 fn bvh_only_trace(shaders: &[Arc<Shader>]) -> bool {

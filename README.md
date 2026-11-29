@@ -220,7 +220,7 @@ Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` 
 .\Warm-Shaders.cmd
 ```
 
-**If `Warm-Shaders.cmd` flashes and closes**, run it from a terminal opened in the repo folder (not by double-click) to see the error. `error: unexpected argument '--workers'` means an old copy of the script: update the repo (it uses `--jobs` now). To warm exactly the pipelines the game asks for: set `VICTORY_PIPELINE_BOOK=1`, play a few minutes (run around, watch cutscenes), close the game, then run `.\Warm-Shaders.cmd --again`.
+**If `Warm-Shaders.cmd` shows `0 pipelines known`**, play once via `Play-VIctory.cmd` (it now sets `VICTORY_PIPELINE_BOOK=1` automatically), load into the world, exit, and then run `.\Warm-Shaders.cmd` (or `.\Warm-Shaders.cmd --again`). **If `Play-VIctory.cmd` does nothing on double-click**, copy `victory.example.toml` to `victory.toml` and set `game_dir` to the folder containing `game_scarlett_master.exe` — `Play-VIctory.cmd` now reads `victory.toml` automatically and pauses on errors. **Bald characters:** RAGE 9 hair-strand shaders are skipped by default upstream because some strand compute shaders still hit `"an address from a phi"` in the shader translator (which can draw stretched lines across the screen); you can test them with the experimental `HAIR STRANDS` (`VICTORY_HAIR=1`) toggle in the `F1` menu.
 
 Uses `victory warm --used --jobs 6` with matching `VICTORY_SHADER_OPT=4031` + `VICTORY_LDS_ANALYZE=1`. Progress is saved incrementally (`warm-done.txt`), so you can stop (`Ctrl+C`) and resume anytime.
 

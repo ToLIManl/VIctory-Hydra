@@ -17,6 +17,7 @@ if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
   echo Build the runtime first: .\Setup-VIctory.cmd  ^(or: cargo build --release --locked -p victory^) 1>&2
+  echo %cmdcmdline% | find /i "/c" >nul && pause
   exit /b 2
 )
 
@@ -30,15 +31,29 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
   echo Run .\Get-Agility-SDK.cmd or .\Setup-VIctory.cmd to download it automatically. 1>&2
+  echo %cmdcmdline% | find /i "/c" >nul && pause
   exit /b 2
 )
 
 echo ============================================================================
-echo VIctory-Hydra Offline Shader ^& Pipeline Pre-Compiler ^(Stage 14^)
+echo VIctory-Hydra Offline Shader ^& Pipeline Pre-Compiler ^(Stage 15^)
 echo Cache dir : %VICTORY_CACHE_DIR%
 echo Shader opt: %VICTORY_SHADER_OPT% ^(LDS_ANALYZE=%VICTORY_LDS_ANALYZE%^)
 echo Jobs      : %VICTORY_PIPELINE_WORKERS% processes ^(resume-safe^)
 echo ============================================================================
 
+if not exist "%VICTORY_CACHE_DIR%\pipelines\known-pipelines.bin" if not exist "%VICTORY_CACHE_DIR%\known-pipelines.bin" (
+  echo.
+  echo No recorded pipeline book found yet in "%VICTORY_CACHE_DIR%".
+  echo Play-VIctory.cmd now records pipelines automatically ^(VICTORY_PIPELINE_BOOK=1^).
+  echo Launch the game once via Play-VIctory.cmd, load into the world, exit,
+  echo and then run Warm-Shaders.cmd again to pre-compile all shaders offline.
+  echo.
+  echo %cmdcmdline% | find /i "/c" >nul && pause
+  exit /b 0
+)
+
 "%runner%" warm --used --jobs %VICTORY_PIPELINE_WORKERS% %*
-exit /b %errorlevel%
+set "rc=%errorlevel%"
+echo %cmdcmdline% | find /i "/c" >nul && pause
+exit /b %rc%

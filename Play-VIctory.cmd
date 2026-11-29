@@ -5,15 +5,28 @@ setlocal EnableExtensions DisableDelayedExpansion
 :: Override any setting by defining VICTORY_* in your shell before running this script.
 
 if not defined VICTORY_GAME_DIR (
+  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; foreach($f in @('%~dp0victory.toml','%~dp0victory.example.toml')){ if(Test-Path $f){ foreach($l in Get-Content $f){ if($l -match '^\s*game_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $v=$Matches[1].Trim(); if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"
+)
+if not defined VICTORY_GAME_DIR (
   if exist "%~dp0..\Game\game_scarlett_master.exe" (
     set "VICTORY_GAME_DIR=%~dp0..\Game"
   ) else (
     set "VICTORY_GAME_DIR=%~dp0..\GTA6.Xbox.v1.0.2.1"
   )
 )
+if /i "%VICTORY_GAME_DIR:~-24%"=="\game_scarlett_master.exe" set "VICTORY_GAME_DIR=%VICTORY_GAME_DIR:~0,-24%"
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
-  echo Set VICTORY_GAME_DIR to your own dump folder containing game_scarlett_master.exe. 1>&2
-  echo Example: set VICTORY_GAME_DIR=D:\Games\MyDump 1>&2
+  echo. 1>&2
+  echo ERROR: Could not find game_scarlett_master.exe in: 1>&2
+  echo   "%VICTORY_GAME_DIR%" 1>&2
+  echo. 1>&2
+  echo Fix ^(pick one^): 1>&2
+  echo   1^) Copy victory.example.toml to victory.toml and set: 1>&2
+  echo        game_dir = 'D:\path\to\folder\with\game_scarlett_master.exe' 1>&2
+  echo   2^) Or set it in your terminal before launching: 1>&2
+  echo        set VICTORY_GAME_DIR=D:\path\to\folder\with\game_scarlett_master.exe 1>&2
+  echo. 1>&2
+  echo %cmdcmdline% | find /i "/c" >nul && pause
   exit /b 2
 )
 
@@ -21,7 +34,8 @@ set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
-  echo Build the runtime first: cargo build --release --locked -p victory 1>&2
+  echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
+  echo %cmdcmdline% | find /i "/c" >nul && pause
   exit /b 2
 )
 
@@ -35,6 +49,7 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
   echo Run .\Setup-VIctory.cmd or .\Get-Agility-SDK.cmd to download it automatically. 1>&2
+  echo %cmdcmdline% | find /i "/c" >nul && pause
   exit /b 2
 )
 
@@ -193,6 +208,7 @@ if not defined VICTORY_DSTORAGE_PAGE_LIST set "VICTORY_DSTORAGE_PAGE_LIST=1"
 if not defined VICTORY_DSTORAGE_FILE_SOURCE set "VICTORY_DSTORAGE_FILE_SOURCE=1"
 if not defined VICTORY_PIPELINE_LOWEST set "VICTORY_PIPELINE_LOWEST=0"
 if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
+if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
 
 :: NVIDIA DLSS Super Resolution & AMD FSR 3 Frame Generation (auto-enabled when SDK DLLs are fetched)

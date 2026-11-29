@@ -220,7 +220,7 @@ $env:VICTORY_GAME_DIR = "D:\Games\MyDump"
 .\Warm-Shaders.cmd
 ```
 
-**Если `Warm-Shaders.cmd` мигает и закрывается**, запустите его из терминала, открытого в папке репозитория (не двойным кликом), чтобы увидеть ошибку. `error: unexpected argument '--workers'` значит старая копия скрипта: обновите репозиторий (теперь там `--jobs`). Чтобы прогреть именно те пайплайны, которые запрашивает игра: задайте `VICTORY_PIPELINE_BOOK=1`, поиграйте несколько минут (побегайте, посмотрите ролики), закройте игру и запустите `.\Warm-Shaders.cmd --again`.
+**Если `Warm-Shaders.cmd` пишет `0 pipelines known`**, запустите игру один раз через `Play-VIctory.cmd` (теперь `VICTORY_PIPELINE_BOOK=1` включён автоматически), загрузитесь в мир, выйдите и снова запустите `.\Warm-Shaders.cmd` (или `.\Warm-Shaders.cmd --again`). **Если `Play-VIctory.cmd` ничего не делает по двойному клику**, скопируйте `victory.example.toml` в `victory.toml` и укажите `game_dir` на папку с `game_scarlett_master.exe` — `Play-VIctory.cmd` теперь сам читает `victory.toml` и ставит паузу при ошибке. **Лысые персонажи:** шейдеры волосяных прядей RAGE 9 отключены по умолчанию в upstream, так как часть compute-шейдеров волос упирается в `"an address from a phi"` при трансляции (из-за чего могут тянуться полосы на весь экран); для теста в меню `F1` добавлен экспериментальный переключатель `HAIR STRANDS` (`VICTORY_HAIR=1`).
 
 Запускает `victory warm --used --jobs 6` с теми же флагами `VICTORY_SHADER_OPT=4031` и `VICTORY_LDS_ANALYZE=1`, что и `Play-VIctory.cmd`. Прогресс сохраняется в `warm-done.txt`, можно прервать (`Ctrl+C`) и продолжить с того же места.
 

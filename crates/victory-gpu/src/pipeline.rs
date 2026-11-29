@@ -173,13 +173,29 @@ fn idle_without_rays(container: &[u8]) -> bool {
     !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
+/// Whether `VICTORY_HAIR` enables the hair-strand shaders (off by default:
+/// `0`/`false`/`no`/`off` or unset keep them skipped; `1`/`true`/`yes`/`on` runs them).
+#[cfg(windows)]
+pub(super) fn hair_enabled() -> bool {
+    static RUN: OnceLock<bool> = OnceLock::new();
+    *RUN.get_or_init(|| {
+        std::env::var("VICTORY_HAIR").ok().is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty()
+                && !t.eq_ignore_ascii_case("0")
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("no")
+                && !t.eq_ignore_ascii_case("off")
+        })
+    })
+}
+
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR` has them run.
+/// strands, by its name. `VICTORY_HAIR=1` has them run.
 /// shortcut: left out, as some of them do not translate (an address from a
 /// phi) and the others draw lines all over the screen without them.
 #[cfg(windows)]
 fn hair_strands(container: &[u8]) -> bool {
-    static RUN: OnceLock<bool> = OnceLock::new();
     const NAMES: [&[u8]; 18] = [
         b"InterpolateStrand",
         b"HairStrand",
@@ -200,7 +216,7 @@ fn hair_strands(container: &[u8]) -> bool {
         b"CS_CullMaskPass",
         b"CS_LodBlend",
     ];
-    if *RUN.get_or_init(|| std::env::var_os("VICTORY_HAIR").is_some()) {
+    if hair_enabled() {
         return false;
     }
     const END: &[u8] = b"_Wrapped";

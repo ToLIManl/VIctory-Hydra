@@ -330,6 +330,15 @@ const ITEMS: &[Item] = &[
         live: false,
     },
     Item {
+        var: "VICTORY_HAIR",
+        label: "HAIR STRANDS",
+        values: &[
+            ("0", "OFF (DEFAULT)"),
+            ("1", "ON (EXPERIMENTAL)"),
+        ],
+        live: false,
+    },
+    Item {
         var: "VICTORY_LEAVE_OUT",
         label: "HEAT HAZE / DEFRAG",
         values: &[
