@@ -101,7 +101,8 @@ Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080
 - **GPU:** Direct3D 12 GPU with Shader Model 6.6 & Mesh Shaders (NVIDIA RTX 20/30/40/50 or AMD RX 6000/7000/9000; 8 GB+ VRAM recommended, 4 GB preset included) + up-to-date GPU driver (NVIDIA `566+` / AMD Adrenalin)
 - **RAM:** 32 GB recommended (on **16 GB RAM**, set a `32–48 GB` Windows pagefile on an SSD to avoid swap freezes; `autotune.ps1` and pressure-aware RAM pool trimming are built in)
 - **Disk Space (measured):**
-  - **~10 GB free** on an **SSD** for `VICTORY_CACHE_DIR` (`~6.5 GB` translated shaders + `~1.6 GB` pipeline library + `~1.5 GB` temporary save headroom). `Setup-VIctory.cmd` detects your drives automatically: if the game is already on an SSD it places the cache on that same SSD without asking; if the game is on an HDD it prompts whether to use an SSD for caches.
+  - **~10 GB free** on an **SSD** for shader & pipeline cache (`VICTORY_CACHE_DIR`: `~6.5 GB` translated shaders + `~1.6 GB` pipeline library + `~1.5 GB` temporary save headroom).
+  - **Up to 8 GB free** on the same **SSD** for the **decoded BCPack texture cache** (`<VICTORY_CACHE_DIR>\bcpack-cache`, `VICTORY_BCPACK_CACHE_MB=8192` ring cache; skips HDD seeks, zlib, and BCPack CPU decode on repeat loads, writes asynchronously with zero FPS loss, and auto-caps to always keep `>= 2 GB` free). `Setup-VIctory.cmd` configures this automatically: if the game is already on an SSD it places caches on that same SSD without asking; if the game is on an HDD it asks whether to accelerate textures & shaders on your SSD.
   - **~0.5–2 GB free** on `C:` for persistent save storage (`%LOCALAPPDATA%\victory\data`).
   - **~4–6 GB extra** if compiling from source (`target\`); **0 GB** if using the prebuilt Release ZIP (`victory.exe`).
 - **Game Files:** Your own legal Xbox Series dump (`game_scarlett_master.exe` + `.rpf` data stored **outside** this repository)

@@ -150,7 +150,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
+    let files = Files::new(file, &kept, Io::chosen());
     let file = File::object(files, &kept, *RETAIN_FILE);
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -402,10 +402,12 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    /// Stable identity (name + size + mtime) for the on-disk SSD BCPack cache.
+    cache_id: u64,
 }
 
 impl Files {
-    fn new(first: std::fs::File, io: Io) -> Files {
+    fn new(first: std::fs::File, name: &str, io: Io) -> Files {
         // `Io::Overlapped` and `Io::Direct` both use per-thread OVERLAPPED
         // structures and events, so sharing 1 reopened handle avoids opening
         // workers * archive_count duplicate OS handles.
@@ -414,12 +416,18 @@ impl Files {
             Io::Overlapped | Io::Direct => 1,
             Io::Handles => worker_count(),
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        let cache_id = super::bcpack_cache::file_cache_id(&first, name);
+        Files {
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            io,
+            cache_id,
+        }
     }
 
     #[cfg(test)]
     fn open_for_test(path: &str, io: Io) -> Files {
-        Files::new(std::fs::File::open(path).unwrap(), io)
+        Files::new(std::fs::File::open(path).unwrap(), path, io)
     }
 
     /// Reads at `offset`; as [`FileExt::seek_read`].
@@ -1887,6 +1895,50 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out, file).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let cache = (bc != 0 && options & MEMORY_SOURCE == 0)
+        .then(super::bcpack_cache::BcpackCache::global)
+        .flatten();
+    let cache_key = cache.and_then(|_| {
+        let files = file.unwrap_or_else(|| {
+            // SAFETY: a file object we created; the title keeps it open.
+            &unsafe { &*request.source.cast::<Instance<File>>() }
+                .state
+                .file
+                .files
+        });
+        (files.cache_id != 0).then_some(super::bcpack_cache::CacheKey {
+            file_id: files.cache_id,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+            transform: (options & (ZLIB | BCPACK)) as u32,
+            intermediate_size: request.intermediate_size,
+        })
+    });
+    if let (Some(cache), Some(key)) = (cache, cache_key)
+        && cache.contains(&key)
+    {
+        // SSD cache HIT: skip HDD read, decode semaphore, zlib inflate, and BCPack CPU decode.
+        let mut cache_missed = false;
+        let hit_res = into_destination(request, size, |out| {
+            if cache.try_read(&key, out) {
+                Ok(out.len())
+            } else {
+                cache_missed = true;
+                Err(E_PENDING)
+            }
+        });
+        if !cache_missed {
+            hit_res?;
+            tracing::trace!(
+                options = format_args!("{options:#x}"),
+                offset = request.offset,
+                size,
+                "dstorage: request served from SSD BCPack cache"
+            );
+            return Ok(());
+        }
+    }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request, file).map_err(|hr| fail(hr, "reading the source"))?;
     let _decode_permit = acquire_decode_permit();
@@ -1901,10 +1953,19 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
     } else {
         DecodedSource::Raw(source)
     };
+    let mut cache_enqueued = false;
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            bcpack::decode(bc, &source, out, tables)
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+            if !cache_enqueued
+                && let (Some(cache), Some(key)) = (cache, cache_key)
+            {
+                cache.enqueue_write(key, out);
+                cache_enqueued = true;
+            }
+            Ok(out.len())
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -2748,7 +2809,7 @@ mod tests {
         use std::io::Write;
         let mut source = tempfile::tempfile().unwrap();
         source.write_all(&[11, 28]).unwrap();
-        let files = Files::new(source, Io::One);
+        let files = Files::new(source, "", Io::One);
         let object = File::object(files, "input.bin", true);
         let mut byte = 0u8;
         let raw = request(0, std::ptr::from_mut(&mut byte).cast(), 1, object, 1, 1);

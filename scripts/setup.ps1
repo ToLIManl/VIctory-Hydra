@@ -152,14 +152,15 @@ public static class SetupSeekPenalty {
     return 'Unknown'
 }
 
-function Set-UserCmdCacheDir {
-    param([string]$UserCmdPath, [string]$CachePath)
-    $line = 'set "VICTORY_CACHE_DIR=' + $CachePath + '"'
+function Set-UserCmdVar {
+    param([string]$UserCmdPath, [string]$Name, [string]$Value)
+    $line = 'set "' + $Name + '=' + $Value + '"'
+    $pattern = '^\s*set\s+"?' + [regex]::Escape($Name) + '='
     if (Test-Path $UserCmdPath) {
         $existing = @(Get-Content $UserCmdPath -ErrorAction SilentlyContinue)
         $replaced = $false
         $updated = foreach ($l in $existing) {
-            if ($l -match '^\s*set\s+"?VICTORY_CACHE_DIR=') {
+            if ($l -match $pattern) {
                 $replaced = $true
                 $line
             } else {
@@ -179,7 +180,7 @@ function Set-UserCmdCacheDir {
 
 Write-Host ""
 Write-Host "============================================================================"
-Write-Host "  Storage & SSD Cache Setup (Shaders / Pipelines / Texture Streaming)"
+Write-Host "  Storage & SSD Cache Setup (Shaders / Pipelines / BCPack Texture Cache)"
 Write-Host "============================================================================"
 
 $sysDrive = if ($env:SystemDrive) { $env:SystemDrive.Substring(0, 1).ToUpper() } else { 'C' }
@@ -198,14 +199,16 @@ foreach ($di in [System.IO.DriveInfo]::GetDrives()) {
 $cDriveInfo = $fixedDrives | Where-Object { $_.Letter -eq $sysDrive } | Select-Object -First 1
 $cFreeStr = if ($cDriveInfo) { "$($cDriveInfo.FreeGB) GB free [$($cDriveInfo.Media)]" } else { 'unknown' }
 Write-Host "Disk space requirements (measured on live VIctory cache):"
-Write-Host "  - Shader & pipeline cache (VICTORY_CACHE_DIR) : ~10 GB free recommended (~6.5 GB shaders + ~1.6 GB pipelines + ~1.5 GB save headroom)"
+Write-Host "  - Shader & pipeline cache (VICTORY_CACHE_DIR) : ~10 GB free (~6.5 GB shaders + ~1.6 GB pipelines + ~1.5 GB save headroom)"
+Write-Host "  - SSD BCPack texture cache (bcpack-cache)     : up to 8 GB (VICTORY_BCPACK_CACHE_MB=8192; auto-leaves >= 2 GB free)"
 Write-Host "  - Title save data (%LOCALAPPDATA%\victory\data): ~0.5 - 2.0 GB free on ${sysDrive}:"
 if (-not $SkipBuild) {
     Write-Host "  - Building from source (target\)              : ~4 - 6 GB extra (0 GB if using Release ZIP)"
 }
+Write-Host "  - Total recommended on cache SSD              : ~18 - 20 GB free (10 GB shaders + 8 GB texture cache)"
 Write-Host "  - System drive ${sysDrive}: currently has           : $cFreeStr"
-if ($cDriveInfo -and $cDriveInfo.FreeGB -lt 12) {
-    Write-Host "[WARN] ${sysDrive}: has under 12 GB free! Keep shader cache on another SSD if possible, or free up space on ${sysDrive}:." -ForegroundColor Yellow
+if ($cDriveInfo -and $cDriveInfo.FreeGB -lt 20) {
+    Write-Host "[WARN] ${sysDrive}: has under 20 GB free (need ~18-20 GB for shaders + 8 GB texture cache; cache auto-caps to keep >= 2 GB free)." -ForegroundColor Yellow
 }
 
 $ramGb = 0
@@ -282,24 +285,26 @@ if ($configuredCacheDir) {
     $cdMeta = if ($cdInfo) { "$($cdInfo.Media), $($cdInfo.FreeGB) GB free" } else { 'unknown drive' }
     Write-Host "[OK]   Existing cache_dir kept: $configuredCacheDir ($cdMeta)"
 } elseif ($gameMedia -eq 'SSD' -and $gameDrive) {
-    # Game is ALREADY on an SSD -> auto-place cache on that same SSD without prompting!
+    # Game is ALREADY on an SSD -> auto-place shader + BCPack texture cache on that same SSD without prompting!
     $autoCache = if ($gameDrive -eq $sysDrive) {
         Join-Path $env:LOCALAPPDATA 'VIctory\cache-pareto'
     } else {
         "${gameDrive}:\VIctory-Cache"
     }
-    Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $autoCache
+    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_CACHE_DIR' -Value $autoCache
+    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE' -Value '1'
+    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE_MB' -Value '8192'
     $configuredCacheDir = $autoCache
     $gInfo = $fixedDrives | Where-Object { $_.Letter -eq $gameDrive } | Select-Object -First 1
     $freeNote = if ($gInfo) { "$($gInfo.FreeGB) GB free" } else { 'free space unknown' }
-    Write-Host "[AUTO] Game is already on SSD (${gameDrive}:, $freeNote) -> cache automatically placed on the same SSD:" -ForegroundColor Green
-    Write-Host "       VICTORY_CACHE_DIR=$autoCache  (saved to victory.user.cmd; ~10 GB free recommended)" -ForegroundColor Green
-    if ($gInfo -and $gInfo.FreeGB -lt 10) {
-        Write-Host "[WARN] ${gameDrive}: currently has only $($gInfo.FreeGB) GB free (recommend >= 10 GB for full shader/pipeline cache)." -ForegroundColor Yellow
+    Write-Host "[AUTO] Game is already on SSD (${gameDrive}:, $freeNote) -> shader + 8 GB BCPack texture cache set on the same SSD:" -ForegroundColor Green
+    Write-Host "       VICTORY_CACHE_DIR=$autoCache  (saved to victory.user.cmd; ~18-20 GB recommended)" -ForegroundColor Green
+    if ($gInfo -and $gInfo.FreeGB -lt 18) {
+        Write-Host "[WARN] ${gameDrive}: currently has $($gInfo.FreeGB) GB free (recommend ~18-20 GB for shaders + 8 GB texture cache)." -ForegroundColor Yellow
     }
 } else {
-    # Game is on HDD or not yet located -> check available SSDs and ask user whether to accelerate caches on SSD
-    $ssdDrives = @($fixedDrives | Where-Object { $_.Media -eq 'SSD' } | Sort-Object @{ Expression = { $_.FreeGB -ge 10 }; Descending = $true }, FreeGB -Descending)
+    # Game is on HDD or not yet located -> check available SSDs and ask user whether to accelerate textures & shaders on SSD
+    $ssdDrives = @($fixedDrives | Where-Object { $_.Media -eq 'SSD' } | Sort-Object @{ Expression = { $_.FreeGB -ge 18 }; Descending = $true }, FreeGB -Descending)
     if ($ssdDrives.Count -gt 0) {
         $bestSsd = $ssdDrives[0]
         $ssdCachePath = if ($bestSsd.Letter -eq $sysDrive) {
@@ -310,39 +315,43 @@ if ($configuredCacheDir) {
         $canPrompt = (-not $NonInteractive) -and [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
         Write-Host ""
         if ($gameMedia -eq 'HDD') {
-            Write-Host "Your game dump is on an HDD (${gameDrive}:). Using an SSD for VIctory's shader & pipeline cache" -ForegroundColor Cyan
-            Write-Host "speeds up shader/texture loading and cuts streaming hitches (~10 GB free required on the SSD)." -ForegroundColor Cyan
+            Write-Host "Your game dump is on an HDD (${gameDrive}:). Using an SSD for VIctory's shader + 8 GB BCPack texture cache" -ForegroundColor Cyan
+            Write-Host "skips HDD seeks and BCPack CPU decode on repeated loads (~18-20 GB free recommended on SSD)." -ForegroundColor Cyan
         } else {
-            Write-Host "Using an SSD for VIctory's shader & pipeline cache speeds up loading and cuts hitches (~10 GB free required)." -ForegroundColor Cyan
+            Write-Host "Using an SSD for VIctory's shader + 8 GB BCPack texture cache speeds up texture & shader loading (~18-20 GB free recommended)." -ForegroundColor Cyan
         }
         foreach ($sd in $ssdDrives) {
-            $tag = if ($sd.FreeGB -ge 10) { 'OK' } else { 'LOW SPACE <10 GB' }
+            $tag = if ($sd.FreeGB -ge 18) { 'OK' } elseif ($sd.FreeGB -ge 10) { 'SHADERS OK, TEXTURE CACHE WILL AUTO-CAP' } else { 'LOW SPACE <10 GB' }
             Write-Host ("  Detected SSD {0}:  {1,6:N1} GB free  [{2}]" -f $sd.Letter, $sd.FreeGB, $tag)
         }
         if ($canPrompt) {
-            $ans = Read-Host "Use SSD $($bestSsd.Letter): ($($bestSsd.FreeGB) GB free -> $ssdCachePath) to speed up loading? [Y/n]"
+            $ans = Read-Host "Use SSD $($bestSsd.Letter): ($($bestSsd.FreeGB) GB free -> $ssdCachePath) to speed up textures & shaders? [Y/n]"
             if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^(y|yes|д|да)$') {
-                Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $ssdCachePath
+                Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_CACHE_DIR' -Value $ssdCachePath
+                Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE' -Value '1'
+                Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE_MB' -Value '8192'
                 $configuredCacheDir = $ssdCachePath
-                Write-Host "[OK]   SSD cache enabled: VICTORY_CACHE_DIR=$ssdCachePath (saved to victory.user.cmd)" -ForegroundColor Green
-                if ($bestSsd.FreeGB -lt 10) {
-                    Write-Host "[WARN] $($bestSsd.Letter): has only $($bestSsd.FreeGB) GB free — free up space to ~10 GB before running Warm-Shaders.cmd." -ForegroundColor Yellow
+                Write-Host "[OK]   SSD shader + 8 GB BCPack texture cache enabled: $ssdCachePath (saved to victory.user.cmd)" -ForegroundColor Green
+                if ($bestSsd.FreeGB -lt 18) {
+                    Write-Host "[WARN] $($bestSsd.Letter): has $($bestSsd.FreeGB) GB free — texture cache will auto-cap to keep >= 2 GB free." -ForegroundColor Yellow
                 }
             } else {
                 if ($gameDrive) {
                     $hddCache = "${gameDrive}:\VIctory-Cache"
-                    Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $hddCache
+                    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_CACHE_DIR' -Value $hddCache
+                    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE' -Value '0'
                     $configuredCacheDir = $hddCache
-                    Write-Host "[INFO] SSD cache declined; keeping cache on game drive: $hddCache (saved to victory.user.cmd)"
+                    Write-Host "[INFO] SSD cache declined; shader cache placed on ${gameDrive}: and BCPack disk cache disabled on HDD (saved to victory.user.cmd)."
                 } else {
-                    Write-Host "[INFO] SSD cache declined; keeping default %LOCALAPPDATA%\VIctory\cache-pareto."
+                    Set-UserCmdVar -UserCmdPath $userCmdPath -Name 'VICTORY_BCPACK_CACHE' -Value '0'
+                    Write-Host "[INFO] SSD texture cache declined; keeping default shader cache and disabling BCPack disk cache."
                 }
             }
         } else {
             Write-Host "[INFO] Non-interactive run: recommended SSD cache is $ssdCachePath (run Setup-VIctory.cmd interactively or set VICTORY_CACHE_DIR in victory.user.cmd)."
         }
     } else {
-        Write-Host "[INFO] No SSD detected; using default cache path (%LOCALAPPDATA%\VIctory\cache-pareto, ~10 GB free needed)."
+        Write-Host "[INFO] No SSD detected; using default cache path (%LOCALAPPDATA%\VIctory\cache-pareto)."
     }
 }
 

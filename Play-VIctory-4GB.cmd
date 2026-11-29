@@ -49,6 +49,8 @@ if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
   for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=1"
+if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=8192"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_TEXTURE_NO_WAIT=1"
