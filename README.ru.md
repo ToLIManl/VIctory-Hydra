@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
-  <img src="https://img.shields.io/badge/Stage-Stage%2014-ff2e7e?style=flat-square" alt="Stage 14">
+  <img src="https://img.shields.io/badge/Stage-Stage%2015-ff2e7e?style=flat-square" alt="Stage 15">
   <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
   <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
 </p>
@@ -33,10 +33,16 @@
 
 ---
 
-## Что нового (Stages 11 – 14)
+## Что нового (Stages 11 – 15)
 
-Проверено вживую на **RTX 3060 12 GB + Ryzen 5 5600X** (`--release`, `1080p`, `scale=0.667`, FG OFF):
+Проверено вживую на **RTX 3060 12 GB + Ryzen 5 5600X** (`--release`, `1080p`, DLSS Performance `960x540 → 1920x1080`, FG OFF):
 
+- **Stage 15 — проверенные патчи настроек RAGE 9, профайлер с именами шейдеров, фиксы стриминга и VRS:**
+  - Шесть новых байт-проверяемых патчей в `CSettingsManager::ApplySettings` и применении теней (`game_scarlett_master.exe 1.0.2.1`; на другой сборке пишут `Differs` и пропускаются): `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_TREE_QUALITY`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_TESS_LOW`. В `Play-VIctory.cmd` включены по умолчанию; значение `stock` / `0` оставляет настройку игры.
+  - `VICTORY_GPU_PASS_PROF=<кадры>` теперь печатает настоящие имена шейдеров RAGE 9 в `GPU_TOP` и строку `GPU_BARRIERS` на каждый профилируемый кадр.
+  - Исправлено: 2×2-мозаика от VRS после DLSS (VRS теперь только на непрозрачных 3D-проходах с записью глубины), мыло и медленный стриминг текстур, три потерянных Wave64 compute-шейдера (тёмные тайлы зонтов, шов перил, чёрная вода каналов), DLSS Performance не менял render scale FidelityFX (теперь честные `960x540`).
+  - Исправлена регрессия CPU: покадровые UAV-барьеры по буферам (1368 поисков теней за кадр) теперь opt-in (`VICTORY_SCOPED_BUF_BARRIERS=1`, `VICTORY_SCOPED_INDIRECT_UAV=1`).
+  - Замеры на эталонной системе (вид на залив, 3.9–4.7k draws/кадр, FG OFF): `GPU_PASS_PROF` `37.6 → 33.6 мс`, CPU `preparing` `37–44 → 19–25 мс`, базовый FPS `16–17 → 17.4–20.3`. В плотных кварталах (5.3–5.5k draws) базовый FPS всё ещё около `15.6–15.9`. Ваши цифры зависят от GPU, CPU, диска и сцены.
 - **Stage 14 — Байт-верифицированные ручки движка RAGE 9 (LOD/Cull) + элизия WAW-барьеров `split_lds`:**
   - Отреверсена `CSettingsManager::ApplySettings` (`+0x22434a0`) и выведены 3 новые ручки RAGE 9 в дополнение к `VICTORY_LOW_SHADOWS` (`1280px`) и `VICTORY_LOW_VOLUMETRIC`: **`VICTORY_LOD_SCALE`** (`0.35` → `382.5 м` против стока `525 м`), **`VICTORY_SMALL_CULL`** (`2.5`) и **`VICTORY_VEHICLE_LOD_BIAS`** (`0.5`) — всё управляемо прямо из меню **`F1`**.
   - Число вызовов отрисовки в мире снижено на **−34.3%** (`4 069 → 2 674 avg_draws`), суммарное GPU-время `GPU_PASS_PROF` упало с `52–59 ms` до `27.2–39.2 ms` без заметной потери качества картинки (подтверждено проверкой PNG-скриншотов).
@@ -159,7 +165,14 @@ cargo build --release --locked -p victory
 
 ## Запуск и прогрев шейдеров
 
-### 1. Указать путь к дампу игры
+### 1. Установка одним кликом (скачивает всё нужное)
+
+```powershell
+.\Setup-VIctory.cmd                    # Agility SDK, NVIDIA DLSS (Streamline), AMD FSR 3 FG, release-сборка, probe
+.\Setup-VIctory.cmd -InstallBuildTools # заодно ставит недостающие Git / Rust / MSVC Build Tools через winget
+```
+
+### 2. Указать путь к дампу игры
 
 Задайте переменную `VICTORY_GAME_DIR` (папка с `game_scarlett_master.exe`), либо положите репозиторий рядом с папкой `..\Game\`:
 
@@ -169,20 +182,35 @@ $env:VICTORY_GAME_DIR = "D:\Games\MyDump"
 
 Либо скопируйте `victory.example.toml` в `victory.toml` (игнорируется git) и укажите `game_dir`.
 
-### 2. Запуск
+### 3. Запуск
 
 ```powershell
-# Основной объединённый пресет Stage 14 (1080p, DLSS Balanced E + FSR 3 FG 2x при наличии SDK,
-# Enhanced Barriers, Scoped Sync, VRS soft, DXIL 4031, RAGE 9 LOD/Cull + живое меню F1):
+# Пресет Stage 15 (как на эталонной системе): 1080p, DLSS Performance (Preset E) + FSR 3 FG 2x после загрузки SDK,
+# Enhanced Barriers, Scoped Sync, VRS soft, освещённая вода, DXIL 4031, патчи RAGE 9 (LOD, cull, деревья,
+# объёмный свет, тени) и живое меню F1. Любое значение можно переопределить: задайте VICTORY_* до запуска.
 .\Play-VIctory.cmd
 
 # Пресет для видеокарт с 4 GB VRAM:
 .\Play-VIctory-4GB.cmd
 ```
 
+Полезные переменные (необязательно, задавать до запуска):
+
+| Переменная | По умолчанию | Что делает |
+| :--- | :---: | :--- |
+| `VICTORY_LOD_SCALE` | `0.25` | Дальность LOD мира (`stock` = `0.50` игры) |
+| `VICTORY_SMALL_CULL` | `4.5` | Отсечение мелких дальних объектов |
+| `VICTORY_TREE_QUALITY` | `med` | `low` / `med` / `high` / `ultra` |
+| `VICTORY_VOLUMETRIC_QUALITY` | `0` | Качество тумана и объёмного света |
+| `VICTORY_VRS` | `soft` | `0` выключает VRS |
+| `VICTORY_WATER_LIGHT` | `1` | `0` пропускает проход освещения воды (~0.3 мс, вода темнеет) |
+| `VICTORY_GPU_PASS_PROF` | выкл. | например `60` — тайминги шейдеров GPU с именами RAGE 9 |
+
+Профиль настраивался на RTX 3060 12 GB + Ryzen 5 5600X (6 ядер) + HDD. Для карт с 8 GB используйте `Play-VIctory-4GB.cmd`, на слабых GPU снижайте `VICTORY_OUTPUT` или `VICTORY_DLSS_MODE`.
+
 Нажмите **`F1`** прямо в игре, чтобы настроить GI, отражения, тени (`1536` / `1280` / `1024`), дальность LOD, отсечение мелких объектов, LOD машин, режим/пресет DLSS и FSR 3 Frame Gen.
 
-### 3. Прогрев шейдеров и пайплайнов (рекомендуется после обновлений)
+### 4. Прогрев шейдеров и пайплайнов (рекомендуется после обновлений)
 
 ```powershell
 .\Warm-Shaders.cmd

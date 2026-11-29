@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
-  <img src="https://img.shields.io/badge/Stage-Stage%2014-ff2e7e?style=flat-square" alt="Stage 14">
+  <img src="https://img.shields.io/badge/Stage-Stage%2015-ff2e7e?style=flat-square" alt="Stage 15">
   <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
   <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
 </p>
@@ -33,10 +33,16 @@
 
 ---
 
-## What's New (Stages 11 – 14)
+## What's New (Stages 11 – 15)
 
-Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080p`, `scale=0.667`, FG OFF):
+Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080p`, DLSS Performance `960x540 → 1920x1080`, FG OFF):
 
+- **Stage 15 — Verified RAGE 9 Settings Patches, Live Shader-Name Profiler, Streaming & VRS Fixes:**
+  - Six new byte-checked patches inside `CSettingsManager::ApplySettings` / shadow apply (`game_scarlett_master.exe 1.0.2.1`; on another build they report `Differs` and are skipped): `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_TREE_QUALITY`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_TESS_LOW` (all on by default in `Play-VIctory.cmd`; set a variable to `stock` / `0` to keep the game's own value).
+  - `VICTORY_GPU_PASS_PROF=<frames>` now prints the real RAGE 9 shader names in `GPU_TOP` and a `GPU_BARRIERS` line per profiled frame.
+  - Fixed: post-DLSS 2×2 mosaic from VRS (it now touches only opaque depth-writing 3D passes), blurry/slow texture streaming, three dropped Wave64 compute shaders (dark umbrella tiles, railing seam, black canal water), DLSS Performance never lowering the FidelityFX render scale (true `960x540`).
+  - Fixed a CPU regression: per-buffer scoped UAV barriers (1,368 shadow lookups per frame) are now opt-in (`VICTORY_SCOPED_BUF_BARRIERS=1`, `VICTORY_SCOPED_INDIRECT_UAV=1`).
+  - Measured on the reference rig (open-world bay view, 3.9–4.7k draws/frame, FG OFF): `GPU_PASS_PROF` `37.6 → 33.6 ms`, CPU `preparing` `37–44 → 19–25 ms`, base FPS `16–17 → 17.4–20.3`. In dense districts (5.3–5.5k draws) base FPS is still about `15.6–15.9`. Your numbers depend on GPU, CPU, storage and scene.
 - **Stage 14 — Byte-Verified RAGE 9 LOD/Cull Engine Knobs + `split_lds` Disjoint-Write Barrier Elision:**
   - Reversed `CSettingsManager::ApplySettings` (`+0x22434a0`) and exposed 3 new byte-checked RAGE 9 engine controls alongside `VICTORY_LOW_SHADOWS` (`1280px`) and `VICTORY_LOW_VOLUMETRIC`: **`VICTORY_LOD_SCALE`** (`0.35` → `382.5 m` vs `525 m` stock), **`VICTORY_SMALL_CULL`** (`2.5`), and **`VICTORY_VEHICLE_LOD_BIAS`** (`0.5`), all wired into the in-game **`F1` settings menu**.
   - Cut world draw calls by **−34.3%** (`4,069 → 2,674 avg_draws`) and `GPU_PASS_PROF` from `52–59 ms → 27.2–39.2 ms` with imperceptible visual difference (verified via live PNG frame inspection).
@@ -159,7 +165,14 @@ cargo build --release --locked -p victory
 
 ## Launching & Warming Shaders
 
-### 1. Point to Your Local Game Dump
+### 1. One-Click Setup (downloads everything needed)
+
+```powershell
+.\Setup-VIctory.cmd                    # Agility SDK, NVIDIA DLSS (Streamline), AMD FSR 3 FG, release build, probe
+.\Setup-VIctory.cmd -InstallBuildTools # also installs missing Git / Rust / MSVC Build Tools via winget
+```
+
+### 2. Point to Your Local Game Dump
 
 Set `VICTORY_GAME_DIR` to the folder containing your `game_scarlett_master.exe` (or place the repo next to a sibling `..\Game\` folder):
 
@@ -169,20 +182,35 @@ $env:VICTORY_GAME_DIR = "D:\Games\MyDump"
 
 Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`.
 
-### 2. Launch
+### 3. Launch
 
 ```powershell
-# Recommended Stage 14 unified preset (1080p, DLSS Balanced E + FSR 3 FG 2x if SDKs fetched,
-# Enhanced Barriers, Scoped Sync, VRS soft, DXIL 4031, RAGE 9 LOD/Cull + F1 live settings menu):
+# Stage 15 preset (what the reference rig runs): 1080p, DLSS Performance (Preset E) + FSR 3 FG 2x once the SDKs
+# are fetched, Enhanced Barriers, Scoped Sync, VRS soft, lit water, DXIL 4031, RAGE 9 LOD/cull/tree/volumetric/shadow
+# patches and the F1 live settings menu. Every default is overridable: define VICTORY_* before running.
 .\Play-VIctory.cmd
 
 # 4 GB / low-VRAM preset:
 .\Play-VIctory-4GB.cmd
 ```
 
+Tuning knobs worth knowing (all optional, set before launching):
+
+| Variable | Default | Effect |
+| :--- | :---: | :--- |
+| `VICTORY_LOD_SCALE` | `0.25` | World LOD distance (`stock` = game default `0.50`) |
+| `VICTORY_SMALL_CULL` | `4.5` | Culls tiny distant objects |
+| `VICTORY_TREE_QUALITY` | `med` | `low` / `med` / `high` / `ultra` |
+| `VICTORY_VOLUMETRIC_QUALITY` | `0` | Fog / volumetric quality tier |
+| `VICTORY_VRS` | `soft` | `0` turns VRS off |
+| `VICTORY_WATER_LIGHT` | `1` | `0` skips the lit-water pass (saves ~0.3 ms, water goes dark) |
+| `VICTORY_GPU_PASS_PROF` | off | e.g. `60` prints per-shader GPU timings with RAGE 9 names |
+
+The profile was tuned on an RTX 3060 12 GB + Ryzen 5 5600X (6 cores) + HDD. On 8 GB cards use `Play-VIctory-4GB.cmd`; on weaker GPUs lower `VICTORY_OUTPUT` or `VICTORY_DLSS_MODE`.
+
 Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` / `1024`), LOD scale, small-object culling, vehicle LOD bias, DLSS mode/preset, and FSR 3 Frame Gen live.
 
-### 3. Pre-Compile Shaders & Pipelines (Recommended After Updates)
+### 4. Pre-Compile Shaders & Pipelines (Recommended After Updates)
 
 ```powershell
 .\Warm-Shaders.cmd
