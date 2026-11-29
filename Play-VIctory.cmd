@@ -2,7 +2,10 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 :: VIctory-Hydra portable launcher (verified RTX / D3D12 performance + visual baseline).
-:: Override any setting by defining VICTORY_* in your shell before running this script.
+:: Put persistent personal overrides in victory.user.cmd (git-ignored, kept on updates),
+:: or define VICTORY_* in your shell before running this script.
+
+if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
 
 if not defined VICTORY_GAME_DIR (
   for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; foreach($f in @('%~dp0victory.toml','%~dp0victory.example.toml')){ if(Test-Path $f){ foreach($l in Get-Content $f){ if($l -match '^\s*game_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $v=$Matches[1].Trim(); if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"

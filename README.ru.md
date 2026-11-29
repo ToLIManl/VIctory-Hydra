@@ -182,7 +182,13 @@ cargo build --release --locked -p victory
 $env:VICTORY_GAME_DIR = "D:\Games\MyDump"
 ```
 
-Либо скопируйте `victory.example.toml` в `victory.toml` (игнорируется git) и укажите `game_dir`.
+Либо скопируйте `victory.example.toml` в `victory.toml` (игнорируется git) и укажите `game_dir`. Свои постоянные `set VICTORY_*=...` храните в файле `victory.user.cmd` (тоже игнорируется git; автоматически подгружается в начале `Play-VIctory.cmd` и `Play-VIctory-4GB.cmd`).
+
+### 2б. Обновление без сброса настроек
+
+Запустите **`.\Update-VIctory.cmd`** (или просто двойным кликом):
+- Сохраняет `victory.toml`, `victory-settings.txt` (настройки из меню `F1`) и `victory.user.cmd`, а если вы правили `victory.example.toml` напрямую — автоматически перенесёт путь в `victory.toml`.
+- Безопасно прячет и возвращает ручные правки файлов перед `git pull` и сам пересобирает `victory.exe` (`cargo build --release`).
 
 ### 3. Запуск
 

@@ -13,6 +13,10 @@
 
 # Local configuration and agent notes (contain paths to YOUR files)
 /victory.toml
+/victory-settings.txt
+/victory-settings*.txt
+/victory.user.cmd
+/.victory-backup/
 /HANDOFF.md
 /bench/
 /.swarm_work/

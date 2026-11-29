@@ -182,7 +182,13 @@ Set `VICTORY_GAME_DIR` to the folder containing your `game_scarlett_master.exe` 
 $env:VICTORY_GAME_DIR = "D:\Games\MyDump"
 ```
 
-Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`.
+Alternatively, copy `victory.example.toml` to `victory.toml` (git-ignored) and set `game_dir`. For any custom `set VICTORY_*` flags you want to keep across updates, put them in `victory.user.cmd` (also git-ignored; loaded automatically before defaults by `Play-VIctory.cmd` and `Play-VIctory-4GB.cmd`).
+
+### 2b. Updating Without Losing Settings
+
+Run **`.\Update-VIctory.cmd`** (or double-click it):
+- Preserves `victory.toml`, `victory-settings.txt` (your `F1` menu choices), and `victory.user.cmd` (and auto-migrates edits from `victory.example.toml` into `victory.toml`).
+- Stashes any manual edits on tracked files before `git pull`, restores them, and automatically rebuilds `victory.exe` (`cargo build --release`).
 
 ### 3. Launch
 
