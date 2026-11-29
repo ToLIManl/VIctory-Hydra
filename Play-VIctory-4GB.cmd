@@ -16,7 +16,7 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo ERROR: Could not find game_scarlett_master.exe in: 1>&2
   echo   "%VICTORY_GAME_DIR%" 1>&2
   echo Copy victory.example.toml to victory.toml and set game_dir, or set VICTORY_GAME_DIR. 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 set "runner=%~dp0target\release\victory.exe"
@@ -24,7 +24,7 @@ if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 
@@ -38,10 +38,11 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
   echo Run .\Setup-VIctory.cmd or .\Get-Agility-SDK.cmd to download it automatically. 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
+if not defined VICTORY_HAIR set "VICTORY_HAIR=1"
 
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 set "VICTORY_AMBIENT_AIR=1.5"

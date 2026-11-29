@@ -333,8 +333,8 @@ const ITEMS: &[Item] = &[
         var: "VICTORY_HAIR",
         label: "HAIR STRANDS",
         values: &[
-            ("0", "OFF (DEFAULT)"),
-            ("1", "ON (EXPERIMENTAL)"),
+            ("1", "ON (DEFAULT)"),
+            ("0", "OFF (FAST)"),
         ],
         live: false,
     },

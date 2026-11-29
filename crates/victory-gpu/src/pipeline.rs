@@ -173,27 +173,27 @@ fn idle_without_rays(container: &[u8]) -> bool {
     !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
 }
 
-/// Whether `VICTORY_HAIR` enables the hair-strand shaders (off by default:
-/// `0`/`false`/`no`/`off` or unset keep them skipped; `1`/`true`/`yes`/`on` runs them).
-#[cfg(windows)]
-pub(super) fn hair_enabled() -> bool {
-    static RUN: OnceLock<bool> = OnceLock::new();
-    *RUN.get_or_init(|| {
-        std::env::var("VICTORY_HAIR").ok().is_some_and(|v| {
-            let t = v.trim();
-            !t.is_empty()
-                && !t.eq_ignore_ascii_case("0")
-                && !t.eq_ignore_ascii_case("false")
-                && !t.eq_ignore_ascii_case("no")
-                && !t.eq_ignore_ascii_case("off")
-        })
+/// Parses `VICTORY_HAIR` (`on` by default; `0`/`false`/`no`/`off` disables it).
+fn parse_hair_flag(value: Option<&str>) -> bool {
+    value.is_none_or(|v| {
+        let t = v.trim();
+        !t.eq_ignore_ascii_case("0")
+            && !t.eq_ignore_ascii_case("false")
+            && !t.eq_ignore_ascii_case("no")
+            && !t.eq_ignore_ascii_case("off")
     })
 }
 
+/// Whether `VICTORY_HAIR` enables the hair-strand shaders (on by default;
+/// `0`/`false`/`no`/`off` skips them).
+#[cfg(windows)]
+pub(super) fn hair_enabled() -> bool {
+    static RUN: OnceLock<bool> = OnceLock::new();
+    *RUN.get_or_init(|| parse_hair_flag(std::env::var("VICTORY_HAIR").ok().as_deref()))
+}
+
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name. `VICTORY_HAIR=1` has them run.
-/// shortcut: left out, as some of them do not translate (an address from a
-/// phi) and the others draw lines all over the screen without them.
+/// strands, by its name (`VICTORY_HAIR=0` skips them).
 #[cfg(windows)]
 fn hair_strands(container: &[u8]) -> bool {
     const NAMES: [&[u8]; 18] = [
@@ -1170,6 +1170,16 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hair_flag_defaults_on_and_honors_off() {
+        assert!(parse_hair_flag(None));
+        assert!(parse_hair_flag(Some("")));
+        assert!(parse_hair_flag(Some("1")));
+        assert!(!parse_hair_flag(Some("0")));
+        assert!(!parse_hair_flag(Some(" false ")));
+        assert!(!parse_hair_flag(Some("OFF")));
+    }
+
     #[cfg(all(windows, feature = "diagnostics"))]
     #[test]
     fn skip_hashes_accepts_full_hashes_only() {

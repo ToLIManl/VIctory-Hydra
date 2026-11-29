@@ -77,8 +77,11 @@ fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
 }
 
 fn bvh_only_skin(shaders: &[Arc<Shader>]) -> bool {
-    named(shaders, b"CSComputeSkinning")
-        || (!super::hair_enabled() && named(shaders, b"CSGenerateHairVB"))
+    bvh_only_skin_with(super::hair_enabled(), shaders)
+}
+
+fn bvh_only_skin_with(hair: bool, shaders: &[Arc<Shader>]) -> bool {
+    named(shaders, b"CSComputeSkinning") || (!hair && named(shaders, b"CSGenerateHairVB"))
 }
 
 fn bvh_only_trace(shaders: &[Arc<Shader>]) -> bool {
@@ -932,9 +935,11 @@ mod tests {
                 masked_twin: OnceLock::new(),
             })]
         };
-        // BVH-only skinning matches dead work, never picture skinning.
+        // BVH-only skinning matches dead work, never picture skinning; hair VB
+        // is skipped only when hair is disabled.
         assert!(bvh_only_skin(&shader("compute", b"CSComputeSkinningRigidVelocity_1c34db0a_Wrapped")));
-        assert!(bvh_only_skin(&shader("compute", b"CSGenerateHairVB_00112233_Wrapped")));
+        assert!(bvh_only_skin_with(false, &shader("compute", b"CSGenerateHairVB_00112233_Wrapped")));
+        assert!(!bvh_only_skin_with(true, &shader("compute", b"CSGenerateHairVB_00112233_Wrapped")));
         assert!(!bvh_only_skin(&shader("compute", b"CS_PedStandardSkinning_3_00aa11bb_Wrapped")));
         assert!(!bvh_only_skin(&shader("compute", b"CS_PosOnlyLodSkinning_foo")));
         assert!(!bvh_only_skin(&shader("compute", b"computeclothSkinning")));

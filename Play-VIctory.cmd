@@ -26,7 +26,7 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo   2^) Or set it in your terminal before launching: 1>&2
   echo        set VICTORY_GAME_DIR=D:\path\to\folder\with\game_scarlett_master.exe 1>&2
   echo. 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 
@@ -35,7 +35,7 @@ if not exist "%runner%" set "runner=%~dp0victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
 if not exist "%runner%" (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 
@@ -49,7 +49,7 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
   echo Run .\Setup-VIctory.cmd or .\Get-Agility-SDK.cmd to download it automatically. 1>&2
-  echo %cmdcmdline% | find /i "/c" >nul && pause
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
 
@@ -188,6 +188,7 @@ if not defined VICTORY_RESINFO_D16 set "VICTORY_RESINFO_D16=1"
 if not defined VICTORY_COMPUTE_WINDOW_COHERENCE set "VICTORY_COMPUTE_WINDOW_COHERENCE=1"
 :: Lit reflective water (about 0.3 ms measured on RTX 3060; the Wave64 pairing fix removed the dark blocks).
 if not defined VICTORY_WATER_LIGHT set "VICTORY_WATER_LIGHT=1"
+if not defined VICTORY_HAIR set "VICTORY_HAIR=1"
 if not defined VICTORY_LEAVE_OUT set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298,49f7165e4cfef27a,5d113aa6830760b6"
 if not defined VICTORY_SKIP_RT_TRACE set "VICTORY_SKIP_RT_TRACE=1"
 if not defined VICTORY_SKIP_RT_SKIN set "VICTORY_SKIP_RT_SKIN=1"
