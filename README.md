@@ -212,7 +212,7 @@ Tuning knobs worth knowing (all optional, set before launching):
 
 The profile was tuned on an RTX 3060 12 GB + Ryzen 5 5600X (6 cores) + HDD. On 8 GB cards use `Play-VIctory-4GB.cmd`; on weaker GPUs lower `VICTORY_OUTPUT` or `VICTORY_DLSS_MODE`.
 
-Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` / `1024`), LOD scale, small-object culling, vehicle LOD bias, DLSS mode/preset, and FSR 3 Frame Gen live.
+Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` / `1024`), LOD scale, small-object culling, vehicle LOD bias, DLSS mode/preset, FSR 3 Frame Gen, and KBM/mouse sensitivity live. The `F1` menu supports both keyboard and mouse (hover, left-click / `<` / right-click to change values, mouse wheel to scroll). Standard PC keyboard + mouse controls (`VICTORY_KBM_GTA=1`) are on by default (`WASD`, mouse look, `LMB`/`RMB`, `Space`, `Shift`, `F`, `Q`, `Ctrl`, `R`, `Tab`, `~`/`F2` to toggle cursor lock) and work alongside physical XInput controllers.
 
 ### 4. Pre-Compile Shaders & Pipelines (Recommended After Updates)
 

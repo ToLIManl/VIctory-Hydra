@@ -11,16 +11,23 @@
 //! immediately on the next frame; startup items save to `VICTORY_MENU_FILE`
 //! (default `victory-settings.txt` next to the runner) and apply on restart.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
+    GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
+    VK_UP,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowInfo,
+    GetWindowThreadProcessId, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, WH_MOUSE_LL, WINDOWINFO,
+    WM_MOUSEWHEEL,
+};
 
 use super::font::{colours, glyph};
 use super::{Host, HostList, transition};
@@ -46,6 +53,31 @@ const OFF_ON: &[(&str, &str)] = &[("0", "OFF"), ("1", "ON")];
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
+    Item {
+        var: "VICTORY_KBM_GTA",
+        label: "KEYBOARD + MOUSE PAD",
+        values: ON_OFF,
+        live: true,
+    },
+    Item {
+        var: "VICTORY_MOUSE_SENS",
+        label: "MOUSE SENSITIVITY",
+        values: &[
+            ("1.0", "1.0 (DEFAULT)"),
+            ("0.5", "0.5"),
+            ("0.75", "0.75"),
+            ("1.5", "1.5"),
+            ("2.0", "2.0"),
+            ("3.0", "3.0"),
+        ],
+        live: true,
+    },
+    Item {
+        var: "VICTORY_MOUSE_INVERT_Y",
+        label: "MOUSE INVERT Y",
+        values: OFF_ON,
+        live: true,
+    },
     Item {
         var: "VICTORY_AMBIENT",
         label: "AMBIENT LIGHT",
@@ -459,6 +491,137 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     })
 }
 
+/// What the mouse did over the game window while the menu is open; positions are in client pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Click {
+    Move,
+    Left,
+    Right,
+    /// Wheel travel, 120 per notch, positive away from the user (scroll up).
+    Wheel(i32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mouse {
+    what: Click,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// Wheel travel gathered by the low-level hook while the menu is open.
+static WHEEL: AtomicI32 = AtomicI32::new(0);
+
+/// Never blocks and always passes the event on: it only counts wheel notches for the menu.
+unsafe extern "system" fn wheel_hook(code: i32, wparam: usize, lparam: isize) -> isize {
+    if code >= 0 && wparam as u32 == WM_MOUSEWHEEL && crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
+        // SAFETY: for WM_MOUSEWHEEL the system passes a valid MSLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        WHEEL.fetch_add(i32::from((info.mouseData >> 16) as i16), Ordering::Relaxed);
+    }
+    // SAFETY: forwards the arguments untouched.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+fn mouse() -> &'static Mutex<Vec<Mouse>> {
+    static QUEUE: OnceLock<Mutex<Vec<Mouse>>> = OnceLock::new();
+    QUEUE.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("settings menu wheel".into()).spawn(|| {
+            // SAFETY: a hook on this thread, which pumps messages for it; the callback only counts.
+            unsafe {
+                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(wheel_hook), GetModuleHandleW(std::ptr::null()), 0);
+                if hook.is_null() {
+                    return;
+                }
+                let mut message: MSG = std::mem::zeroed();
+                while GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) > 0 {}
+            }
+        });
+        let _ = std::thread::Builder::new().name("settings menu mouse".into()).spawn(|| {
+            let mut was = [false; 2];
+            let mut last = (i32::MIN, i32::MIN);
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+                let wheel = WHEEL.swap(0, Ordering::Relaxed);
+                let mut process = 0;
+                // SAFETY: plain queries; room for the answer.
+                let hwnd = unsafe { GetForegroundWindow() };
+                unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
+                let down = [VK_LBUTTON, VK_RBUTTON]
+                    // SAFETY: a plain query.
+                    .map(|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+                let open = crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed);
+                // SAFETY: zeroed plain-data struct whose size field is set before the call.
+                let mut info: WINDOWINFO = unsafe { std::mem::zeroed() };
+                info.cbSize = size_of::<WINDOWINFO>() as u32;
+                let mut at = POINT { x: 0, y: 0 };
+                // SAFETY: valid out pointers.
+                let known = unsafe { GetWindowInfo(hwnd, &mut info) } != 0 && unsafe { GetCursorPos(&mut at) } != 0;
+                let rc = info.rcClient;
+                let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+                let inside = known && w > 0 && h > 0 && at.x >= rc.left && at.x < rc.right && at.y >= rc.top && at.y < rc.bottom;
+                if !open || process != std::process::id() || !inside {
+                    // A button already held when the cursor arrives is not a click.
+                    was = down;
+                    last = (i32::MIN, i32::MIN);
+                    continue;
+                }
+                let (x, y) = (at.x - rc.left, at.y - rc.top);
+                let mut queue = mouse().lock().unwrap_or_else(|e| e.into_inner());
+                if queue.len() > 256 {
+                    queue.clear();
+                }
+                if (x, y) != last {
+                    last = (x, y);
+                    queue.push(Mouse { what: Click::Move, x, y, w, h });
+                }
+                for (i, what) in [Click::Left, Click::Right].into_iter().enumerate() {
+                    if down[i] && !was[i] {
+                        queue.push(Mouse { what, x, y, w, h });
+                    }
+                    was[i] = down[i];
+                }
+                if wheel != 0 {
+                    queue.push(Mouse { what: Click::Wheel(wheel), x, y, w, h });
+                }
+            }
+        });
+        Mutex::new(Vec::new())
+    })
+}
+
+/// Where the open menu box sits on the back buffer.
+#[derive(Clone, Copy, Debug)]
+struct Geom {
+    at: (u32, u32),
+    scale: u32,
+    back: (u32, u32),
+}
+
+/// The menu row and text column under a client-pixel position, if any.
+/// `top` is the first visible row, `total` the number of rows (settings and actions).
+fn hit(geom: Geom, top: usize, total: usize, m: &Mouse) -> Option<(usize, u32)> {
+    if m.w <= 0 || m.h <= 0 {
+        return None;
+    }
+    let bx = i64::from(m.x) * i64::from(geom.back.0) / i64::from(m.w);
+    let by = i64::from(m.y) * i64::from(geom.back.1) / i64::from(m.h);
+    let scale = i64::from(geom.scale.max(1));
+    let cell_x = (bx - i64::from(geom.at.0)) / scale - i64::from(RIM);
+    let cell_y = (by - i64::from(geom.at.1)) / scale - i64::from(RIM);
+    if bx < i64::from(geom.at.0) || by < i64::from(geom.at.1) || cell_x < 0 || cell_y < 0 {
+        return None;
+    }
+    let col = (cell_x / i64::from(CELL.0)) as u32;
+    let line = (cell_y / i64::from(CELL.1)) as usize;
+    if col >= COLUMNS || !(3..3 + ROWS).contains(&line) {
+        return None;
+    }
+    let row = top + (line - 3);
+    (row < total).then_some((row, col))
+}
+
 const fn box_size(columns: u32, lines: u32, scale: u32) -> (u32, u32) {
     ((columns * CELL.0 + 2 * RIM) * scale, (lines * CELL.1 + 2 * RIM) * scale)
 }
@@ -651,6 +814,9 @@ pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
     at: usize,
+    /// First visible row: moves only when the selection leaves the window, so hovering never scrolls.
+    top: usize,
+    geom: Option<Geom>,
     note: String,
     changed: bool,
     painted: Option<String>,
@@ -661,6 +827,7 @@ pub(super) struct Menu {
 impl Menu {
     pub(super) fn new() -> Menu {
         let _ = keys();
+        let _ = mouse();
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
@@ -669,6 +836,8 @@ impl Menu {
             started: values.clone(),
             values,
             at: 0,
+            top: 0,
+            geom: None,
             note: String::new(),
             changed: true,
             painted: None,
@@ -683,10 +852,10 @@ impl Menu {
 
     fn lines(&self) -> Vec<String> {
         let total = ITEMS.len() + ACTIONS.len();
-        let first = self.at.saturating_sub(ROWS / 2).min(total.saturating_sub(ROWS));
+        let first = self.top.min(total.saturating_sub(ROWS));
         let mut out = vec![
             "VICTORY-HYDRA SETTINGS              F1 / ESC CLOSES".to_owned(),
-            "UP/DOWN PICK   LEFT/RIGHT CHANGE   ENTER RUNS ACTION".to_owned(),
+            "ARROWS+ENTER OR MOUSE: CLICK/R-CLICK/WHEEL".to_owned(),
             String::new(),
         ];
         for row in first..(first + ROWS).min(total) {
@@ -862,9 +1031,65 @@ impl Menu {
         self.note = "RESET. LAUNCHER DEFAULTS ON NEXT START".to_owned();
     }
 
+    /// Keeps the selected row inside the visible window of rows.
+    fn follow(&mut self) {
+        let total = ITEMS.len() + ACTIONS.len();
+        if self.at < self.top {
+            self.top = self.at;
+        } else if self.at >= self.top + ROWS {
+            self.top = self.at + 1 - ROWS;
+        }
+        self.top = self.top.min(total.saturating_sub(ROWS));
+    }
+
+    fn run_action(&mut self, action: usize) {
+        match action {
+            0 => {
+                if self.save() {
+                    self.restart();
+                }
+            }
+            1 => {
+                self.save();
+            }
+            2 => self.reset(),
+            _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
+        }
+    }
+
+    fn mouse_event(&mut self, m: Mouse) {
+        let total = ITEMS.len() + ACTIONS.len();
+        match m.what {
+            Click::Wheel(travel) => {
+                let steps = (travel / 120).clamp(-3, 3);
+                let steps = if steps == 0 { travel.signum() } else { steps };
+                // Wheel up moves the selection up, as in any list.
+                self.at = (self.at as isize - steps as isize).clamp(0, total as isize - 1) as usize;
+                self.top = (self.top as isize - steps as isize)
+                    .clamp(0, total.saturating_sub(ROWS) as isize) as usize;
+            }
+            click => {
+                let Some(geom) = self.geom else { return };
+                let Some((row, col)) = hit(geom, self.top, total, &m) else { return };
+                self.at = row;
+                match click {
+                    Click::Left if row < ITEMS.len() => {
+                        // The "<" and its padding step back, anywhere else steps forward.
+                        self.change(row, if (24..=26).contains(&col) { -1 } else { 1 });
+                    }
+                    Click::Left => self.run_action(row - ITEMS.len()),
+                    Click::Right if row < ITEMS.len() => self.change(row, -1),
+                    _ => {}
+                }
+            }
+        }
+        self.changed = true;
+    }
+
     pub(super) fn frame(&mut self) {
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
-        if pressed.is_empty() {
+        let clicks = std::mem::take(&mut *mouse().lock().unwrap_or_else(|e| e.into_inner()));
+        if pressed.is_empty() && clicks.is_empty() {
             return;
         }
         let total = ITEMS.len() + ACTIONS.len();
@@ -885,22 +1110,17 @@ impl Menu {
                 VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
                 VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
                 VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
-                VK_RETURN => match self.at - ITEMS.len() {
-                    0 => {
-                        if self.save() {
-                            self.restart();
-                        }
-                    }
-                    1 => {
-                        self.save();
-                    }
-                    2 => self.reset(),
-                    _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
-                },
+                VK_RETURN => self.run_action(self.at - ITEMS.len()),
                 _ => {}
             }
             self.changed = true;
         }
+        if Self::open() {
+            for m in clicks {
+                self.mouse_event(m);
+            }
+        }
+        self.follow();
     }
 
     pub(super) fn draw(
@@ -961,6 +1181,7 @@ impl Menu {
         } else {
             ((width - w) / 2, (height - h) / 2)
         };
+        self.geom = line.is_none().then_some(Geom { at, scale, back: (width, height) });
         buffers.copy(&list.list, back, at, (w, h), (width, height));
     }
 }
@@ -1102,6 +1323,8 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
         "VICTORY_VRS" => {
             crate::vrs::set_live(value);
         }
+        // Read from the environment on every pad poll by the input module.
+        "VICTORY_KBM_GTA" | "VICTORY_MOUSE_SENS" | "VICTORY_MOUSE_INVERT_Y" => {}
         other => {
             if ITEMS.iter().any(|item| item.var == other)
                 || matches!(
@@ -1138,6 +1361,8 @@ mod tests {
             values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
             started: Vec::new(),
             at: 0,
+            top: 0,
+            geom: None,
             note: String::new(),
             changed: false,
             painted: None,
@@ -1167,6 +1392,8 @@ mod tests {
             values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
             started: Vec::new(),
             at: 0,
+            top: 0,
+            geom: None,
             note: String::new(),
             changed: false,
             painted: None,
@@ -1181,5 +1408,90 @@ mod tests {
         assert_eq!(menu.values[0], ITEMS[0].values[0].0);
         menu.change(0, -1);
         assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
+    }
+
+    fn geom() -> Geom {
+        // A 1080p back buffer shown 1:1 with the box centred, scale 2.
+        let (w, h) = size(2);
+        Geom { at: ((1920 - w) / 2, (1080 - h) / 2), scale: 2, back: (1920, 1080) }
+    }
+
+    fn at_cell(g: Geom, col: u32, line: u32) -> Mouse {
+        Mouse {
+            what: Click::Left,
+            x: (g.at.0 + (RIM + col * CELL.0 + 1) * g.scale) as i32,
+            y: (g.at.1 + (RIM + line * CELL.1 + 1) * g.scale) as i32,
+            w: 1920,
+            h: 1080,
+        }
+    }
+
+    #[test]
+    fn mouse_hits_the_row_under_the_cursor() {
+        let g = geom();
+        let total = ITEMS.len() + ACTIONS.len();
+        // Line 3 is the first row; with the window scrolled by 5 it is row 5.
+        assert_eq!(hit(g, 5, total, &at_cell(g, 25, 3)), Some((5, 25)));
+        assert_eq!(hit(g, 0, total, &at_cell(g, 30, 4)), Some((1, 30)));
+        // Header lines, the footer and cells right of the box hit nothing.
+        assert_eq!(hit(g, 0, total, &at_cell(g, 5, 1)), None);
+        assert_eq!(hit(g, 0, total, &at_cell(g, 5, 3 + ROWS as u32)), None);
+        assert_eq!(hit(g, 0, total, &at_cell(g, COLUMNS, 3)), None);
+        // Left of / above the box.
+        let outside = Mouse { what: Click::Move, x: 3, y: 3, w: 1920, h: 1080 };
+        assert_eq!(hit(g, 0, total, &outside), None);
+    }
+
+    #[test]
+    fn mouse_hits_follow_the_window_scaling() {
+        let g = geom();
+        let total = ITEMS.len() + ACTIONS.len();
+        // The window's client area is half the back buffer: positions are halved.
+        let full = at_cell(g, 10, 5);
+        let half = Mouse { x: full.x / 2, y: full.y / 2, w: 960, h: 540, ..full };
+        assert_eq!(hit(g, 0, total, &half), hit(g, 0, total, &full));
+        assert!(hit(g, 0, total, &half).is_some());
+    }
+
+    #[test]
+    fn clicks_change_values_and_run_actions_and_the_wheel_moves() {
+        let g = geom();
+        let total = ITEMS.len() + ACTIONS.len();
+        let mut menu = Menu {
+            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
+            started: Vec::new(),
+            at: 0,
+            top: 0,
+            geom: Some(g),
+            note: String::new(),
+            changed: false,
+            painted: None,
+            buffers: None,
+            failed: false,
+        };
+        menu.started = menu.values.clone();
+        // A non-live row so the test touches no environment variable.
+        let row = ITEMS.iter().position(|i| !live(i) && i.values.len() > 2).expect("a non-live setting");
+        menu.top = row.min(total.saturating_sub(ROWS));
+        let line = 3 + (row - menu.top) as u32;
+        menu.mouse_event(at_cell(g, 40, line));
+        assert_eq!(menu.at, row);
+        assert_eq!(menu.values[row], ITEMS[row].values[1].0, "left click, away from the arrow, steps forward");
+        menu.mouse_event(at_cell(g, 25, line));
+        assert_eq!(menu.values[row], ITEMS[row].values[0].0, "left click on the < steps back");
+        menu.mouse_event(Mouse { what: Click::Right, ..at_cell(g, 40, line) });
+        assert_eq!(menu.values[row], ITEMS[row].values[ITEMS[row].values.len() - 1].0, "right click steps back");
+        // The wheel moves the selection by one row per notch and never past the ends.
+        menu.at = 3;
+        menu.mouse_event(Mouse { what: Click::Wheel(-120), ..at_cell(g, 40, line) });
+        assert_eq!(menu.at, 4);
+        menu.mouse_event(Mouse { what: Click::Wheel(120), ..at_cell(g, 40, line) });
+        assert_eq!(menu.at, 3);
+        menu.at = 0;
+        menu.mouse_event(Mouse { what: Click::Wheel(120), ..at_cell(g, 40, line) });
+        assert_eq!(menu.at, 0);
+        menu.at = total - 1;
+        menu.mouse_event(Mouse { what: Click::Wheel(-120), ..at_cell(g, 40, line) });
+        assert_eq!(menu.at, total - 1);
     }
 }

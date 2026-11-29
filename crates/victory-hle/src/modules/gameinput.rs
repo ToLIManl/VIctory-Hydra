@@ -136,34 +136,34 @@ fn parse_env_flag(value: &str) -> bool {
     )
 }
 
-/// GTA V PC-style keyboard + mouse stand-in pad (`VICTORY_KBM_GTA=1`).
-/// Off by default so the existing keyboard table and tests stay unchanged.
+/// Parses an on-by-default switch: only `0`, `false`, `no` and `off` turn it off.
+fn parse_env_default_on(value: Option<&str>) -> bool {
+    value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+}
+
+/// GTA V PC-style keyboard + mouse stand-in pad. On by default
+/// (`VICTORY_KBM_GTA=0` brings back the plain keyboard table). Read on every
+/// poll, so the F1 menu switches it live. Physical controllers keep working
+/// next to it: the stand-in is merged with them.
 fn gta_kbm() -> bool {
-    static ENABLED: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_KBM_GTA").is_ok_and(|v| parse_env_flag(&v)));
-    *ENABLED
+    parse_env_default_on(std::env::var("VICTORY_KBM_GTA").ok().as_deref())
 }
 
 /// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
 /// (`VICTORY_MOUSE_SENS`, default `1.0`).
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
-    static SENS: LazyLock<f32> = LazyLock::new(|| {
-        std::env::var("VICTORY_MOUSE_SENS")
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(1.0)
-    });
-    *SENS
+    std::env::var("VICTORY_MOUSE_SENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0)
 }
 
-/// Invert mouse Y axis for `VICTORY_KBM_GTA=1` (`VICTORY_MOUSE_INVERT_Y=1`).
+/// Invert mouse Y axis (`VICTORY_MOUSE_INVERT_Y=1`); read live like the sensitivity.
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
-    static INVERT: LazyLock<bool> =
-        LazyLock::new(|| std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v)));
-    *INVERT
+    std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v))
 }
 
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
@@ -2022,10 +2022,9 @@ mod tests {
         assert_eq!(
             pad(r),
             PadState {
-                buttons: A,
+                buttons: A | RIGHT_STICK,
                 left_y: 1.0,
                 right_x: 1.0,
-                right_trigger: 1.0,
                 ..Default::default()
             }
         );
