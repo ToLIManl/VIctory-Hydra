@@ -225,6 +225,15 @@ pub fn asked_tess_low() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
 }
 
+/// Reads `VICTORY_RING_INIT_GUARD` (`1`/`on`/`true` = guards `sub_144FD1B20`'s Frame-0 call to
+/// `sub_140122190` until RAGE 9's ring #1 base & state globals are initialized by `sub_140CC8170`,
+/// eliminating the intermittent `+0x31f50` `__debugbreak()` startup race under fast NVMe loads).
+pub fn asked_ring_init_guard() -> bool {
+    std::env::var("VICTORY_RING_INIT_GUARD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
 /// Verified image RVA of the `u32[4]` shadow map resolution table
 /// `[1536, 1280, 2048, 4096]` in `game_scarlett_master.exe` `1.0.2.1`.
 pub const SHADOW_TABLE_RVA: usize = 0x63deff8;
@@ -452,6 +461,73 @@ pub const TESS_DEEPSURF_CALL: Site = Site {
         0xe8, 0xb7, 0x42, 0x3c, 0x00, // call +0x2607a00
     ],
 };
+
+/// Verified image RVAs for RAGE 9's GPU constant ring #1 (initialized by `sub_140CC8170`):
+/// - `RING_BASE1_RVA` (`+0x77ae318`): `qword_1477AE310[1]` base pointer.
+/// - `RING_STATE1_RVA` (`+0x77ae348`): `ymmword_1477AE340[1]` `(limit<<32)|offset` state (`0` -> `+0x31f50` trap).
+/// - `RING_GUARD_TARGET_RVA` (`+0x122190`): `sub_140122190` called from `sub_144FD1B20`.
+pub const RING_BASE1_RVA: usize = 0x77ae318;
+pub const RING_STATE1_RVA: usize = 0x77ae348;
+pub const RING_GUARD_TARGET_RVA: usize = 0x122190;
+
+/// `+0x4fd1c2b`..`+0x4fd1c3e` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_144FD1B20` render-thread call `if (qword_149AAE570) sub_140122190(qword_149AAE570, 1)`.
+pub const RING_INIT_GUARD_CALL: Site = Site {
+    at: 0x4fd1c2b,
+    what: "Frame-0 ring-init guard call site",
+    bytes: &[
+        0x48, 0x8b, 0x0d, 0x3e, 0xc9, 0xad, 0x04, // mov rcx, [+0x9aae570]
+        0x48, 0x85, 0xc9, // test rcx, rcx
+        0x74, 0x07, // jz +7
+        0xb2, 0x01, // mov dl, 1
+        0xe8, 0x52, 0x05, 0x15, 0xfb, // call +0x122190
+    ],
+};
+
+/// `+0x5f40970`..`+0x5f4098a` (`game_scarlett_master.exe` `1.0.2.1`): 26 bytes of
+/// 16-byte-aligned `0xCC` executable slack padding at the end of `.text`
+/// (`vsize=0x5f3f966`, `rsize=0x5f3fa00`).
+pub const RING_INIT_GUARD_CAVE: Site = Site {
+    at: 0x5f40970,
+    what: "Frame-0 ring-init guard .text cave",
+    bytes: &[0xcc; 26],
+};
+
+/// Replacement bytes for [`RING_INIT_GUARD_CAVE`] (`26` bytes):
+/// skips `sub_140122190` on Frame 0 while `qword_1477AE318 == 0 || qword_1477AE348 == 0`,
+/// otherwise tail-calls directly into `sub_140122190` with zero register or stack overhead.
+pub fn ring_init_guard_cave_code() -> Vec<u8> {
+    let c = RING_INIT_GUARD_CAVE.at as i64;
+    let base1_disp = (RING_BASE1_RVA as i64 - (c + 8)) as i32;
+    let state1_disp = (RING_STATE1_RVA as i64 - (c + 18)) as i32;
+    let target_rel = (RING_GUARD_TARGET_RVA as i64 - (c + 25)) as i32;
+    ring_init_guard_cave_code_with_disps(base1_disp, state1_disp, target_rel)
+}
+
+fn ring_init_guard_cave_code_with_disps(base1_disp: i32, state1_disp: i32, target_rel: i32) -> Vec<u8> {
+    let mut code = Vec::with_capacity(26);
+    code.extend_from_slice(&[0x48, 0x83, 0x3d]); // cmp qword ptr [rip+disp], 0  [0..8]
+    code.extend_from_slice(&base1_disp.to_le_bytes());
+    code.push(0x00);
+    code.extend_from_slice(&[0x74, 0x0f]); // je +15 (to ret at [25])             [8..10]
+    code.extend_from_slice(&[0x48, 0x83, 0x3d]); // cmp qword ptr [rip+disp], 0  [10..18]
+    code.extend_from_slice(&state1_disp.to_le_bytes());
+    code.push(0x00);
+    code.extend_from_slice(&[0x74, 0x05]); // je +5  (to ret at [25])             [18..20]
+    code.push(0xe9); // jmp rel32 (tail-call sub_140122190)                       [20..25]
+    code.extend_from_slice(&target_rel.to_le_bytes());
+    code.push(0xc3); // ret                                                       [25]
+    code
+}
+
+/// Replacement bytes for [`RING_INIT_GUARD_CALL`] (`19` bytes): retargets `call +0x122190`
+/// to [`RING_INIT_GUARD_CAVE`].
+pub fn ring_init_guard_call_code() -> Vec<u8> {
+    let mut code = RING_INIT_GUARD_CALL.bytes.to_vec();
+    let rel = (RING_INIT_GUARD_CAVE.at as i64 - (RING_INIT_GUARD_CALL.at + 19) as i64) as i32;
+    code[15..19].copy_from_slice(&rel.to_le_bytes());
+    code
+}
 
 /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
 /// so `eax` remains `0`, fixing resolution to `128` and mip count to `7`.
@@ -720,6 +796,26 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         record_status("VICTORY_ENGINE_STATUS_TESS_LOW", done);
         println!("engine         {} (low) at title+{:#x}: {done:?}", TESS_DEEPSURF_CALL.what, TESS_DEEPSURF_CALL.at);
     }
+
+    if asked_ring_init_guard() {
+        let changes = [
+            Change {
+                site: &RING_INIT_GUARD_CAVE,
+                code: ring_init_guard_cave_code(),
+            },
+            Change {
+                site: &RING_INIT_GUARD_CALL,
+                code: ring_init_guard_call_code(),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_RING_INIT_GUARD", done);
+        println!(
+            "engine         Frame-0 ring-init race guard at title+{:#x} -> cave+{:#x}: {done:?}",
+            RING_INIT_GUARD_CALL.at, RING_INIT_GUARD_CAVE.at
+        );
+    }
 }
 
 #[cfg(test)]
@@ -841,8 +937,9 @@ mod tests {
                 let s = sec_base + i * 40;
                 let vs = u32::from_le_bytes(pe[s + 8..s + 12].try_into().unwrap()) as usize;
                 let va = u32::from_le_bytes(pe[s + 12..s + 16].try_into().unwrap()) as usize;
+                let rs = u32::from_le_bytes(pe[s + 16..s + 20].try_into().unwrap()) as usize;
                 let raw = u32::from_le_bytes(pe[s + 20..s + 24].try_into().unwrap()) as usize;
-                if rva >= va && rva < va + vs {
+                if rva >= va && rva < va + vs.max(rs) && (rva - va) < rs {
                     return raw + (rva - va);
                 }
             }
@@ -863,6 +960,8 @@ mod tests {
             &TREE_QUAL_2_CALL,
             &SHADOW_ALPHA_PARTICLE,
             &TESS_DEEPSURF_CALL,
+            &RING_INIT_GUARD_CALL,
+            &RING_INIT_GUARD_CAVE,
         ] {
             let off = rva_to_off(site.at);
             assert_eq!(
@@ -881,5 +980,79 @@ mod tests {
             u32::from_le_bytes(pe[tbl_off + 12..tbl_off + 16].try_into().unwrap()),
         ];
         assert_eq!(tiers, [1536, 1280, 2048, 4096]);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn ring_init_guard_geometry_and_live_x64_exec() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        assert_eq!(RING_INIT_GUARD_CALL.bytes.len(), 19);
+        assert_eq!(RING_INIT_GUARD_CAVE.bytes.len(), 26);
+        assert_eq!(rip_target(&RING_INIT_GUARD_CALL, 19), RING_GUARD_TARGET_RVA);
+
+        let call_code = ring_init_guard_call_code();
+        assert_eq!(call_code.len(), 19);
+        let call_rel = i32::from_le_bytes(call_code[15..19].try_into().unwrap());
+        assert_eq!((RING_INIT_GUARD_CALL.at + 19) as i64 + i64::from(call_rel), RING_INIT_GUARD_CAVE.at as i64);
+
+        let cave_code = ring_init_guard_cave_code();
+        assert_eq!(cave_code.len(), 26);
+        let d1 = i32::from_le_bytes(cave_code[3..7].try_into().unwrap());
+        let d2 = i32::from_le_bytes(cave_code[13..17].try_into().unwrap());
+        let jr = i32::from_le_bytes(cave_code[21..25].try_into().unwrap());
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 8) as i64 + i64::from(d1), RING_BASE1_RVA as i64);
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 18) as i64 + i64::from(d2), RING_STATE1_RVA as i64);
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 25) as i64 + i64::from(jr), RING_GUARD_TARGET_RVA as i64);
+
+        // Live-execute the exact 26-byte guard stub on this CPU against mock globals & target.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let stub_off: usize = 0x00;
+            let target_off: usize = 0x40;
+            let base1_off: usize = 0x100;
+            let state1_off: usize = 0x108;
+
+            // Mock target at +0x40: `mov rax, rcx; add rax, rdx; ret` (proves rcx & dl preserved).
+            let target_bytes: [u8; 7] = [0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xc3];
+            std::ptr::copy_nonoverlapping(target_bytes.as_ptr(), mem.add(target_off), target_bytes.len());
+
+            let stub = ring_init_guard_cave_code_with_disps(
+                (base1_off as i64 - (stub_off + 8) as i64) as i32,
+                (state1_off as i64 - (stub_off + 18) as i64) as i32,
+                (target_off as i64 - (stub_off + 25) as i64) as i32,
+            );
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(stub_off), stub.len());
+
+            // Wrapper at +0x80: `xor eax, eax; call stub; ret` so skip returns 0 and call returns rcx+rdx.
+            let wrap_off: usize = 0x80;
+            let call_stub_rel = (stub_off as i64 - (wrap_off + 7) as i64) as i32;
+            let mut wrap = vec![0x31, 0xc0, 0xe8]; // xor eax, eax; call rel32
+            wrap.extend_from_slice(&call_stub_rel.to_le_bytes());
+            wrap.push(0xc3); // ret
+            std::ptr::copy_nonoverlapping(wrap.as_ptr(), mem.add(wrap_off), wrap.len());
+
+            let f: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(mem.add(wrap_off));
+            let base1 = mem.add(base1_off).cast::<u64>();
+            let state1 = mem.add(state1_off).cast::<u64>();
+
+            *base1 = 0;
+            *state1 = 0;
+            assert_eq!(f(0x1000, 1), 0, "must skip when both ring globals are 0");
+            *base1 = 0;
+            *state1 = 0x0040_0000_0000_0000;
+            assert_eq!(f(0x1000, 1), 0, "must skip when base1 is 0");
+            *base1 = 0x3500_0000;
+            *state1 = 0;
+            assert_eq!(f(0x1000, 1), 0, "must skip when state1 is 0");
+            *base1 = 0x3500_0000;
+            *state1 = 0x0040_0000_0000_0000;
+            assert_eq!(f(0x1000, 1), 0x1001, "must tail-call target with rcx & rdx intact once initialized");
+
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
     }
 }
