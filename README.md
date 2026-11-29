@@ -220,6 +220,8 @@ Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` 
 .\Warm-Shaders.cmd
 ```
 
+**If `Warm-Shaders.cmd` flashes and closes**, run it from a terminal opened in the repo folder (not by double-click) to see the error. `error: unexpected argument '--workers'` means an old copy of the script: update the repo (it uses `--jobs` now). To warm exactly the pipelines the game asks for: set `VICTORY_PIPELINE_BOOK=1`, play a few minutes (run around, watch cutscenes), close the game, then run `.\Warm-Shaders.cmd --again`.
+
 Uses `victory warm --used --jobs 6` with matching `VICTORY_SHADER_OPT=4031` + `VICTORY_LDS_ANALYZE=1`. Progress is saved incrementally (`warm-done.txt`), so you can stop (`Ctrl+C`) and resume anytime.
 
 ---
