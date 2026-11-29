@@ -61,6 +61,9 @@ if not "%VICTORY_AUTOTUNE%"=="0" if exist "%~dp0scripts\autotune.ps1" (
   for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\autotune.ps1" "%VICTORY_GAME_DIR%"`) do if not defined %%A set "%%A=%%B"
 )
 
+if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+)
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 

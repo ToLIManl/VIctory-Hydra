@@ -45,7 +45,10 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_HAIR set "VICTORY_HAIR=1"
 
-set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
+if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+)
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_TEXTURE_NO_WAIT=1"

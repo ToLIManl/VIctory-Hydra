@@ -4,6 +4,10 @@ setlocal EnableExtensions DisableDelayedExpansion
 :: Offline shader & D3D12 pipeline pre-compiler (resume-safe via warm-done.txt).
 :: Run after updating your GPU driver or rebuilding the runtime to avoid in-game compile hitches.
 
+if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
+if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+)
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=6"
 if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=4031"

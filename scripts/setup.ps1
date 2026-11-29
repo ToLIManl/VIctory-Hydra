@@ -1,5 +1,6 @@
 ﻿# One-click setup & dependency verifier for VIctory-Hydra on Windows x64.
 # Downloads every official redistributable / runtime SDK the user needs,
+# checks disk space & configures SSD cache automatically (or prompts on HDD),
 # builds the release runtime (unless -SkipBuild), stages Agility SDK 1.620.2
 # next to the built binary, and runs `victory.exe probe` to verify live GPU / D3D12 support.
 param(
@@ -7,14 +8,15 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipNvidia,
     [switch]$SkipAmd,
-    [switch]$Diag
+    [switch]$Diag,
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 
 Write-Host "============================================================================"
-Write-Host "  VIctory-Hydra — Windows x64 Setup & Dependency Verifier (Stage 14)"
+Write-Host "  VIctory-Hydra — Windows x64 Setup & Dependency Verifier (Stage 15)"
 Write-Host "============================================================================"
 Write-Host "Repo root: $root"
 Write-Host ""
@@ -76,24 +78,271 @@ if ($dxilFound) {
 
 if ($missingTools.Count -gt 0) {
     if ($InstallBuildTools) {
-        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-            throw "winget not found; install missing prerequisites manually: $($missingTools -join ', ')"
-        }
+        $hasWinget = $null -ne (Get-Command winget -ErrorAction SilentlyContinue)
         Write-Host ""
-        Write-Host "Installing missing prerequisites via winget ..."
+        Write-Host "Installing missing prerequisites ..."
         foreach ($pkg in $missingTools) {
-            if ($pkg -eq 'Microsoft.VisualStudio.2022.BuildTools') {
-                & winget install --id $pkg --accept-source-agreements --accept-package-agreements --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-            } else {
-                & winget install --id $pkg --accept-source-agreements --accept-package-agreements
+            $installed = $false
+            if ($hasWinget) {
+                if ($pkg -eq 'Microsoft.VisualStudio.2022.BuildTools') {
+                    & winget install --id $pkg --accept-source-agreements --accept-package-agreements --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+                } else {
+                    & winget install --id $pkg --accept-source-agreements --accept-package-agreements
+                }
+                if ($LASTEXITCODE -eq 0) { $installed = $true }
+            }
+            if (-not $installed -and $pkg -eq 'Microsoft.VisualStudio.2022.BuildTools') {
+                # Fallback if winget is missing or returns source integrity errors (e.g. 0x8a15003f):
+                # download Microsoft's official VS 2022 Build Tools bootstrapper directly.
+                Write-Host "[INFO] winget failed or unavailable; downloading official Microsoft VS 2022 Build Tools installer directly ..." -ForegroundColor Cyan
+                $btExe = Join-Path $env:TEMP 'vs_BuildTools.exe'
+                Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_BuildTools.exe' -OutFile $btExe -UseBasicParsing
+                $proc = Start-Process -FilePath $btExe -ArgumentList '--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended' -Wait -PassThru
+                if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
+                    $installed = $true
+                } else {
+                    Write-Host "[WARN] VS Build Tools installer exited with code $($proc.ExitCode)." -ForegroundColor Yellow
+                }
+            } elseif (-not $installed) {
+                Write-Host "[WARN] Could not install $pkg automatically; install it manually and re-run Setup-VIctory.cmd." -ForegroundColor Yellow
             }
         }
-        # Refresh PATH for current session
+        # Refresh PATH and re-check MSVC/Cargo for current session
         $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
         $hasCargo = $null -ne (Get-Command cargo -ErrorAction SilentlyContinue)
+        if (-not $hasMsvc) {
+            $fallbackLink = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe", "${env:ProgramFiles(x86)}\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\link.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($fallbackLink -or (Get-Command link.exe -ErrorAction SilentlyContinue)) { $hasMsvc = $true }
+        }
     } else {
         Write-Host ""
         Write-Host "TIP: Run '.\Setup-VIctory.cmd -InstallBuildTools' (or install via winget in README.md) to install missing build tools." -ForegroundColor Cyan
+    }
+}
+
+# --- Storage & SSD Cache Configuration (measured: ~10 GB free for shader/pipeline cache) ---------------------
+function Get-DriveMediaType {
+    param([char]$DriveLetter)
+    if (-not ('SetupSeekPenalty' -as [type])) {
+        Add-Type -ErrorAction SilentlyContinue -TypeDefinition @'
+using System; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class SetupSeekPenalty {
+  [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  static extern SafeFileHandle CreateFile(string n, uint a, uint s, IntPtr sa, uint d, uint f, IntPtr t);
+  [DllImport("kernel32.dll", SetLastError=true)]
+  static extern bool DeviceIoControl(SafeFileHandle h, uint c, byte[] i, uint il, byte[] o, uint ol, out uint r, IntPtr ov);
+  // 1 = incurs seek penalty (HDD), 0 = none (SSD), -1 = unknown
+  public static int Query(char letter) {
+    using (var h = CreateFile("\\\\.\\" + letter + ":", 0, 7, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+      if (h.IsInvalid) return -1;
+      byte[] q = new byte[12]; BitConverter.GetBytes(7).CopyTo(q, 0);
+      byte[] o = new byte[12]; uint r;
+      if (!DeviceIoControl(h, 0x2D1400, q, 12, o, 12, out r, IntPtr.Zero) || r < 12) return -1;
+      return BitConverter.ToUInt32(o, 8) != 0 ? 1 : 0;
+    }
+  }
+}
+'@
+    }
+    try {
+        $sp = [SetupSeekPenalty]::Query($DriveLetter)
+        if ($sp -eq 0) { return 'SSD' }
+        if ($sp -eq 1) { return 'HDD' }
+    } catch {}
+    return 'Unknown'
+}
+
+function Set-UserCmdCacheDir {
+    param([string]$UserCmdPath, [string]$CachePath)
+    $line = 'set "VICTORY_CACHE_DIR=' + $CachePath + '"'
+    if (Test-Path $UserCmdPath) {
+        $existing = @(Get-Content $UserCmdPath -ErrorAction SilentlyContinue)
+        $replaced = $false
+        $updated = foreach ($l in $existing) {
+            if ($l -match '^\s*set\s+"?VICTORY_CACHE_DIR=') {
+                $replaced = $true
+                $line
+            } else {
+                $l
+            }
+        }
+        if (-not $replaced) { $updated = @($updated) + $line }
+        Set-Content -Path $UserCmdPath -Value $updated -Encoding ASCII
+    } else {
+        $header = @(
+            ':: Personal VIctory-Hydra overrides (git-ignored, preserved across Update-VIctory.cmd).',
+            $line
+        )
+        Set-Content -Path $UserCmdPath -Value $header -Encoding ASCII
+    }
+}
+
+Write-Host ""
+Write-Host "============================================================================"
+Write-Host "  Storage & SSD Cache Setup (Shaders / Pipelines / Texture Streaming)"
+Write-Host "============================================================================"
+
+$sysDrive = if ($env:SystemDrive) { $env:SystemDrive.Substring(0, 1).ToUpper() } else { 'C' }
+$fixedDrives = @()
+foreach ($di in [System.IO.DriveInfo]::GetDrives()) {
+    if ($di.DriveType -eq [System.IO.DriveType]::Fixed -and $di.IsReady) {
+        $ltr = $di.Name.Substring(0, 1).ToUpper()
+        $fixedDrives += [PSCustomObject]@{
+            Letter = $ltr
+            Media  = Get-DriveMediaType -DriveLetter ([char]$ltr)
+            FreeGB = [math]::Round($di.AvailableFreeSpace / 1GB, 1)
+        }
+    }
+}
+
+$cDriveInfo = $fixedDrives | Where-Object { $_.Letter -eq $sysDrive } | Select-Object -First 1
+$cFreeStr = if ($cDriveInfo) { "$($cDriveInfo.FreeGB) GB free [$($cDriveInfo.Media)]" } else { 'unknown' }
+Write-Host "Disk space requirements (measured on live VIctory cache):"
+Write-Host "  - Shader & pipeline cache (VICTORY_CACHE_DIR) : ~10 GB free recommended (~6.5 GB shaders + ~1.6 GB pipelines + ~1.5 GB save headroom)"
+Write-Host "  - Title save data (%LOCALAPPDATA%\victory\data): ~0.5 - 2.0 GB free on ${sysDrive}:"
+if (-not $SkipBuild) {
+    Write-Host "  - Building from source (target\)              : ~4 - 6 GB extra (0 GB if using Release ZIP)"
+}
+Write-Host "  - System drive ${sysDrive}: currently has           : $cFreeStr"
+if ($cDriveInfo -and $cDriveInfo.FreeGB -lt 12) {
+    Write-Host "[WARN] ${sysDrive}: has under 12 GB free! Keep shader cache on another SSD if possible, or free up space on ${sysDrive}:." -ForegroundColor Yellow
+}
+
+$ramGb = 0
+$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+if ($cs -and $cs.TotalPhysicalMemory) {
+    $ramGb = [int][math]::Round([double]$cs.TotalPhysicalMemory / 1GB)
+}
+if ($ramGb -gt 0 -and $ramGb -le 18) {
+    Write-Host "[INFO] ${ramGb} GB RAM detected: a 32 - 48 GB Windows pagefile on an SSD is strongly recommended to avoid swap freezes." -ForegroundColor Cyan
+}
+
+# Detect game_dir using the same precedence as Play-VIctory.cmd
+$detectedGameDir = $env:VICTORY_GAME_DIR
+if (-not $detectedGameDir) {
+    foreach ($cfg in @((Join-Path $root 'victory.toml'), (Join-Path $root 'victory.example.toml'))) {
+        if (Test-Path $cfg) {
+            foreach ($l in Get-Content $cfg -ErrorAction SilentlyContinue) {
+                if ($l -match "^\s*game_dir\s*=\s*['""]?([^'""#\r\n]+)['""]?") {
+                    $v = $Matches[1].Trim()
+                    if ($v -match '(?i)[\\/]game_scarlett_master\.exe$') { $v = Split-Path $v -Parent }
+                    if (Test-Path (Join-Path $v 'game_scarlett_master.exe')) { $detectedGameDir = $v; break }
+                }
+            }
+        }
+        if ($detectedGameDir) { break }
+    }
+}
+if (-not $detectedGameDir) {
+    foreach ($cand in @((Join-Path $root '..\Game'), (Join-Path $root '..\GTA6.Xbox.v1.0.2.1'))) {
+        if (Test-Path (Join-Path $cand 'game_scarlett_master.exe')) {
+            $detectedGameDir = (Resolve-Path $cand).Path
+            break
+        }
+    }
+}
+if ($detectedGameDir -and ($detectedGameDir -match '(?i)[\\/]game_scarlett_master\.exe$')) {
+    $detectedGameDir = Split-Path $detectedGameDir -Parent
+}
+
+# Check if user already explicitly configured cache_dir in env, victory.user.cmd, or victory.toml
+$userCmdPath = Join-Path $root 'victory.user.cmd'
+$configuredCacheDir = $env:VICTORY_CACHE_DIR
+if (-not $configuredCacheDir -and (Test-Path $userCmdPath)) {
+    foreach ($l in Get-Content $userCmdPath -ErrorAction SilentlyContinue) {
+        if ($l -match '^\s*set\s+"?VICTORY_CACHE_DIR=([^"\r\n]+)"?') {
+            $configuredCacheDir = $Matches[1].Trim()
+            break
+        }
+    }
+}
+if (-not $configuredCacheDir -and (Test-Path (Join-Path $root 'victory.toml'))) {
+    foreach ($l in Get-Content (Join-Path $root 'victory.toml') -ErrorAction SilentlyContinue) {
+        if ($l -match "^\s*cache_dir\s*=\s*['""]?([^'""#\r\n]+)['""]?") {
+            $configuredCacheDir = $Matches[1].Trim()
+            break
+        }
+    }
+}
+
+$gameDrive = $null
+$gameMedia = 'Unknown'
+if ($detectedGameDir -and $detectedGameDir.Length -ge 2 -and $detectedGameDir[1] -eq ':') {
+    $gameDrive = $detectedGameDir.Substring(0, 1).ToUpper()
+    $gInfo = $fixedDrives | Where-Object { $_.Letter -eq $gameDrive } | Select-Object -First 1
+    if ($gInfo) { $gameMedia = $gInfo.Media } else { $gameMedia = Get-DriveMediaType -DriveLetter ([char]$gameDrive) }
+    Write-Host "Game folder detected : $detectedGameDir (drive ${gameDrive}: [$gameMedia])"
+} else {
+    Write-Host "Game folder detected : not configured yet (set game_dir in victory.toml or VICTORY_GAME_DIR)"
+}
+
+if ($configuredCacheDir) {
+    $cdLetter = if ($configuredCacheDir.Length -ge 2 -and $configuredCacheDir[1] -eq ':') { $configuredCacheDir.Substring(0, 1).ToUpper() } else { $sysDrive }
+    $cdInfo = $fixedDrives | Where-Object { $_.Letter -eq $cdLetter } | Select-Object -First 1
+    $cdMeta = if ($cdInfo) { "$($cdInfo.Media), $($cdInfo.FreeGB) GB free" } else { 'unknown drive' }
+    Write-Host "[OK]   Existing cache_dir kept: $configuredCacheDir ($cdMeta)"
+} elseif ($gameMedia -eq 'SSD' -and $gameDrive) {
+    # Game is ALREADY on an SSD -> auto-place cache on that same SSD without prompting!
+    $autoCache = if ($gameDrive -eq $sysDrive) {
+        Join-Path $env:LOCALAPPDATA 'VIctory\cache-pareto'
+    } else {
+        "${gameDrive}:\VIctory-Cache"
+    }
+    Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $autoCache
+    $configuredCacheDir = $autoCache
+    $gInfo = $fixedDrives | Where-Object { $_.Letter -eq $gameDrive } | Select-Object -First 1
+    $freeNote = if ($gInfo) { "$($gInfo.FreeGB) GB free" } else { 'free space unknown' }
+    Write-Host "[AUTO] Game is already on SSD (${gameDrive}:, $freeNote) -> cache automatically placed on the same SSD:" -ForegroundColor Green
+    Write-Host "       VICTORY_CACHE_DIR=$autoCache  (saved to victory.user.cmd; ~10 GB free recommended)" -ForegroundColor Green
+    if ($gInfo -and $gInfo.FreeGB -lt 10) {
+        Write-Host "[WARN] ${gameDrive}: currently has only $($gInfo.FreeGB) GB free (recommend >= 10 GB for full shader/pipeline cache)." -ForegroundColor Yellow
+    }
+} else {
+    # Game is on HDD or not yet located -> check available SSDs and ask user whether to accelerate caches on SSD
+    $ssdDrives = @($fixedDrives | Where-Object { $_.Media -eq 'SSD' } | Sort-Object @{ Expression = { $_.FreeGB -ge 10 }; Descending = $true }, FreeGB -Descending)
+    if ($ssdDrives.Count -gt 0) {
+        $bestSsd = $ssdDrives[0]
+        $ssdCachePath = if ($bestSsd.Letter -eq $sysDrive) {
+            Join-Path $env:LOCALAPPDATA 'VIctory\cache-pareto'
+        } else {
+            "$($bestSsd.Letter):\VIctory-Cache"
+        }
+        $canPrompt = (-not $NonInteractive) -and [Environment]::UserInteractive -and (-not [Console]::IsInputRedirected)
+        Write-Host ""
+        if ($gameMedia -eq 'HDD') {
+            Write-Host "Your game dump is on an HDD (${gameDrive}:). Using an SSD for VIctory's shader & pipeline cache" -ForegroundColor Cyan
+            Write-Host "speeds up shader/texture loading and cuts streaming hitches (~10 GB free required on the SSD)." -ForegroundColor Cyan
+        } else {
+            Write-Host "Using an SSD for VIctory's shader & pipeline cache speeds up loading and cuts hitches (~10 GB free required)." -ForegroundColor Cyan
+        }
+        foreach ($sd in $ssdDrives) {
+            $tag = if ($sd.FreeGB -ge 10) { 'OK' } else { 'LOW SPACE <10 GB' }
+            Write-Host ("  Detected SSD {0}:  {1,6:N1} GB free  [{2}]" -f $sd.Letter, $sd.FreeGB, $tag)
+        }
+        if ($canPrompt) {
+            $ans = Read-Host "Use SSD $($bestSsd.Letter): ($($bestSsd.FreeGB) GB free -> $ssdCachePath) to speed up loading? [Y/n]"
+            if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^(y|yes|д|да)$') {
+                Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $ssdCachePath
+                $configuredCacheDir = $ssdCachePath
+                Write-Host "[OK]   SSD cache enabled: VICTORY_CACHE_DIR=$ssdCachePath (saved to victory.user.cmd)" -ForegroundColor Green
+                if ($bestSsd.FreeGB -lt 10) {
+                    Write-Host "[WARN] $($bestSsd.Letter): has only $($bestSsd.FreeGB) GB free — free up space to ~10 GB before running Warm-Shaders.cmd." -ForegroundColor Yellow
+                }
+            } else {
+                if ($gameDrive) {
+                    $hddCache = "${gameDrive}:\VIctory-Cache"
+                    Set-UserCmdCacheDir -UserCmdPath $userCmdPath -CachePath $hddCache
+                    $configuredCacheDir = $hddCache
+                    Write-Host "[INFO] SSD cache declined; keeping cache on game drive: $hddCache (saved to victory.user.cmd)"
+                } else {
+                    Write-Host "[INFO] SSD cache declined; keeping default %LOCALAPPDATA%\VIctory\cache-pareto."
+                }
+            }
+        } else {
+            Write-Host "[INFO] Non-interactive run: recommended SSD cache is $ssdCachePath (run Setup-VIctory.cmd interactively or set VICTORY_CACHE_DIR in victory.user.cmd)."
+        }
+    } else {
+        Write-Host "[INFO] No SSD detected; using default cache path (%LOCALAPPDATA%\VIctory\cache-pareto, ~10 GB free needed)."
     }
 }
 
@@ -179,6 +428,7 @@ $amdOk = Test-Path (Join-Path $root 'amd-sdk\FidelityFX\bin\amd_fidelityfx_frame
 Write-Host ("  D3D12 Agility SDK 1.620.2 : " + $(if ($agilityOk) { 'READY' } else { 'MISSING' }))
 Write-Host ("  NVIDIA Streamline / DLSS  : " + $(if ($nvOk) { 'READY' } else { 'NOT INSTALLED (optional)' }))
 Write-Host ("  AMD FidelityFX FSR 3 FG   : " + $(if ($amdOk) { 'READY' } else { 'NOT INSTALLED (optional)' }))
+Write-Host ("  Shader / pipeline cache   : " + $(if ($configuredCacheDir) { $configuredCacheDir } else { "$env:LOCALAPPDATA\VIctory\cache-pareto (default)" }))
 Write-Host ("  Runtime binary            : " + $(if ($probeExe) { $probeExe } else { 'NOT BUILT YET' }))
 
 if ($probeExe -and (Test-Path $probeExe)) {
