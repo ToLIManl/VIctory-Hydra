@@ -172,6 +172,8 @@ cargo build --release --locked -p victory
 .\Setup-VIctory.cmd -InstallBuildTools # also installs missing Git / Rust / MSVC Build Tools via winget
 ```
 
+No Rust toolchain? Download the prebuilt `victory.exe` from the [Stage 15 release](https://github.com/ToLIManl/VIctory-Hydra/releases/tag/stage15) (SHA-256 in `SHA256SUMS.txt`), put it next to `Play-VIctory.cmd` and run `.\Setup-VIctory.cmd -SkipBuild`.
+
 ### 2. Point to Your Local Game Dump
 
 Set `VICTORY_GAME_DIR` to the folder containing your `game_scarlett_master.exe` (or place the repo next to a sibling `..\Game\` folder):

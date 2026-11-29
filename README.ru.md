@@ -172,6 +172,8 @@ cargo build --release --locked -p victory
 .\Setup-VIctory.cmd -InstallBuildTools # заодно ставит недостающие Git / Rust / MSVC Build Tools через winget
 ```
 
+Нет Rust? Скачайте готовый `victory.exe` из [релиза Stage 15](https://github.com/ToLIManl/VIctory-Hydra/releases/tag/stage15) (SHA-256 в `SHA256SUMS.txt`), положите рядом с `Play-VIctory.cmd` и запустите `.\Setup-VIctory.cmd -SkipBuild`.
+
 ### 2. Указать путь к дампу игры
 
 Задайте переменную `VICTORY_GAME_DIR` (папка с `game_scarlett_master.exe`), либо положите репозиторий рядом с папкой `..\Game\`:
