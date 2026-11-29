@@ -147,7 +147,16 @@ pub(crate) fn wanted(n: u64) -> bool {
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     static WORLD_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *WORLD_ONLY.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_WORLD_ONLY").is_some_and(|v| v == "1")) {
-        return folder().is_some() && first != u64::MAX && n > first && [30, 80, 160].contains(&(n - first));
+        let has_also = std::env::var("VICTORY_CAPTURE_WORLD_ALSO")
+            .is_ok_and(|v| !v.trim().is_empty());
+        return folder().is_some()
+            && first != u64::MAX
+            && n > first
+            && if has_also {
+                listed(n)
+            } else {
+                [30, 80, 160].contains(&(n - first))
+            };
     }
     // Before the world, with `VICTORY_CAPTURE_WORLD`: every 16th frame too
     // (small pictures of menus, loading screens and title cards).

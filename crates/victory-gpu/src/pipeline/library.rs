@@ -696,7 +696,8 @@ fn store_later(library: &Library) {
 }
 
 /// How often a save may come: `VICTORY_LIBRARY_SAVE_S` seconds, 20 by
-/// default and at least 5 (each writes the whole library).
+/// default and at least 5 (the early/slow lists update at this cadence; the
+/// multi-GB library file itself is batched by [`library_due`]).
 fn save_every() -> std::time::Duration {
     static EVERY: OnceLock<std::time::Duration> = OnceLock::new();
     *EVERY.get_or_init(|| {
@@ -708,6 +709,28 @@ fn save_every() -> std::time::Duration {
 fn save_seconds(value: Option<&str>) -> u64 {
     let seconds = value.and_then(|v| v.trim().parse().ok());
     seconds.unwrap_or(20).max(5)
+}
+
+/// When this run last wrote the library file (`crate::host::now_ms()`; 0 until
+/// it does, so the wait counts from the start).
+static WRITTEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Whether a save writes the library file itself and not only the early/slow
+/// lists: once 64 pipelines were added since the last write, once 10 minutes
+/// have passed with any added, or at the end of a run (`now`). Avoids
+/// rewriting a multi-GB pipeline library every 20 s (flamingo 2925971).
+fn library_due(now: bool, added: u64, since_ms: u64) -> bool {
+    const MANY: u64 = 64;
+    const WAIT_MS: u64 = 10 * 60 * 1000;
+    added > 0 && (now || added >= MANY || since_ms >= WAIT_MS)
+}
+
+/// Whether the library file is written in batches ([`library_due`]). On by
+/// default; `VICTORY_LIBRARY_BATCH=0` writes it at every save with any
+/// pipeline added, as before.
+fn batched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_BATCH").is_none_or(|v| v != "0"))
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -745,10 +768,12 @@ pub(crate) fn save(now: bool) {
         // No store between asking the size and writing; loads go on.
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
-        if !USED_CHANGED.swap(false, Ordering::Relaxed) && added == 0 {
+        let since_ms = crate::host::now_ms().saturating_sub(WRITTEN_AT.load(Ordering::Relaxed));
+        let write_library = added > 0 && (!batched() || library_due(now, added, since_ms));
+        if !USED_CHANGED.swap(false, Ordering::Relaxed) && !write_library {
             return;
         }
-        if added == 0 {
+        if !write_library {
             0
         } else {
             // SAFETY: a plain query.
@@ -760,6 +785,7 @@ pub(crate) fn save(now: bool) {
                 return;
             }
             library.added.store(0, Ordering::Relaxed);
+            WRITTEN_AT.store(crate::host::now_ms(), Ordering::Relaxed);
             SAVED.store(size as u64, Ordering::Relaxed);
             size
         }

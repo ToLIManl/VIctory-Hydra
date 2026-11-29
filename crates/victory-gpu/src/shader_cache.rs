@@ -79,6 +79,7 @@ fn build() -> [u8; 32] {
             "VICTORY_MESH_OUTPUT_STRICT",
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
+            "VICTORY_MEMORY_NEAR",
             "VICTORY_NAN_SCRUB",
             "VICTORY_SHADER_FAST_BITS",
             "VICTORY_MESH_LAUNCH",
@@ -180,17 +181,46 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, false)
+}
+
+/// The translation of a pixel shader container for draws under
+/// `OMSetSampleMaskX` (`victory_shader::emit::with_pixel_mask`), cached under
+/// a key of its own so plain shader caches stay untouched.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn host_shader_masked(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_as(container, true)
+}
+
+fn host_shader_as(container: &[u8], masked: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         let hash = blake3::hash(c).to_hex();
         let wide = victory_shader::emit::wave_wide_only(&hash[..16]);
         let pairs = victory_shader::emit::wave_pairs_only(&hash[..16]);
-        victory_shader::emit::with_wave_pairs(pairs, || {
-            victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
-        })
-        .map_err(|e| e.to_string())
+        let run = || {
+            victory_shader::emit::with_wave_pairs(pairs, || {
+                victory_shader::emit::with_wave_wide(wide, || victory_shader::emit::translate(c))
+            })
+        };
+        let res = if masked {
+            victory_shader::emit::with_pixel_mask(run)
+        } else {
+            run()
+        };
+        res.map_err(|e| e.to_string())
     };
     let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let key = if masked {
+                let mut h = blake3::Hasher::new();
+                h.update(&build());
+                h.update(b"pixel-mask");
+                *h.finalize().as_bytes()
+            } else {
+                build()
+            };
+            cached(cache, &key, container, translate)
+        }
         None => translate(container),
     }?;
     // Its static samplers into the list every process makes them from.

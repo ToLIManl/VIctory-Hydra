@@ -419,6 +419,56 @@ mod streamline_interpose {
     // Description types.
     const CREATE_UPSCALE: u64 = 0x1_0000;
     const DISPATCH_UPSCALE: u64 = 0x1_0001;
+    const QUERY_GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
+    const QUERY_GET_JITTER_OFFSET: u64 = 0x1_0005;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct QueryJitterPhaseCount {
+        header: Header,
+        render_width: u32,
+        display_width: u32,
+        out_phase_count: *mut i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    struct QueryJitterOffset {
+        header: Header,
+        index: i32,
+        phase_count: i32,
+        out_x: *mut f32,
+        out_y: *mut f32,
+    }
+
+    const _: () = assert!(size_of::<QueryJitterPhaseCount>() == 0x20);
+    const _: () = assert!(size_of::<QueryJitterOffset>() == 0x28);
+
+    /// AMD FidelityFX SDK 2.0 jitter phase count formula:
+    /// `ceil(8 * (display_width / render_width)^2)`, clamped to `>= 8`.
+    fn fallback_jitter_phase_count(render_width: u32, display_width: u32) -> i32 {
+        let ratio = display_width.max(1) as f32 / render_width.max(1) as f32;
+        ((8.0 * ratio * ratio).ceil() as i32).max(8)
+    }
+
+    /// Standard Halton sequence in `(0, 1)` for 1-based `index` and prime `base`.
+    fn halton(mut index: i32, base: i32) -> f32 {
+        let mut f = 1.0f32;
+        let mut r = 0.0f32;
+        let b = base as f32;
+        while index > 0 {
+            f /= b;
+            r += f * (index % base) as f32;
+            index /= base;
+        }
+        r
+    }
+
+    fn fallback_jitter_offset(index: i32, phase_count: i32) -> (f32, f32) {
+        let n = phase_count.max(1);
+        let i = index.rem_euclid(n) + 1;
+        (halton(i, 2) - 0.5, halton(i, 3) - 0.5)
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
@@ -658,18 +708,58 @@ mod streamline_interpose {
 
     extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         let Some(query) = original(3) else { return PARAMETER };
-        if !desc.is_null() {
+        let kind = if !desc.is_null() {
             // SAFETY: the title passes a description.
-            let kind = unsafe { (*desc).kind };
+            let k = unsafe { (*desc).kind };
             static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            if !seen.contains(&kind) && seen.len() < 32 {
-                seen.push(kind);
-                tracing::info!(kind = format_args!("{kind:#x}"), "FidelityFX: the title asks a query of this kind (answered by its own DLL)");
+            if !seen.contains(&k) && seen.len() < 32 {
+                seen.push(k);
+                tracing::info!(kind = format_args!("{k:#x}"), "FidelityFX: the title asks a query of this kind");
             }
-        }
+            k
+        } else {
+            0
+        };
         // SAFETY: the title's own function, with its arguments.
-        unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+        let rc = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+        if !desc.is_null() && kind == QUERY_GET_JITTER_PHASE_COUNT {
+            // SAFETY: `desc` has `kind == QUERY_GET_JITTER_PHASE_COUNT`.
+            let q = unsafe { desc.cast::<QueryJitterPhaseCount>().read() };
+            if !q.out_phase_count.is_null() {
+                // SAFETY: valid output pointer supplied by the title.
+                let phases = unsafe { *q.out_phase_count };
+                if rc != OK || phases <= 0 {
+                    let safe = fallback_jitter_phase_count(q.render_width, q.display_width);
+                    // SAFETY: valid output pointer supplied by the title.
+                    unsafe { *q.out_phase_count = safe };
+                    tracing::info!(
+                        rc,
+                        was = phases,
+                        safe,
+                        render_width = q.render_width,
+                        display_width = q.display_width,
+                        "FidelityFX: substituted safe jitter phase count for DLSS render scale"
+                    );
+                    return OK;
+                }
+            }
+        } else if !desc.is_null() && kind == QUERY_GET_JITTER_OFFSET && rc != OK {
+            // SAFETY: `desc` has `kind == QUERY_GET_JITTER_OFFSET`.
+            let q = unsafe { desc.cast::<QueryJitterOffset>().read() };
+            if !q.out_x.is_null() && !q.out_y.is_null() {
+                let (jx, jy) = fallback_jitter_offset(q.index, q.phase_count);
+                // SAFETY: valid output pointers supplied by the title.
+                unsafe {
+                    *q.out_x = jx;
+                    *q.out_y = jy;
+                }
+                return OK;
+            }
+        } else if rc != OK && kind != 0 {
+            tracing::warn!(kind = format_args!("{kind:#x}"), rc, "FidelityFX: ffxQuery returned non-zero");
+        }
+        rc
     }
 
     extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {

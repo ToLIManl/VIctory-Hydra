@@ -3388,6 +3388,13 @@ struct Deferred {
     /// bytes can be forwarded directly to `src` for subsequent `Step::Fill`
     /// reads (`VICTORY_PLACED_FORWARD`), avoiding `BEHIND_PLACED` flight stalls.
     forward: Vec<(usize, usize, usize)>,
+    /// Active GPU-to-GPU placed copies `(dst, dst_end, shadow)` in this list
+    /// whose bytes live directly in `shadow.buffer` on the GPU, allowing
+    /// same-list CBV reads to bind or GPU-copy without a CPU `Step::Fill` settle.
+    placed_gpu: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    /// Linear `DEFAULT`-heap CBV scratch buffer `(resource, gpu_va, used, cap)`
+    /// for unaligned GPU-placed CBV copies on this list (dropped on list reset).
+    dev_cbv: Option<(ID3D12Resource, u64, u64, u64)>,
 }
 
 /// Whether `Step::Fill` reads covered by an earlier `Step::Placed` copy in
@@ -3431,6 +3438,36 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
         self.forward.clear();
+        self.placed_gpu.clear();
+    }
+
+    /// Like [`Deferred::title_written`], for a GPU-to-GPU placed copy into
+    /// `[dst, dst + len)` backed by `shadow`: records the GPU-resident range
+    /// for same-list CBV forwarding while invalidating any overwritten ranges.
+    pub(super) fn placed_gpu_written(
+        &mut self,
+        dst: usize,
+        len: usize,
+        shadow: std::sync::Arc<crate::shadow::Shadow>,
+    ) {
+        self.refreshed.clear();
+        self.refresh_gen = self.refresh_gen.wrapping_add(1);
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.forward.clear();
+        let Some(dst_end) = dst.checked_add(len) else {
+            self.placed_gpu.clear();
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        self.placed_gpu.retain(|&(lo, hi, _)| hi <= dst || dst_end <= lo);
+        const MAX_GPU_FORWARDS: usize = 32;
+        if self.placed_gpu.len() >= MAX_GPU_FORWARDS {
+            self.placed_gpu.remove(0);
+        }
+        self.placed_gpu.push((dst, dst_end, shadow));
     }
 
     /// Like [`Deferred::title_written`], for a placed copy of `[src, src + len)`
@@ -3460,6 +3497,7 @@ impl Deferred {
             let (d_end, s_end) = (d.saturating_add(l), s.saturating_add(l));
             !overlaps(d, d_end, dst, dst_end) && !overlaps(s, s_end, dst, dst_end)
         });
+        self.placed_gpu.retain(|&(lo, hi, _)| !overlaps(lo, hi, dst, dst_end));
         if let Some(s) = resolved_src
             && let Some(s_end) = s.checked_add(len)
             && !overlaps(s, s_end, dst, dst_end)
@@ -3475,11 +3513,12 @@ impl Deferred {
     /// Cancels any active placed-copy forwards whose destination or source
     /// overlaps `[addr, addr + len)` (e.g. a later shader write in this list).
     fn invalidate_forward(&mut self, addr: usize, len: usize) {
-        if self.forward.is_empty() || len == 0 {
+        if (self.forward.is_empty() && self.placed_gpu.is_empty()) || len == 0 {
             return;
         }
         let Some(end) = addr.checked_add(len) else {
             self.forward.clear();
+            self.placed_gpu.clear();
             return;
         };
         let overlaps = |a: usize, a_end: usize, b: usize, b_end: usize| a < b_end && b < a_end;
@@ -3487,6 +3526,7 @@ impl Deferred {
             let (d_end, s_end) = (d.saturating_add(l), s.saturating_add(l));
             !overlaps(d, d_end, addr, end) && !overlaps(s, s_end, addr, end)
         });
+        self.placed_gpu.retain(|&(lo, hi, _)| !overlaps(lo, hi, addr, end));
     }
 
     /// If `[src, src + len)` lies entirely inside an active placed copy's
@@ -5137,16 +5177,23 @@ fn late_line(frames: f64) {
     crate::land::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let readers: Vec<f64> = place::READERS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         let forwarded = PLACED_FORWARDED.swap(0, Ordering::Relaxed) as f64 / frames;
         tracing::info!(
             "title buffer copies at their place in the lists, per frame (VICTORY_COPIES_IN_PLACE): {:.1} of {:.1} KB, {:.1} of them out \
-             of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} fills forwarded (VICTORY_PLACED_FORWARD={})",
+             of what shaders wrote; {:.2} copies into textures out of what shaders wrote; {:.1} fills forwarded (VICTORY_PLACED_FORWARD={}); \
+             readers [placed={:.1}, copy={:.1}, fill={:.1}, tex={:.1}, host={:.1}]",
             t[0],
             t[1] / 1024.0,
             t[2],
             t[3],
             forwarded,
             u8::from(placed_forward_on()),
+            readers[0],
+            readers[1],
+            readers[2],
+            readers[3],
+            readers[4],
         );
     }
     card_steps::log(frames);
@@ -5907,6 +5954,7 @@ impl Host {
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
+        drain_card_done(work);
         if work.out == 0
             && let Some(batch) = work.batch.as_mut()
         {
@@ -6475,47 +6523,96 @@ impl Host {
     /// plans in the air. It starts from the beginning only when no plan is
     /// out, so the caller lets the flights land first.
     fn card_results_low(&self) -> bool {
-        CARD_WORK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|work| u64::from(work.taken) * 8 > work.differs.2)
-    }
-
-    /// The plan's submission has run and its results were read
-    /// ([`Host::card_back`]): its lists are free for the next plan. Called
-    /// when nothing of ours is on the card, so the compare's results start
-    /// from the beginning again.
-    fn card_done(&self, plan: CardPlan) {
-        if let Some(looks) = plan.looks {
-            looks.read();
-        }
-        if let Some(memory) = plan.sends {
-            send::give_back(memory);
-        }
-        if let Some(slot) = plan.up {
-            upq::give_back(slot);
-        }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(work) = work.as_mut() else {
-            return;
+            return false;
         };
-        for (check, list) in plan.lists {
-            if check { work.check.push(list) } else { work.sync.push(list) }
+        drain_card_done(work);
+        u64::from(work.taken) * 8 > work.differs.2
+    }
+}
+
+/// Completed `CardPlan`s queued by `victory-relay` so `relay_land` never blocks
+/// on `CARD_WORK.lock()` while `victory-submit` is inside `card_before`.
+/// Drained at the start of `card_before` (under `CARD_WORK.lock()`) and in `card_done`.
+static CARD_DONE_QUEUE: Mutex<Vec<CardPlan>> = Mutex::new(Vec::new());
+
+fn return_card_plan(work: &mut CardWork, mut plan: CardPlan) -> CardPlan {
+    for (check, list) in plan.lists.drain(..) {
+        if check { work.check.push(list) } else { work.sync.push(list) }
+    }
+    // The patch's words are read: the buffer serves a later patch.
+    if crate::shadow::patch_lean_mode() != 0
+        && work.patch_pool.len() < PATCH_POOL_MOST
+        && let Some(kept) = plan.patch.take()
+    {
+        work.patch_pool.push(kept);
+    }
+    work.out = work.out.saturating_sub(1);
+    // With the relay other plans may be on the card, their results
+    // not read yet: the area starts again only when none is out.
+    if !relay() || work.out == 0 {
+        work.taken = 0;
+    }
+    plan
+}
+
+fn drain_card_done(work: &mut CardWork) {
+    let queued = {
+        let mut q = CARD_DONE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.is_empty() {
+            return;
         }
-        // The patch's words are read: the buffer serves a later patch.
-        if crate::shadow::patch_lean_mode() != 0
-            && let Some(kept) = plan.patch
-            && work.patch_pool.len() < PATCH_POOL_MOST
-        {
-            work.patch_pool.push(kept);
+        std::mem::take(&mut *q)
+    };
+    let mut leftovers = Vec::with_capacity(queued.len());
+    for plan in queued {
+        leftovers.push(return_card_plan(work, plan));
+    }
+    drop(leftovers);
+}
+
+impl Host {
+    /// Fast lock-free-of-`CARD_WORK` half of [`Host::card_done`] for `relay_land`:
+    /// runs `looks.read()` and returns upload/copy slots immediately before waking
+    /// `LINE_LANDED`, then queues the remaining `CARD_WORK` list/patch/out returns
+    /// onto `CARD_DONE_QUEUE` so `victory-relay` never stalls on `CARD_WORK.lock()`.
+    fn card_done_fast(&self, mut plan: CardPlan) -> CardPlan {
+        if let Some(looks) = plan.looks.take() {
+            looks.read();
         }
-        work.out = work.out.saturating_sub(1);
-        // With the relay other plans may be on the card, their results
-        // not read yet: the area starts again only when none is out.
-        if !relay() || work.out == 0 {
-            work.taken = 0;
+        if let Some(memory) = plan.sends.take() {
+            send::give_back(memory);
         }
+        if let Some(slot) = plan.up.take() {
+            upq::give_back(slot);
+        }
+        // Only lists, patch, and `work.out` touch `CARD_WORK`; keep heavy
+        // `ranges`/`_synced`/`check` drops in the returned `CardPlan` so they
+        // drop after `LINE_LANDED.notify_all()` without holding `CARD_DONE_QUEUE`.
+        let to_work = CardPlan {
+            ranges: Vec::new(),
+            check: None,
+            _synced: Vec::new(),
+            patch: plan.patch.take(),
+            lists: std::mem::take(&mut plan.lists),
+            sent_as: plan.sent_as,
+            looks: None,
+            sends: None,
+            up: None,
+        };
+        CARD_DONE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(to_work);
+        plan
+    }
+
+    fn card_done(&self, plan: CardPlan) {
+        let leftover = self.card_done_fast(plan);
+        let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(work) = work.as_mut() {
+            drain_card_done(work);
+        }
+        drop(work);
+        drop(leftover);
     }
 
     /// The relay's own list, fence, event for [`Host::relay_card_back`].
@@ -6905,6 +7002,8 @@ impl Host {
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
         let mut landed = Vec::new();
+        let mut deferred_cards: Vec<CardPlan> = Vec::new();
+        let mut deferred_owns: Vec<card_steps::Taken> = Vec::new();
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
@@ -6915,10 +7014,10 @@ impl Host {
                     }
                     let done_from = std::time::Instant::now();
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        deferred_cards.push(self.card_done_fast(card));
                     }
                     if let Some(own) = flight.own {
-                        own.landed();
+                        deferred_owns.push(own);
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
@@ -6937,14 +7036,13 @@ impl Host {
                 }
             };
         }
+        // Publish completion and release `victory-submit` / waiters BEFORE
+        // running heavy post-landing drops (`bury`, `own.landed`, `looks.read`,
+        // `log_messages`). All guest-visible memory, readbacks, writes, fences,
+        // `FINISHED`, and fast pool give-backs are already complete here.
         if last > 0 {
             FINISHED.store(last, Ordering::Release);
-            bury(last);
         }
-        stage.next("landing: the rest");
-        self.log_messages();
-        crate::land::spent(crate::land::stat::REST, telling);
-        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
         {
             let mut line = line();
             let Line {
@@ -6980,6 +7078,18 @@ impl Host {
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
+        // Post-wake housekeeping off the settle critical path:
+        stage.next("landing: the rest");
+        drop(deferred_cards);
+        for own in deferred_owns {
+            own.landed();
+        }
+        if last > 0 {
+            bury(last);
+        }
+        self.log_messages();
+        crate::land::spent(crate::land::stat::REST, telling);
+        RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
 
     /// After a submission ran, for copies in the card's memory: the pieces
@@ -9051,6 +9161,87 @@ impl HostList {
 
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
+    /// If `[address, address + size)` is fully covered by an earlier GPU-to-GPU
+    /// `place_copy` on this open list, returns a GPU-resident `(buffer, gpu_va)`
+    /// for a 256-byte-aligned CBV (either directly in `shadow.buffer` if already
+    /// 256B-aligned, or copied on the GPU into a per-list `DEFAULT`-heap linear
+    /// CBV scratch buffer) — avoiding any CPU `Step::Fill` and `place::read_by` settle.
+    pub(crate) fn placed_cbv(&self, address: u64, size: u32) -> Option<(ID3D12Resource, u64)> {
+        if !placed_forward_on() || size == 0 || size > (1 << 16) {
+            return None;
+        }
+        let addr = address as usize;
+        let end = addr.checked_add(size as usize)?;
+        let shadow = {
+            let deferred = self.deferred();
+            if deferred.placed_gpu.is_empty() {
+                return None;
+            }
+            deferred
+                .placed_gpu
+                .iter()
+                .rev()
+                .find(|&&(lo, hi, _)| lo <= addr && end <= hi)
+                .map(|(_, _, s)| s.clone())?
+        };
+        let gpu = shadow.gpu(address);
+        if gpu.is_multiple_of(256) {
+            self.keep(&shadow.buffer);
+            PLACED_FORWARDED.fetch_add(1, Ordering::Relaxed);
+            return Some((shadow.buffer.clone(), gpu));
+        }
+        let host = host()?;
+        let aligned = u64::from(size).next_multiple_of(256);
+        let (dev, dev_va, off) = {
+            let mut deferred = self.deferred();
+            let need_new = deferred
+                .dev_cbv
+                .as_ref()
+                .is_none_or(|(_, _, used, cap)| used.saturating_add(aligned) > *cap);
+            if need_new {
+                let cap = aligned.max(64 << 10);
+                let buf = host.uav_buffer(cap)?;
+                name(&buf, || "placed GPU CBV scratch".into());
+                // SAFETY: live D3D12 buffer.
+                let va = unsafe { buf.GetGPUVirtualAddress() };
+                if let Some((old, _, _, _)) = deferred.dev_cbv.replace((buf, va, 0, cap)) {
+                    deferred.uploads.push(old);
+                }
+            }
+            let (buf, va, used, _) = deferred.dev_cbv.as_mut()?;
+            let off = *used;
+            *used += aligned;
+            (buf.clone(), *va, off)
+        };
+        self.keep(&shadow.buffer);
+        // SAFETY: open list, live `DEFAULT`-heap buffers; `place_copy` already
+        // transitioned `shadow.buffer` to `ALL/COMMON` (implicit promote to `COPY_SOURCE`).
+        unsafe {
+            self.list
+                .CopyBufferRegion(&dev, off, &shadow.buffer, shadow.offset(address), u64::from(size));
+            let mut bar = [D3D12_BUFFER_BARRIER {
+                SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+                AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                AccessAfter: D3D12_BARRIER_ACCESS_CONSTANT_BUFFER,
+                pResource: std::mem::ManuallyDrop::new(Some(dev.clone())),
+                Offset: 0,
+                Size: u64::MAX,
+            }];
+            let emitted = self.list.buffer_barriers(&bar);
+            std::mem::ManuallyDrop::drop(&mut bar[0].pResource);
+            if !emitted {
+                self.list.barriers(&[transition(
+                    &dev,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,
+                )]);
+            }
+        }
+        PLACED_FORWARDED.fetch_add(1, Ordering::Relaxed);
+        Some((dev, dev_va + off))
+    }
+
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
         let mut deferred = self.deferred();
         let src = if placed_forward_on()
@@ -10710,7 +10901,7 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;

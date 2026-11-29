@@ -23,12 +23,36 @@ V vs(uint id : SV_VertexID) {
     v.at = float4(v.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return v;
 }
+// Integer bit-test so fast-math cannot fold away the non-finite check:
+// +Inf -> 1.0 (no black sun), NaN / -Inf -> 0.0 (no white sparks, and NaN
+// overlay alpha falls through to the scene).
+float clean1(float x) {
+#if CLEAN
+    uint b = asuint(x);
+    if ((b & 0x7FFFFFFFu) >= 0x7F800000u) return (b == 0x7F800000u) ? 1.0 : 0.0;
+#endif
+    return x;
+}
+float4 clean4(float4 c) {
+    return float4(clean1(c.r), clean1(c.g), clean1(c.b), clean1(c.a));
+}
 float4 ps(V v) : SV_Target {
-    float4 s = scene.SampleLevel(smooth_, v.uv, 0);
-    float4 o = over.SampleLevel(smooth_, v.uv, 0);
+    float4 s = clean4(scene.SampleLevel(smooth_, v.uv, 0));
+    float4 o = clean4(over.SampleLevel(smooth_, v.uv, 0));
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// Whether the two-plane compositor scrubs NaN/Inf channels before blending
+/// (`VICTORY_COMPOSE_NAN=0`: off).
+fn compose_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPOSE_NAN").is_none_or(|v| v != "0"))
+}
+
+fn compose_source() -> String {
+    format!("#define CLEAN {}\n{SOURCE}", u8::from(compose_clean()))
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -42,14 +66,15 @@ unsafe impl Send for Composer {}
 unsafe impl Sync for Composer {}
 
 fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
+    let source = compose_source();
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; the out pointers
     // are ours, and the error blob is read in full before it is released.
     unsafe {
         let compiled = D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("compose"),
             None,
             None,

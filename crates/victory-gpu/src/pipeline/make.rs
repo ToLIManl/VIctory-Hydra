@@ -51,6 +51,9 @@ pub(crate) struct Pending {
     /// A pass over the screen ([`GraphicsState::screen_pass`]) or a confirmed
     /// opening-scene / bake producer that must never sit behind cold RT shaders.
     screen: bool,
+    /// Depth-only graphics pipeline (shadow maps / depth prepasses): prewarmed
+    /// ahead of general early pipelines (DexNom 921d8d3).
+    early_depth: bool,
     /// Confirmed first-scene / bake producer prepared early even on a cold cache.
     scene_input: bool,
     /// One-time data initialization must finish before its first dispatch.
@@ -70,6 +73,7 @@ fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
 /// compiler queue has drained.
 fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
     named(shaders, b"CS_ComputeBlendshapeMappings")
+        || shaders.iter().any(|s| s.stage == "compute" && s.hash == "61e54e90adccaf6a")
 }
 
 fn bvh_only_skin(shaders: &[Arc<Shader>]) -> bool {
@@ -248,12 +252,18 @@ impl Pending {
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
         let required_initialization = required_initialization(&shaders);
         let scene_input = required_initialization || scene_input(&shaders);
+        let early_depth = graphics.as_deref().is_some_and(|g| {
+            g.targets.NumRenderTargets == 0
+                && g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask == windows::Win32::Graphics::Direct3D12::D3D12_DEPTH_WRITE_MASK_ALL
+        });
         let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
         Pending {
             screen,
+            early_depth,
             scene_input,
             required_initialization,
             left_out,
@@ -403,6 +413,25 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get()?.as_ref()
 }
 
+/// Returns the host pipeline if already compiled; otherwise queues it on a
+/// worker without blocking the caller so masked draws fall back to the plain
+/// pipeline meanwhile (and marks it used for next-run library prewarm).
+pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    match p.made.get() {
+        Some(made) => made.as_ref(),
+        None => {
+            start(p, REQUESTED);
+            None
+        }
+    }
+}
+
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
@@ -531,6 +560,8 @@ struct Queue {
     /// Requested passes over the screen: before all others, and the only ones
     /// [`SCREEN_WORKERS`] take.
     screen: VecDeque<Arc<Pending>>,
+    /// Depth-only graphics pipelines (shadows / depth prepass): before general `early`.
+    early_depth: VecDeque<Arc<Pending>>,
     early: VecDeque<Arc<Pending>>,
     /// Those of the early ones known to take long, and how many of them are
     /// being made ([`slow_limit`]).
@@ -543,6 +574,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             screen: VecDeque::new(),
+            early_depth: VecDeque::new(),
             early: VecDeque::new(),
             slow: VecDeque::new(),
             slow_now: 0,
@@ -568,6 +600,8 @@ impl Queue {
             self.requested.push_back(p.clone());
         } else if slow {
             self.slow.push_back(p.clone());
+        } else if p.early_depth {
+            self.early_depth.push_back(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -581,7 +615,11 @@ impl Queue {
         };
         let mut p = self.screen.pop_front();
         if p.is_none() && !screens_only {
-            p = self.requested.pop_front().or_else(|| unclaimed(&mut self.early));
+            p = self
+                .requested
+                .pop_front()
+                .or_else(|| unclaimed(&mut self.early_depth))
+                .or_else(|| unclaimed(&mut self.early));
             if p.is_none() && self.slow_now < slow_limit {
                 p = unclaimed(&mut self.slow);
                 if let Some(p) = &p {
@@ -889,6 +927,8 @@ mod tests {
                 ambient: None,
                 native_wave64: false,
                 translated: OnceLock::new(),
+                masked: false,
+                masked_twin: OnceLock::new(),
             })]
         };
         // BVH-only skinning matches dead work, never picture skinning.

@@ -507,7 +507,7 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp_impl(c, &list.list, Some(&list.list), (dst, before), budget, src, count, spec, ahead);
     if recorded {
         list.indirect_readable(dst);
     }
@@ -519,10 +519,26 @@ fn clamp_into(
 /// `INDIRECT_ARGUMENT`. `ahead`: the records are a window clamped ahead of
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn record_clamp_as(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    (src, src_offset): (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (kind, stride, records): (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp_impl(c, l, None, (dst, before), budget, (src, src_offset), count, (kind, stride, records), ahead)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_impl(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    rec: Option<&crate::host::rec::Rec>,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     (src, src_offset): (&ID3D12Resource, u64),
@@ -588,22 +604,44 @@ fn record_clamp_as(
     let waits = crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
     let waits = true;
-    let first = [
-        uav_barrier(),
-        transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-    ];
-    let second = [
-        uav_barrier(),
-        transition(
-            dst,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-        ),
-    ];
-    let skip = usize::from(!waits);
+    let scoped_uav = scoped_indirect_uav();
+    let mut first: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(3);
+    if waits {
+        if scoped_uav {
+            if is_uav_resource(src) {
+                first.push(uav_barrier_for(src));
+            }
+            if let Some((count_buf, _)) = count
+                && count_buf != src
+                && is_uav_resource(count_buf)
+            {
+                first.push(uav_barrier_for(count_buf));
+            }
+        } else {
+            first.push(uav_barrier());
+        }
+    }
+    first.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    // `transition(dst, UNORDERED_ACCESS -> INDIRECT_ARGUMENT)` already orders
+    // this clamp's UAV writes to `dst` before `ExecuteIndirect` reads it, and
+    // `budget` is accessed purely via `Interlocked*` atomics. A second global
+    // UAV barrier is therefore redundant; emit the `dst` transition unconditionally
+    // (never slice it out when `!waits`).
+    let second = [transition(
+        dst,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+    )];
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if let Some(rec) = rec {
+            rec.barriers(&first);
+            // Flush held barriers before recording directly on `l` so the
+            // `before -> UNORDERED_ACCESS` transition always precedes `Dispatch`.
+            rec.flush();
+        } else {
+            l.ResourceBarrier(&first);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -614,7 +652,11 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        if let Some(rec) = rec {
+            rec.barriers(&second);
+        } else {
+            l.ResourceBarrier(&second);
+        }
     }
     true
 }
@@ -658,6 +700,10 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut uav_sources: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES);
+    if is_uav_resource(source.1) {
+        uav_sources.push(source.1);
+    }
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -666,11 +712,14 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            if is_uav_resource(buffer) && !uav_sources.contains(&buffer) {
+                uav_sources.push(buffer);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    batch::record(c, &list.list, (&dst, before), budget, sources, &uav_sources, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -681,6 +730,39 @@ pub(crate) fn open_batch(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+}
+
+/// Whether indirect argument clamps emit per-resource UAV barriers on their
+/// source/count buffers instead of coalesced global `UAV_BARRIER(NULL)` flushes.
+/// Opt-in (`VICTORY_SCOPED_INDIRECT_UAV=1`): default OFF avoids per-draw
+/// `GetDesc()` COM calls on the hot path where NVIDIA treats scoped and null
+/// UAV barriers identically.
+pub(super) fn scoped_indirect_uav() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCOPED_INDIRECT_UAV").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn is_uav_resource(res: &ID3D12Resource) -> bool {
+    // SAFETY: live D3D12 resource; plain descriptor read.
+    let desc = unsafe { res.GetDesc() };
+    (desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) != 0
+}
+
+/// Builds a per-resource UAV barrier borrowing `res` without adding a COM
+/// reference (`ManuallyDrop` does not release on drop). Caller must keep `res`
+/// alive until the barrier is recorded and flushed onto the command list.
+pub(super) fn uav_barrier_for(res: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: `Option<ID3D12Resource>` is layout-identical to a raw
+                // COM interface pointer; `ManuallyDrop` ensures no `Release`.
+                pResource: std::mem::ManuallyDrop::new(Some(unsafe { std::mem::transmute_copy(res) })),
+            }),
+        },
+    }
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3072,7 +3154,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         src_ptr.cast::<u32>().add(w).write_volatile(word);
                     }
                     if batched {
-                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+                        batch::record(&pass, &gpu.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], &[], table_gpu);
                         assert_eq!(batch::Table::new(table_ptr, 0, [1, 0, 0, 0]).place(1, 0, 2), Some(0));
                     } else {
                         let to = (&dst, D3D12_RESOURCE_STATE_COMMON);
@@ -3182,7 +3264,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                 // SAFETY: mapped buffers; nothing runs.
                 unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
                 if batched {
-                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], table_gpu);
+                    batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu, other_gpu, src_gpu, src_gpu], &[], table_gpu);
                     // SAFETY: the mapped table; the list has not run.
                     let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 0, 0]) };
                     assert_eq!(table.place(1 + i as u64 % 2, offset, *kind), Some(0));
@@ -3230,7 +3312,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             let (back, back_ptr, _) = warp.shared_buffer(1024);
             let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
             let dst = warp.default_uav(64 << 10);
-            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], table_gpu);
+            batch::record(&pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, [src_gpu; 4], &[], table_gpu);
             // SAFETY: mapped buffers, which the list has not read yet.
             let mut table = unsafe {
                 std::ptr::write_bytes(budget_ptr, 0, 256);
@@ -3373,7 +3455,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
                         assert!(record_clamp_as(&gpu.clamp, &gpu.list, (&dst, state), budget_gpu, (&src, u64::from(i % 2048) * 32), None, (2, 12, 1), false));
                     } else if i % run == 0 {
                         let k = u64::from(i / run) * batch::TABLE;
-                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], tables_gpu + k);
+                        batch::record(&pass, &gpu.list, (&dst, state), budget_gpu, [src_gpu; 4], &[], tables_gpu + k);
                         // SAFETY: the mapped table; the list has not run.
                         table = unsafe { batch::Table::new(tables_ptr.add(k as usize), 0, [1, 0, 0, 0]) };
                     }

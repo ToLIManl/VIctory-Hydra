@@ -42,13 +42,16 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        use windows::core::Interface;
+        let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
+        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -102,8 +105,40 @@ impl Rec {
         }
     }
 
+    /// Emits scoped D3D12 Enhanced Buffer Barriers (`ID3D12GraphicsCommandList7::Barrier`)
+    /// after flushing any held legacy barriers. Returns `false` if Enhanced Barriers
+    /// are unavailable so callers can emit a legacy fallback.
+    ///
+    /// # Safety
+    /// As `Barrier`'s: an open command list and live resources in `barriers`.
+    pub(crate) unsafe fn buffer_barriers(&self, barriers: &[D3D12_BUFFER_BARRIER]) -> bool {
+        if barriers.is_empty() {
+            return true;
+        }
+        if !crate::host::host_made().is_some_and(crate::host::Host::enhanced_barriers_supported) {
+            return false;
+        }
+        let Some(list7) = &self.list7 else {
+            return false;
+        };
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        let group = [D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: barriers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pBufferBarriers: barriers.as_ptr(),
+            },
+        }];
+        // SAFETY: open list supporting ID3D12GraphicsCommandList7 + EnhancedBarriersSupported.
+        unsafe { list7.Barrier(&group) };
+        STATS[0].fetch_add(1, Relaxed);
+        STATS[1].fetch_add(1, Relaxed);
+        true
+    }
     /// What is held goes to the list, in one call.
-    fn flush(&self) {
+    pub(crate) fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
         if held.0.is_empty() {

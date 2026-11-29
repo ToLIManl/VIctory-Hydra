@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, scoped_indirect_uav, uav_barrier, uav_barrier_for};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -267,6 +267,7 @@ pub(super) fn record(
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
+    uav_sources: &[&ID3D12Resource],
     jobs: u64,
 ) {
     let after = transition(
@@ -274,13 +275,19 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let mut pre: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(uav_sources.len() + 1);
+    if scoped_indirect_uav() {
+        for &src in uav_sources {
+            pre.push(uav_barrier_for(src));
+        }
+    } else {
+        pre.push(uav_barrier());
+    }
+    pre.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        l.ResourceBarrier(&pre);
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

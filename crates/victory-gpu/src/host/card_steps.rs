@@ -487,13 +487,13 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     blocked_by(&written, runs, false)?;
     let (does, steps) = does_of(&written, runs);
     let mut behind = None;
-    if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
-        return None;
+    if plan(&does, stage(), true, &mut behind) == Err(BEHIND_PLACED) {
+        let (placed, reader) = behind?;
+        let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
+        let cut = place(placed)? + 1;
+        return (place(reader)? >= cut).then_some(cut);
     }
-    let (placed, reader) = behind?;
-    let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
-    let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    super::place::cut_for_readers(runs, &written)
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:

@@ -1705,6 +1705,26 @@ thread_local! {
 /// ([`Claims`]).
 static BUSY: Bits = Bits::new();
 
+/// Cache-line-padded futex stripe for [`Claims::wait_for`] so contended guard
+/// claims park via `WaitOnAddress` instead of spinning/yielding across 6c/12t.
+#[repr(align(64))]
+struct ClaimStripe {
+    epoch: std::sync::atomic::AtomicU32,
+    waiters: std::sync::atomic::AtomicU32,
+}
+
+impl ClaimStripe {
+    const fn new() -> Self {
+        Self {
+            epoch: std::sync::atomic::AtomicU32::new(0),
+            waiters: std::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
+const CLAIM_STRIPES: usize = 64;
+static CLAIM_WAIT: [ClaimStripe; CLAIM_STRIPES] = [const { ClaimStripe::new() }; CLAIM_STRIPES];
+
 /// Claims of blocks ([`BUSY`]), let go when dropped.
 struct Claims(Vec<usize>);
 
@@ -1719,12 +1739,33 @@ impl Claims {
             while !BUSY.try_set(block) {
                 tries += 1;
                 spun += 1;
-                if tries < 64 {
+                if tries <= 32 {
                     std::hint::spin_loop();
-                } else {
-                    // Another thread's `VirtualProtect` of the block.
-                    std::thread::yield_now();
+                    continue;
                 }
+                #[cfg(windows)]
+                {
+                    let stripe = &CLAIM_WAIT[block & (CLAIM_STRIPES - 1)];
+                    stripe.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let seen = stripe.epoch.load(std::sync::atomic::Ordering::SeqCst);
+                    if BUSY.try_set(block) {
+                        stripe.waiters.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    // SAFETY: `stripe.epoch` is a live `AtomicU32` (4 bytes); `seen` is a local u32.
+                    // 2 ms safety cap guarantees forward progress even under unexpected spurious states.
+                    unsafe {
+                        windows_sys::Win32::System::Threading::WaitOnAddress(
+                            (&raw const stripe.epoch).cast(),
+                            (&raw const seen).cast(),
+                            size_of::<u32>(),
+                            2,
+                        );
+                    }
+                    stripe.waiters.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                #[cfg(not(windows))]
+                std::thread::yield_now();
             }
         }
         if spun != 0 {
@@ -1755,8 +1796,33 @@ impl Claims {
 
 impl Drop for Claims {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let mut stripes = 0u64;
         for &block in &self.0 {
+            // `Bits::clear` performs a `SeqCst` `fetch_and`, which forms the
+            // Dekker fence paired with `waiters.fetch_add(SeqCst)` in `wait_for`.
             BUSY.clear(block);
+            #[cfg(windows)]
+            {
+                stripes |= 1u64 << (block & (CLAIM_STRIPES - 1));
+            }
+        }
+        #[cfg(windows)]
+        while stripes != 0 {
+            let s = stripes.trailing_zeros() as usize;
+            stripes &= stripes - 1;
+            let stripe = &CLAIM_WAIT[s];
+            // `SeqCst` load pairs with `BUSY.clear` (`SeqCst` RMW) and waiter's
+            // `waiters.fetch_add(SeqCst)` + `BUSY.try_set(SeqCst)` Dekker fence.
+            if stripe.waiters.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+                stripe.epoch.fetch_add(1, std::sync::atomic::Ordering::Release);
+                // SAFETY: `stripe.epoch` is a live static `AtomicU32`.
+                unsafe {
+                    windows_sys::Win32::System::Threading::WakeByAddressAll(
+                        (&raw const stripe.epoch).cast(),
+                    );
+                }
+            }
         }
     }
 }

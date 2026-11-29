@@ -35,6 +35,37 @@ pub(crate) struct GraphicsState {
     pub(super) samples: DXGI_SAMPLE_DESC,
 }
 
+impl Clone for GraphicsState {
+    /// A copy whose input elements point into its own cloned `names`.
+    fn clone(&self) -> Self {
+        debug_assert_eq!(self.inputs.len(), self.names.len());
+        let names = self.names.clone();
+        let inputs = self
+            .inputs
+            .iter()
+            .zip(&names)
+            .map(|(e, name)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                ..*e
+            })
+            .collect();
+        GraphicsState {
+            blend: self.blend,
+            sample_mask: self.sample_mask,
+            rasterizer: self.rasterizer,
+            depth: self.depth,
+            depth_bounds: self.depth_bounds,
+            inputs,
+            names,
+            strip_cut: self.strip_cut,
+            topology: self.topology,
+            targets: self.targets,
+            depth_format: self.depth_format,
+            samples: self.samples,
+        }
+    }
+}
+
 impl Default for GraphicsState {
     fn default() -> Self {
         let target = D3D12_RENDER_TARGET_BLEND_DESC {
@@ -392,6 +423,10 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Graphics/mesh pipeline enables depth testing and writes depth
+    /// (`DepthEnable && DepthWriteMask == ALL`): used by VRS to restrict
+    /// coarse shading strictly to opaque 3D depth-writing geometry passes.
+    pub(crate) depth_write: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -764,6 +799,7 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                depth_write: false,
                 state: String::new(),
                 launch: None,
             });
@@ -889,6 +925,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                depth_write: g.depth.DepthEnable.as_bool()
+                    && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
                 state: String::new(),
                 launch,
             });
@@ -1006,6 +1044,8 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            depth_write: g.depth.DepthEnable.as_bool()
+                && g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL,
             launch: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);

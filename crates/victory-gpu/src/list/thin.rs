@@ -647,6 +647,7 @@ plain! {
     WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
+    SAMPLE_MASK sample_mask = super::sample_mask_x, (mask: u64);
 }
 
 const fn after(n: u64) -> u64 {
@@ -779,16 +780,20 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     if action.is_noop() {
         return;
     }
-    let mut words = [0u64; 17];
+    let mut words = [0u64; 33];
     let len = if action.global_uav {
         words[0] = 1;
         1
     } else {
-        words[0] = (action.scoped_len as u64) << 1;
+        words[0] = ((action.scoped_len as u64) << 1) | ((action.scoped_buf_len as u64) << 6);
         for (i, &r) in action.scoped_textures[..action.scoped_len].iter().enumerate() {
             words[1 + i] = r as u64;
         }
-        1 + action.scoped_len
+        let base = 1 + action.scoped_len;
+        for (i, &r) in action.scoped_buffers[..action.scoped_buf_len].iter().enumerate() {
+            words[base + i] = r as u64;
+        }
+        base + action.scoped_buf_len
     };
     front(this).put(BARRIER_GROUPS, &words[..len]);
 }
@@ -1179,10 +1184,17 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 if n & 1 != 0 {
                     action.global_uav = true;
                 } else {
-                    let scoped = ((n >> 1) & 0x1f).min(16).min(w.len().saturating_sub(1));
+                    let avail = w.len().saturating_sub(1);
+                    let scoped = ((n >> 1) & 0x1f).min(16).min(avail);
                     action.scoped_len = scoped;
                     for (i, &ptr) in w[1..1 + scoped].iter().enumerate() {
                         action.scoped_textures[i] = ptr as This;
+                    }
+                    let buf_avail = avail.saturating_sub(scoped);
+                    let bufs = ((n >> 6) & 0x1f).min(16).min(buf_avail);
+                    action.scoped_buf_len = bufs;
+                    for (i, &ptr) in w[1 + scoped..1 + scoped + bufs].iter().enumerate() {
+                        action.scoped_buffers[i] = ptr as This;
                     }
                 }
                 super::apply_enhanced_action(list, &action);
@@ -1238,6 +1250,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
         i += 1;
     }
     if newer {
+        f[142] = sample_mask as *const ();
         f[146] = barrier_groups as *const ();
         f[148] = allocate_upload as *const ();
     }

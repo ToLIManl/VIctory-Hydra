@@ -166,6 +166,65 @@ pub fn asked_vehicle_lod_bias() -> Option<f32> {
     val
 }
 
+/// Parses a RAGE 9 quality tier (`enum.0xaae5818c`: `0=Low, 1=Medium, 2=High, 3=Ultra`).
+pub fn parse_quality_tier(spec: &str) -> Option<u32> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "0" | "low" => Some(0),
+        "1" | "med" | "medium" => Some(1),
+        "2" | "high" => Some(2),
+        "3" | "ultra" => Some(3),
+        _ => None,
+    }
+}
+
+/// Reads `VICTORY_VOLUMETRIC_QUALITY` (`0`/`low`, `1`/`med`, `2`/`high`, `3`/`ultra`; unset/`stock`/`off` = untouched).
+pub fn asked_volumetric_quality() -> Option<u32> {
+    let spec = std::env::var("VICTORY_VOLUMETRIC_QUALITY").ok()?;
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    parse_quality_tier(s)
+}
+
+/// Reads `VICTORY_TREE_QUALITY` (`low`/`0`, `med`/`1`, `high`/`2`, `ultra`/`3`; unset/`stock`/`off` = untouched).
+pub fn asked_tree_quality() -> Option<u32> {
+    let spec = std::env::var("VICTORY_TREE_QUALITY").ok()?;
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    parse_quality_tier(s)
+}
+
+/// Reads `VICTORY_TREE_TESS` (`0`/`off` = force `treeTessellationEnabled = false`).
+pub fn asked_disable_tree_tess() -> bool {
+    std::env::var("VICTORY_TREE_TESS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// Reads `VICTORY_GRASS_SHADOWS` (`0`/`off`/`low` = force `shadowGrassShadows = Low (0)`).
+pub fn asked_disable_grass_shadows() -> bool {
+    std::env::var("VICTORY_GRASS_SHADOWS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "low" | "false"))
+}
+
+/// Reads `VICTORY_SHADOW_EXTRAS` (`0`/`off` = disable `shadowAlphaTintedShadows` & `shadowParticleShadows`).
+pub fn asked_disable_shadow_extras() -> bool {
+    std::env::var("VICTORY_SHADOW_EXTRAS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+}
+
+/// Reads `VICTORY_TESS_LOW` (`1`/`on`/`low` = force `tessellation = Low (0)` & `deepsurfaceQuality = Low (0)`).
+pub fn asked_tess_low() -> bool {
+    std::env::var("VICTORY_TESS_LOW")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
+}
+
 /// Verified image RVA of the `u32[4]` shadow map resolution table
 /// `[1536, 1280, 2048, 4096]` in `game_scarlett_master.exe` `1.0.2.1`.
 pub const SHADOW_TABLE_RVA: usize = 0x63deff8;
@@ -292,6 +351,108 @@ pub const VEHICLE_LOD_BIAS: Site = Site {
     ],
 };
 
+/// `+0x22436c7`..`+0x22436d5` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `volumetricsRaymarchQuality` (`[rsi+0x194]`)
+/// before `vzeroupper; call +0x5ed7ba0` (writes `[+0x849ad38]`).
+pub const VOL_RAYMARCH_CALL: Site = Site {
+    at: 0x22436c7,
+    what: "volumetrics raymarch quality override",
+    bytes: &[
+        0x8b, 0x8e, 0x94, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x194]
+        0xc5, 0xf8, 0x77, // vzeroupper
+        0xe8, 0xcb, 0x44, 0xc9, 0x03, // call +0x5ed7ba0
+    ],
+};
+
+/// `+0x22436d5`..`+0x22436e0` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `volumetricsLightingQuality` (`[rsi+0x190]`)
+/// before `call +0x5ed7bb0` (writes `[+0x849ad3c]`).
+pub const VOL_LIGHT_CALL: Site = Site {
+    at: 0x22436d5,
+    what: "volumetrics lighting quality override",
+    bytes: &[
+        0x8b, 0x8e, 0x90, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x190]
+        0xe8, 0xd0, 0x44, 0xc9, 0x03, // call +0x5ed7bb0
+    ],
+};
+
+/// `+0x22436e9`..`+0x22436f4` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `treeTessellationEnabled` (`[rsi+0x17c]`)
+/// before `call +0x5ebb980` (writes `byte [+0x876fea0]`).
+pub const TREE_TESS_CALL: Site = Site {
+    at: 0x22436e9,
+    what: "tree tessellation override",
+    bytes: &[
+        0x8a, 0x8e, 0x7c, 0x01, 0x00, 0x00, // mov cl, [rsi+0x17c]
+        0xe8, 0x8c, 0x82, 0xc7, 0x03, // call +0x5ebb980
+    ],
+};
+
+/// `+0x22436f4`..`+0x22436ff` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `shadowGrassShadows` (`[rsi+0x154]`)
+/// before `call +0x58cb810`.
+pub const SHADOW_GRASS_CALL: Site = Site {
+    at: 0x22436f4,
+    what: "grass shadows quality override",
+    bytes: &[
+        0x8b, 0x8e, 0x54, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x154]
+        0xe8, 0x11, 0x81, 0x68, 0x03, // call +0x58cb810
+    ],
+};
+
+/// `+0x22436ff`..`+0x224370a` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `treeQuality` (`[rsi+0x178]`)
+/// for the primary tree LOD setter `call +0x5eb7870`.
+pub const TREE_QUAL_1_CALL: Site = Site {
+    at: 0x22436ff,
+    what: "tree quality override (primary)",
+    bytes: &[
+        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x178]
+        0xe8, 0x66, 0x41, 0xc7, 0x03, // call +0x5eb7870
+    ],
+};
+
+/// `+0x2243715`..`+0x2243720` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `treeQuality` (`[rsi+0x178]`)
+/// for the secondary tree LOD setter `call +0x5ebb990`.
+pub const TREE_QUAL_2_CALL: Site = Site {
+    at: 0x2243715,
+    what: "tree quality override (secondary)",
+    bytes: &[
+        0x8b, 0x8e, 0x78, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x178]
+        0xe8, 0x70, 0x82, 0xc7, 0x03, // call +0x5ebb990
+    ],
+};
+
+/// `+0x5ad0a73`..`+0x5ad0a93` (`game_scarlett_master.exe` `1.0.2.1`):
+/// Inside shadow settings apply (`+0x5ad09f0`), loading `shadowAlphaTintedShadows`
+/// (`[rsi+0x150]`) and `shadowParticleShadows` (`[rsi+0x159]`).
+pub const SHADOW_ALPHA_PARTICLE: Site = Site {
+    at: 0x5ad0a73,
+    what: "alpha-tinted & particle shadows override",
+    bytes: &[
+        0x8a, 0x8e, 0x50, 0x01, 0x00, 0x00, // mov cl, [rsi+0x150]
+        0xe8, 0xf2, 0x4e, 0x53, 0xfa, // call +0x5970
+        0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02, // mov byte [+0x84dce25], al
+        0x45, 0x31, 0xc9, // xor r9d, r9d
+        0x8a, 0x86, 0x59, 0x01, 0x00, 0x00, // mov al, [rsi+0x159]
+        0x88, 0x05, 0xa1, 0xc3, 0xa0, 0x02, // mov byte [+0x84dce34], al
+    ],
+};
+
+/// `+0x2243738`..`+0x2243749` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `tessellation` (`[rsi+0x80]`) and
+/// `deepsurfaceQuality` (`[rsi+0xb8]`) before `call +0x2607a00`.
+pub const TESS_DEEPSURF_CALL: Site = Site {
+    at: 0x2243738,
+    what: "tessellation & deepsurface quality override",
+    bytes: &[
+        0x8b, 0x8e, 0x80, 0x00, 0x00, 0x00, // mov ecx, [rsi+0x80]
+        0x8b, 0x96, 0xb8, 0x00, 0x00, 0x00, // mov edx, [rsi+0xb8]
+        0xe8, 0xb7, 0x42, 0x3c, 0x00, // call +0x2607a00
+    ],
+};
+
 /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
 /// so `eax` remains `0`, fixing resolution to `128` and mip count to `7`.
 pub fn low_volumetric_code() -> Vec<u8> {
@@ -336,6 +497,42 @@ pub fn vehicle_lod_bias_code(bias: f32) -> Vec<u8> {
     code.extend_from_slice(&disp.to_le_bytes());
     code.extend_from_slice(&bias.to_bits().to_le_bytes());
     code.extend_from_slice(&[0x90; 3]);
+    code
+}
+
+/// Replaces a 6-byte `mov ecx, [rsi+off]` prefix in a `Site` with
+/// `mov ecx, tier; nop` (`b9 <u32> 90`), preserving the trailing call.
+pub fn replace_ecx_imm(site: &Site, tier: u32) -> Vec<u8> {
+    let mut code = site.bytes.to_vec();
+    code[0] = 0xb9; // mov ecx, imm32
+    code[1..5].copy_from_slice(&tier.to_le_bytes());
+    code[5] = 0x90; // nop
+    code
+}
+
+/// Replaces the 6-byte `mov cl, [rsi+0x17c]` prefix of [`TREE_TESS_CALL`] with
+/// `mov cl, 0; 4x nop`.
+pub fn disable_tree_tess_code() -> Vec<u8> {
+    let mut code = TREE_TESS_CALL.bytes.to_vec();
+    code[0..6].copy_from_slice(&[0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
+    code
+}
+
+/// Forces `shadowAlphaTintedShadows = 0` (`mov cl, 0`) and
+/// `shadowParticleShadows = 0` (`mov al, 0`) inside [`SHADOW_ALPHA_PARTICLE`].
+pub fn disable_shadow_extras_code() -> Vec<u8> {
+    let mut code = SHADOW_ALPHA_PARTICLE.bytes.to_vec();
+    code[0..6].copy_from_slice(&[0xb1, 0x00, 0x90, 0x90, 0x90, 0x90]);
+    code[20..26].copy_from_slice(&[0xb0, 0x00, 0x90, 0x90, 0x90, 0x90]);
+    code
+}
+
+/// Forces `tessellation = 0` (`mov ecx, 0`) and `deepsurfaceQuality = 0`
+/// (`mov edx, 0`) in [`TESS_DEEPSURF_CALL`].
+pub fn tess_low_code() -> Vec<u8> {
+    let mut code = TESS_DEEPSURF_CALL.bytes.to_vec();
+    code[0..6].copy_from_slice(&[0xb9, 0x00, 0x00, 0x00, 0x00, 0x90]);
+    code[6..12].copy_from_slice(&[0xba, 0x00, 0x00, 0x00, 0x00, 0x90]);
     code
 }
 
@@ -444,6 +641,84 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: vehicle LOD bias not patched"),
         }
         println!("engine         {} ({bias:.2}) at title+{offset}: {done:?}", VEHICLE_LOD_BIAS.what);
+    }
+
+    if let Some(tier) = asked_volumetric_quality() {
+        let changes = [
+            Change {
+                site: &VOL_RAYMARCH_CALL,
+                code: replace_ecx_imm(&VOL_RAYMARCH_CALL, tier),
+            },
+            Change {
+                site: &VOL_LIGHT_CALL,
+                code: replace_ecx_imm(&VOL_LIGHT_CALL, tier),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_VOLUMETRIC_QUALITY", done);
+        println!("engine         volumetrics raymarch+lighting tier ({tier}) at title+{:#x}: {done:?}", VOL_RAYMARCH_CALL.at);
+    }
+
+    if asked_disable_tree_tess() {
+        let changes = [Change {
+            site: &TREE_TESS_CALL,
+            code: disable_tree_tess_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_TREE_TESS", done);
+        println!("engine         {} (off) at title+{:#x}: {done:?}", TREE_TESS_CALL.what, TREE_TESS_CALL.at);
+    }
+
+    if let Some(tier) = asked_tree_quality() {
+        let changes = [
+            Change {
+                site: &TREE_QUAL_1_CALL,
+                code: replace_ecx_imm(&TREE_QUAL_1_CALL, tier),
+            },
+            Change {
+                site: &TREE_QUAL_2_CALL,
+                code: replace_ecx_imm(&TREE_QUAL_2_CALL, tier),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_TREE_QUALITY", done);
+        println!("engine         tree quality tier ({tier}) at title+{:#x}: {done:?}", TREE_QUAL_1_CALL.at);
+    }
+
+    if asked_disable_grass_shadows() {
+        let changes = [Change {
+            site: &SHADOW_GRASS_CALL,
+            code: replace_ecx_imm(&SHADOW_GRASS_CALL, 0),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_GRASS_SHADOWS", done);
+        println!("engine         {} (low/off) at title+{:#x}: {done:?}", SHADOW_GRASS_CALL.what, SHADOW_GRASS_CALL.at);
+    }
+
+    if asked_disable_shadow_extras() {
+        let changes = [Change {
+            site: &SHADOW_ALPHA_PARTICLE,
+            code: disable_shadow_extras_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_SHADOW_EXTRAS", done);
+        println!("engine         {} (off) at title+{:#x}: {done:?}", SHADOW_ALPHA_PARTICLE.what, SHADOW_ALPHA_PARTICLE.at);
+    }
+
+    if asked_tess_low() {
+        let changes = [Change {
+            site: &TESS_DEEPSURF_CALL,
+            code: tess_low_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_TESS_LOW", done);
+        println!("engine         {} (low) at title+{:#x}: {done:?}", TESS_DEEPSURF_CALL.what, TESS_DEEPSURF_CALL.at);
     }
 }
 
@@ -574,7 +849,21 @@ mod tests {
             panic!("RVA {rva:#x} not found in PE sections");
         };
 
-        for site in [&SHADOW_RES, &VOLUMETRIC_RES, &LOD_SCALE, &SMALL_CULL, &VEHICLE_LOD_BIAS] {
+        for site in [
+            &SHADOW_RES,
+            &VOLUMETRIC_RES,
+            &LOD_SCALE,
+            &SMALL_CULL,
+            &VEHICLE_LOD_BIAS,
+            &VOL_RAYMARCH_CALL,
+            &VOL_LIGHT_CALL,
+            &TREE_TESS_CALL,
+            &SHADOW_GRASS_CALL,
+            &TREE_QUAL_1_CALL,
+            &TREE_QUAL_2_CALL,
+            &SHADOW_ALPHA_PARTICLE,
+            &TESS_DEEPSURF_CALL,
+        ] {
             let off = rva_to_off(site.at);
             assert_eq!(
                 &pe[off..off + site.bytes.len()],

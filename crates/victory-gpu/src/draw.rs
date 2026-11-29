@@ -567,6 +567,8 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// `OMSetSampleMaskX` mask when it leaves samples out (`None`: all kept).
+    sample_mask: Option<u64>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -1221,7 +1223,7 @@ pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
-const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
+const RECHECK_FRAMES: [u64; 5] = [2, 6, 16, 40, 120];
 
 /// Looks at uploaded textures picked by index that found the memory as it
 /// was, and that found it changed (uploaded again), since the start.
@@ -1324,6 +1326,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
         return Some(gpu);
+    }
+    if let Some((_, dev_gpu)) = list.placed_cbv(address, len as u32) {
+        return Some(dev_gpu);
     }
     list.fill_scratch(address as *const u8, len)
 }
@@ -1559,6 +1564,17 @@ impl State {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    pub(crate) fn set_sample_mask(&mut self, mask: u64) {
+        self.sample_mask = (mask != u64::MAX).then_some(mask);
+    }
+
+    /// 4-bit 2x2 quad pixel mask for `USER_PIXEL_MASK` (`None` when all 4 pixels kept).
+    fn pixel_mask(&self) -> Option<u32> {
+        let mask = self.sample_mask?;
+        let pixels = (0..4).fold(0, |m, i| m | (((mask >> (16 * i)) & 1) as u32) << i);
+        (pixels != 0xf).then_some(pixels)
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -1843,6 +1859,9 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_PIXEL_MASK {
+            return self.pixel_mask().unwrap_or(0xf);
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -1983,7 +2002,10 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let masked = self
+            .pixel_mask()
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -2001,7 +2023,14 @@ impl State {
             .viewports
             .first()
             .map_or((0, 0), |v| (v.Width.max(0.0) as u32, v.Height.max(0.0) as u32));
-        crate::vrs::apply_for_draw(list, self.targets.len(), vp_w, vp_h, &mut self.vrs_key);
+        crate::vrs::apply_for_draw(
+            list,
+            self.targets.len(),
+            self.depth != 0 && p.depth_write,
+            vp_w,
+            vp_h,
+            &mut self.vrs_key,
+        );
         let l = &list.list;
         // Draw after draw binds the same buffers: while the list's epoch,
         // its refresh generation and the buffer map are unchanged, a range
@@ -3735,6 +3764,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             count_dropped();
             #[cfg(feature = "diagnostics")]
@@ -3795,6 +3828,34 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
+    }
+
+    /// Which surfaces a dispatch of `CS_RayMiss` targets (its first root constant:
+    /// `MISS_OPAQUE`, `MISS_ALPHA`, then water's); `u32::MAX` if unknown.
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
+    }
+
+    /// Whether this `CS_RayMiss` dispatch is for opaque or transparent surfaces
+    /// while RT structures are off and the specular stand-in is off
+    /// (`VICTORY_RAYMISS_KEEP=1` runs it as before; VI-BR-PORT 8ac9d32 / tn1 e2d7854e3).
+    /// Eliminates white grazing-angle reflection grain on floors and saves GPU dispatches.
+    /// Water reflections (layer 2) always run.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !*KEEP.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").is_some_and(|v| v == "1"))
+            && !crate::pipeline::builder_runs()
+            && !crate::ambient::has_specular()
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -4768,6 +4829,10 @@ impl State {
                                 None => crate::port_cbv::copied(true),
                             }
                         }
+                        if let Some((buffer, gpu)) = list.placed_cbv(address, size) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             // (A raw view that reads zeros where the slot is read as raw bytes.)
                             if in_slot {
@@ -5252,11 +5317,19 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let masked = (kind != DISPATCH)
+            .then(|| self.pixel_mask())
+            .flatten()
+            .and_then(|_| crate::pipeline::host_pipeline_masked(self.pipeline as This));
+        let Some(p) = masked.or_else(|| crate::pipeline::host_pipeline(self.pipeline as This)) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque and transparent surfaces (VICTORY_RAYMISS_KEEP=1 runs it)");
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

@@ -905,10 +905,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::LegacyUav, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::LegacyTrans, host.len() as u64);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
             // SAFETY: the same layout; borrowed resource pointers, never
@@ -1712,6 +1714,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
             unsafe { list.list.barriers(&[barrier]) };
+            crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::PipeSync, 1);
         }
     }
     let _ = (this, flags, control, address, size);
@@ -1737,6 +1740,26 @@ impl Upload {
     }
     fn start(&mut self) -> *mut u8 {
         self.0.as_mut_ptr()
+    }
+}
+
+/// `OMSetSampleMaskX(mask)` (newer list slot 142): 16 sample bits per pixel of
+/// a 2x2 quad used for dithered LOD crossfades. `VICTORY_SAMPLE_MASK=0`: ignored.
+extern "system" fn sample_mask_x(this: This, mask: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SAMPLE_MASK").is_none_or(|v| v != "0")) {
+        return;
+    }
+    #[cfg(windows)]
+    with_state(this, |_, s| s.set_sample_mask(mask));
+    #[cfg(not(windows))]
+    let _ = this;
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if mask != u64::MAX && !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            mask = format_args!("{mask:#018x}"),
+            "OMSetSampleMaskX active: masked draws discard unselected quad pixels"
+        );
     }
 }
 
@@ -2415,6 +2438,16 @@ fn enhanced_barriers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ENHANCED_BARRIERS").is_none_or(|v| v != "0"))
 }
 
+/// Whether `BARRIER_TYPE_BUFFER` in `ID3D12GraphicsCommandList7::Barrier`
+/// scopes UAV hazards to the specific host shadow buffer instead of emitting a
+/// coalesced global `UAV_BARRIER(NULL)` flush. Opt-in (`VICTORY_SCOPED_BUF_BARRIERS=1`):
+/// default OFF avoids ~1,368 mutex+GetDesc lookups/frame on NVIDIA where
+/// `host/rec.rs` collapses adjacent global UAV barriers at zero CPU/GPU cost.
+fn scoped_buf_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCOPED_BUF_BARRIERS").is_some_and(|v| v == "1"))
+}
+
 /// Stack-only summary of one `ID3D12GraphicsCommandList7::Barrier` call.
 ///
 /// Built synchronously at the title's call site (so `thin` recording never
@@ -2423,6 +2456,8 @@ pub(super) struct EnhancedAction {
     pub(super) global_uav: bool,
     pub(super) scoped_len: usize,
     pub(super) scoped_textures: [This; 16],
+    pub(super) scoped_buf_len: usize,
+    pub(super) scoped_buffers: [This; 16],
     pub(super) stats: [u32; 3],
 }
 
@@ -2432,13 +2467,15 @@ impl EnhancedAction {
             global_uav: false,
             scoped_len: 0,
             scoped_textures: [std::ptr::null(); 16],
+            scoped_buf_len: 0,
+            scoped_buffers: [std::ptr::null(); 16],
             stats: [0; 3],
         }
     }
 
     #[inline]
     pub(super) fn is_noop(&self) -> bool {
-        !self.global_uav && self.scoped_len == 0
+        !self.global_uav && self.scoped_len == 0 && self.scoped_buf_len == 0
     }
 }
 
@@ -2521,15 +2558,28 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                 let items = unsafe {
                     std::slice::from_raw_parts(g.barriers.cast::<BufferBarrier>(), g.count as usize)
                 };
-                if items.iter().any(|b| {
-                    enhanced_buffer_needs_order(
+                let scope_bufs = scoped_buf_barriers_on();
+                for b in items {
+                    if !enhanced_buffer_needs_order(
                         b.sync_before,
                         b.sync_after,
                         b.access_before,
                         b.access_after,
-                    )
-                }) {
-                    action.global_uav = true;
+                    ) {
+                        continue;
+                    }
+                    if !scope_bufs || b.resource.is_null() {
+                        action.global_uav = true;
+                    } else if !action.global_uav
+                        && !action.scoped_buffers[..action.scoped_buf_len].contains(&b.resource)
+                    {
+                        if action.scoped_buf_len < action.scoped_buffers.len() {
+                            action.scoped_buffers[action.scoped_buf_len] = b.resource;
+                            action.scoped_buf_len += 1;
+                        } else {
+                            action.global_uav = true;
+                        }
+                    }
                 }
             }
             _ => {
@@ -2571,6 +2621,7 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
         use windows::core::Interface;
         if action.global_uav {
+            crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::EnhGlobal, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             with_state(this, |_, state| state.synced());
@@ -2580,10 +2631,14 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
             unsafe { list.list.barriers(&[barrier]) };
             return;
         }
-        if action.scoped_len > 0 {
+        if action.scoped_len > 0 || action.scoped_buf_len > 0 {
             const ALLOW_UAV: u32 = 0x4;
-            let mut host_barriers = [UAV_BARRIER; 16];
+            let mut host_barriers = [UAV_BARRIER; 32];
+            let mut kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
             let mut n = 0usize;
+            let mut tex_n = 0u64;
+            let mut buf_n = 0u64;
+            let mut fallback_global = false;
             for &guest in &action.scoped_textures[..action.scoped_len] {
                 let raw: Option<This> = if let Some(twin) = crate::resource::twin_resource(guest) {
                     Some(twin.as_raw().cast_const().cast())
@@ -2595,7 +2650,9 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
                         (c.flags() & ALLOW_UAV != 0).then(|| c.texture.as_raw().cast_const().cast())
                     })
                 };
-                if let Some(ptr) = raw {
+                if let Some(ptr) = raw
+                    && n < host_barriers.len()
+                {
                     host_barriers[n] = Barrier {
                         kind: 2,
                         flags: 0,
@@ -2604,9 +2661,54 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
                         last: 0,
                     };
                     n += 1;
+                    tex_n += 1;
                 }
             }
-            if n > 0 {
+            for &guest in &action.scoped_buffers[..action.scoped_buf_len] {
+                let resolved = crate::resource::buffer_bytes(guest)
+                    .and_then(|(addr, len)| crate::shadow::find_any(addr as u64, len.max(1)));
+                let Some(shadow) = resolved else {
+                    fallback_global = true;
+                    break;
+                };
+                if crate::indirect::is_uav_resource(&shadow.buffer) {
+                    let ptr: This = shadow.buffer.as_raw().cast_const().cast();
+                    if !host_barriers[..n].iter().any(|b| b.first == ptr) {
+                        if n < host_barriers.len() {
+                            list.keep(&shadow.buffer);
+                            host_barriers[n] = Barrier {
+                                kind: 2,
+                                flags: 0,
+                                first: ptr,
+                                second: 0,
+                                last: 0,
+                            };
+                            n += 1;
+                            buf_n += 1;
+                            kept_shadows.push(shadow);
+                        } else {
+                            fallback_global = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if fallback_global {
+                crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::EnhBufFallback, 1);
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+                with_state(this, |_, state| state.synced());
+                // SAFETY: the same layout; no resource named.
+                let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+                // SAFETY: an open list.
+                unsafe { list.list.barriers(&[barrier]) };
+            } else if n > 0 {
+                if tex_n > 0 {
+                    crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::EnhScopedTex, tex_n);
+                }
+                if buf_n > 0 {
+                    crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::EnhScopedBuf, buf_n);
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::EnhancedScoped, n as u64);
                 with_state(this, |_, state| state.synced());
@@ -2617,9 +2719,11 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
                         n,
                     )
                 };
-                // SAFETY: an open list and live host textures with `ALLOW_UNORDERED_ACCESS`.
+                // SAFETY: an open list and live host textures/buffers with `ALLOW_UNORDERED_ACCESS`.
                 unsafe { list.list.barriers(slice) };
+                drop(kept_shadows);
             } else {
+                crate::gpu_prof::note_barrier(crate::gpu_prof::BarrierKind::EnhSkip, 1);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::EnhancedSkipped, 1);
             }
@@ -2827,7 +2931,7 @@ const fn newer_slot(slot: usize) -> usize {
 /// shortcut: 0x470's purpose is unknown; ignored until a title shows it
 /// matters.
 const NEWER_METHODS: [(usize, *const ()); 3] = [
-    (142, ignored_state as *const ()),
+    (142, sample_mask_x as *const ()),
     (146, barrier_groups as *const ()),
     (148, allocate_upload as *const ()),
 ];
@@ -3038,7 +3142,8 @@ mod tests {
         }];
         assert!(classify_barrier_groups(1, g.as_ptr().cast()).is_noop());
 
-        // 4. Buffer UAV -> SRV (RAW) and SRV -> UAV (WAR): global UAV required.
+        // 4. Buffer UAV -> SRV (RAW) and SRV -> UAV (WAR): default coalesced global UAV
+        // (avoids 1,300+ shadow mutex + GetDesc lookups/frame on NVIDIA).
         let buf_raw = [BufferBarrier {
             sync_before: SYNC_CS,
             sync_after: SYNC_CS,
@@ -3053,7 +3158,8 @@ mod tests {
             count: 1,
             barriers: buf_raw.as_ptr().cast(),
         }];
-        assert!(classify_barrier_groups(1, g.as_ptr().cast()).global_uav);
+        let a = classify_barrier_groups(1, g.as_ptr().cast());
+        assert!(a.global_uav && a.scoped_buf_len == 0);
 
         let buf_war = [BufferBarrier {
             sync_before: SYNC_CS,
@@ -3068,6 +3174,23 @@ mod tests {
             kind: BARRIER_TYPE_BUFFER,
             count: 1,
             barriers: buf_war.as_ptr().cast(),
+        }];
+        let a = classify_barrier_groups(1, g.as_ptr().cast());
+        assert!(a.global_uav && a.scoped_buf_len == 0);
+
+        let buf_null = [BufferBarrier {
+            sync_before: SYNC_CS,
+            sync_after: SYNC_CS,
+            access_before: ACCESS_UAV,
+            access_after: ACCESS_SRV,
+            resource: std::ptr::null(),
+            offset: 0,
+            size: u64::MAX,
+        }];
+        let g = [BarrierGroup {
+            kind: BARRIER_TYPE_BUFFER,
+            count: 1,
+            barriers: buf_null.as_ptr().cast(),
         }];
         assert!(classify_barrier_groups(1, g.as_ptr().cast()).global_uav);
 

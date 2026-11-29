@@ -128,6 +128,8 @@ pub(crate) struct HostHeap {
     /// list resetting after a title heap was replaced at the same address does
     /// not free slots belonging to the new heap.
     id: u64,
+    /// Physical-page writes deferred until this heap's next bake (Vice-Tay bc44a9f #371).
+    bake_page_written: Mutex<Vec<(u64, u64)>>,
     pub(crate) buffer_sweep: Mutex<crate::draw::BufferSweep>,
     pub(crate) buffer_frame: std::sync::atomic::AtomicU64,
     pub(crate) heap: ID3D12DescriptorHeap,
@@ -801,21 +803,21 @@ impl Spans {
     }
 }
 
-/// Title memory written behind the guards' back whose bytes are there
-/// (DirectStorage's reads into physical pages, at the addresses the title
-/// has them mapped; `crate::watch::title_memory_written`), since a texture
-/// pass last took the ranges ([`page_written`]). Kept apart from
-/// [`REMAPPED`] so that what such writes do is counted by itself.
-static PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
-/// Physical-page writes retained specifically for one-shot decoration/ped
-/// texture bakes when `VICTORY_PAGE_WRITES` bit 2 is off (the default): normal
-/// frames stay free of queue flooding while every bake still sees freshly
-/// DirectStorage-streamed texture bytes immediately instead of waiting on
-/// `RECHECK_FRAMES`.
-static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct HeapTextureChanges {
+    written: Vec<(u64, u64)>,
+    remapped: Vec<(u64, u64)>,
+}
 
-/// Since the start: such ranges kept for a pass; ranges dropped because no
-/// pass took them; slots of placed textures that held bytes of them when a
+/// Per-view-heap physical-page write and remap notifications (Vice-Tay bc44a9f #371):
+/// a command list can bind a different view heap for its next draw, so each heap
+/// subscribes on its first placed texture and drains its own queue instead of one
+/// global queue being stolen by whichever heap runs first.
+static HEAP_CHANGES: Mutex<std::collections::BTreeMap<u64, HeapTextureChanges>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Since the start: such ranges kept for a pass; ranges compacted when the
+/// queue filled; slots of placed textures that held bytes of them when a
 /// pass took them; of those, the slots whose texture had been uploaded
 /// before the write (out of the queue, or in it after an upload): they are
 /// the ones that kept the bytes from before, and the ones made due when
@@ -828,38 +830,70 @@ pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
 /// two frames on takes those of the next frame with it.
 const PAGE_WRITE_AFTER: u64 = 2;
 
-/// The bytes of a write the guards do not see are in title memory `[at,
-/// at + len)`: the placed textures there changed with no descriptor
-/// written and nothing mapped. Kept for the next texture pass
-/// ([`HostHeap::texture_slots_page_written`]), as [`remapped`] keeps its
-/// ranges; locks one mutex and calls nothing.
-pub(crate) fn page_written(at: usize, len: usize) {
-    use std::sync::atomic::Ordering::Relaxed;
-    crate::epoch::bump(at, len);
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
-        return;
+const MAX_PENDING_TEXTURE_CHANGES: usize = 1 << 15;
+const MAX_BAKE_TEXTURE_CHANGES: usize = 1 << 14;
+
+/// Keep every changed byte covered when a pending change vector fills
+/// (Vice-Tay 2a577f8 #365): coalesces touching ranges, then merges adjacent
+/// pairs until within `limit` instead of dropping coverage with `clear()`.
+fn compact_texture_changes(ranges: &mut Vec<(u64, u64)>, limit: usize) {
+    join(ranges);
+    while ranges.len() > limit {
+        let pairs = ranges.len().div_ceil(2);
+        for pair in 0..pairs {
+            let first = 2 * pair;
+            let last = (first + 1).min(ranges.len() - 1);
+            ranges[pair] = (ranges[first].0, ranges[last].1);
+        }
+        ranges.truncate(pairs);
     }
-    let mut ranges = PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    PAGE_WRITES[0].fetch_add(1, Relaxed);
+}
+
+fn remember_texture_change(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> usize {
     if let Some(last) = ranges.last_mut()
         && last.1 == start
     {
         last.1 = end;
-        return;
+        return 0;
     }
-    if ranges.len() >= MOST {
-        PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
+    let mut compacted = 0;
+    if ranges.len() >= MAX_PENDING_TEXTURE_CHANGES {
+        compacted = ranges.len();
+        compact_texture_changes(ranges, MAX_PENDING_TEXTURE_CHANGES / 2);
     }
     ranges.push((start, end));
+    compacted
 }
 
-/// Title memory the runtime mapped, unmapped or is about to write since a
-/// texture pass last took the ranges ([`remapped`]).
-static REMAPPED: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// DirectStorage can finish many batches between two one-shot bakes.
+fn retain_bake_writes(kept: &mut Vec<(u64, u64)>, ranges: &[(u64, u64)]) {
+    kept.extend_from_slice(ranges);
+    if kept.len() > MAX_BAKE_TEXTURE_CHANGES {
+        compact_texture_changes(kept, MAX_BAKE_TEXTURE_CHANGES);
+    }
+}
+
+/// The bytes of a write the guards do not see are in title memory `[at,
+/// at + len)`: the placed textures there changed with no descriptor
+/// written and nothing mapped. Kept for each subscribed view heap's next
+/// texture pass ([`HostHeap::texture_slots_page_written`]).
+pub(crate) fn page_written(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::epoch::bump(at, len);
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
+        return;
+    }
+    let mut heaps = HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    PAGE_WRITES[0].fetch_add(1, Relaxed);
+    let compacted: usize = heaps
+        .values_mut()
+        .map(|heap| remember_texture_change(&mut heap.written, start, end))
+        .sum();
+    if compacted != 0 {
+        PAGE_WRITES[1].fetch_add(compacted as u64, Relaxed);
+    }
+}
 
 /// The lowest start and the highest end of any span of [`Spans`] so far
 /// (the start is `u64::MAX` until there is one): what the runtime does to
@@ -871,7 +905,7 @@ static SPANNED: [std::sync::atomic::AtomicU64; 2] = [
 
 /// Since the start: slots whose view a newer view of other memory there
 /// made stale; ranges of memory noted as mapped, unmapped or written;
-/// ranges dropped because no pass took them; slots made due by such
+/// ranges compacted when a queue filled; slots made due by such
 /// ranges; and made slots whose memory was found unmapped (made null).
 pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
@@ -925,35 +959,25 @@ fn stale_rule() -> Rule {
 /// The runtime mapped or unmapped title memory `[at, at + len)`, or is
 /// about to write it through the kernel (`crate::watch`): the placed
 /// textures there may have arrived, gone, or changed with no descriptor
-/// written. The range is kept for the next texture pass
-/// ([`HostHeap::texture_slots_remapped`]). Called with the runtime's own
-/// locks held: this locks one mutex of its own and calls nothing.
+/// written. Delivered to every subscribed view heap for its next texture
+/// pass ([`HostHeap::texture_slots_remapped`]).
 pub(crate) fn remapped(at: usize, len: usize) {
     use std::sync::atomic::Ordering::Relaxed;
     crate::epoch::bump(at, len);
     super::note_remap();
-    /// Ranges kept until a pass takes them.
-    const MOST: usize = 1 << 15;
     let (start, end) = (at as u64, at.saturating_add(len) as u64);
     if end <= SPANNED[0].load(Relaxed) || start >= SPANNED[1].load(Relaxed) {
         return;
     }
-    let mut ranges = REMAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut heaps = HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     STALE[1].fetch_add(1, Relaxed);
-    // Pages are mapped one after the other.
-    if let Some(last) = ranges.last_mut()
-        && last.1 == start
-    {
-        last.1 = end;
-        return;
+    let compacted: usize = heaps
+        .values_mut()
+        .map(|heap| remember_texture_change(&mut heap.remapped, start, end))
+        .sum();
+    if compacted != 0 {
+        STALE[2].fetch_add(compacted as u64, Relaxed);
     }
-    if ranges.len() >= MOST {
-        // No pass runs (no shader that picks textures by index is bound):
-        // the slots there are looked at when they are due, as before.
-        STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-        ranges.clear();
-    }
-    ranges.push((start, end));
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -1029,10 +1053,10 @@ struct Waiting {
     checked: (u64, u64, u64, u8, u64),
 }
 
-/// The slots due, as (frame written, index, write): `[0]` the ones looked
-/// at before (their memory not mapped, or only part of it), `[1]` the
-/// others ([`TextureQueue::snapshot`], [`TextureQueue::in_order`]).
-type Due = [Vec<(u64, u32, u64)>; 2];
+/// The slots due, as `(index, write)`: `[0]` the ones looked at before
+/// (their memory not mapped, or only part of it), `[1]` the others
+/// ([`TextureQueue::snapshot`], [`TextureQueue::in_order`]).
+type Due = [Vec<(u32, u64)>; 2];
 
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
@@ -1098,33 +1122,57 @@ impl TextureQueue {
                 counts[1] += 1;
                 counts[4] = counts[4].max(frame.saturating_sub(w.written));
                 if collect_slots {
-                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((w.written, index, w.write));
+                    due[usize::from(w.looks == 0 && w.mapped == 0)].push((index, w.write));
                 }
             }
         }
         (due, counts)
     }
 
-    /// Up to `max` of the slots due, in the order to serve them (see
-    /// [`TextureQueue::snapshot`]): `due[0]` the ones looked at before,
-    /// `due[1]` the others.
-    fn in_order(due: Due, max: usize) -> Vec<(u32, u64)> {
-        let [mut again, mut fresh] = due;
+    /// Select up to `max` due slots in service order after releasing the queue
+    /// lock (Vice-Tay 2a577f8 O(N) `select_nth_unstable_by` + 25% reserved
+    /// fresh share with rollover so newly visible on-screen textures cannot
+    /// starve behind an `again` backlog).
+    fn in_order([mut again, mut fresh]: Due, max: usize) -> Vec<(u32, u64)> {
+        if max == 0 {
+            return Vec::new();
+        }
         // By the number of the write, counted over the run.
-        let newest_first = |a: &(u64, u32, u64), b: &(u64, u32, u64)| b.2.cmp(&a.2);
+        let newest_first = |a: &(u32, u64), b: &(u32, u64)| b.1.cmp(&a.1);
+        let fresh_floor = (max / 4).min(fresh.len());
+        let again_take = again.len().min(max - fresh_floor);
+        if again.len() > again_take {
+            again.select_nth_unstable_by(again_take, newest_first);
+            again.truncate(again_take);
+        }
         again.sort_unstable_by(newest_first);
+        let fresh_take = fresh.len().min(max - again.len());
+        if fresh_take == 0 {
+            return again;
+        }
+        // When a normal pass cannot serve the whole fresh backlog, keep only
+        // the newest and oldest writes it will actually return.
+        if fresh_take < fresh.len() {
+            let newest = fresh_take.div_ceil(2);
+            let oldest = fresh.len() - fresh_take / 2;
+            fresh.select_nth_unstable_by(newest, newest_first);
+            if oldest < fresh.len() {
+                fresh[newest..].select_nth_unstable_by(oldest - newest, newest_first);
+            }
+            fresh.drain(newest..oldest);
+        }
         fresh.sort_unstable_by(newest_first);
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write)| (index, write)).collect();
+        let mut order = Vec::with_capacity(again.len() + fresh.len());
+        order.extend(again);
         let (mut new, mut old) = (0, fresh.len());
         while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
+            order.push(fresh[new]);
             new += 1;
             if new < old && order.len() < max {
                 old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+                order.push(fresh[old]);
             }
         }
-        order.truncate(max);
         order
     }
 
@@ -1591,6 +1639,10 @@ impl Drop for HostHeap {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .retain(|w| w.strong_count() > 0 && w.as_ptr() != own);
+            HEAP_CHANGES
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.id);
         }
     }
 }
@@ -1956,6 +2008,7 @@ impl HostHeap {
         };
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            bake_page_written: Mutex::new(Vec::new()),
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2260,11 +2313,20 @@ impl HostHeap {
     }
 
     /// A number that changes when a slot is written or made due anew, and
-    /// whether memory was noted since a pass last took the notes.
+    /// whether memory was noted for this heap since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
         let writes = self.textures.lock().unwrap_or_else(|e| e.into_inner()).writes;
-        let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-        (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
+        let noted = HEAP_CHANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.id)
+            .is_some_and(|heap| !heap.remapped.is_empty() || !heap.written.is_empty())
+            || !self
+                .bake_page_written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+        (writes, noted)
     }
 
     /// Every title slot of the queue that is due at `frame`, and whether
@@ -2339,19 +2401,17 @@ impl HostHeap {
     }
 
     /// Takes the ranges of title memory the runtime mapped, unmapped or
-    /// wrote since the last call ([`remapped`]) and makes the slots whose
-    /// placed texture lies there due from the next frame (by when a write
-    /// under way has landed): memory that arrived is uploaded, memory that
-    /// went makes the slot null ([`HostHeap::texture_slot_gone`]), and a
-    /// texture streamed into the place of another of the same description
-    /// is uploaded although no descriptor says so. Slots tables read are
-    /// left to their draws. Returns how many slots it made due.
-    /// shortcut: the ranges are kept in one place for all heaps; the heap
-    /// whose pass runs first takes them (a title has one view heap).
+    /// wrote since the last call ([`remapped`]) for this view heap and makes
+    /// the slots whose placed texture lies there due from the next frame.
     pub(crate) fn texture_slots_remapped(&self, frame: u64) -> usize {
         use std::sync::atomic::Ordering::Relaxed;
         self.texture_slots_page_written(frame);
-        let mut ranges = std::mem::take(&mut *REMAPPED.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = HEAP_CHANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.id)
+            .map(|heap| std::mem::take(&mut heap.remapped))
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
@@ -2408,32 +2468,29 @@ impl HostHeap {
     /// are left to their draws. Counted either way; returns how many slots
     /// it made due.
     fn texture_slots_page_written(&self, frame: u64) -> usize {
-        let ranges = std::mem::take(&mut *PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = HEAP_CHANGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.id)
+            .map(|heap| std::mem::take(&mut heap.written))
+            .unwrap_or_default();
         if ranges.is_empty() {
             return 0;
         }
+        join(&mut ranges);
         let due = crate::watch::page_writes() & 2 != 0;
-        let made_due = self.slots_written_under(&ranges, frame, due)[2];
         if !due {
-            let mut kept = BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-            kept.extend(ranges);
-            if kept.len() > 256 {
-                join(&mut kept);
-                const MOST: usize = 1 << 14;
-                if kept.len() > MOST {
-                    let drop_n = kept.len() - MOST;
-                    kept.drain(..drop_n);
-                }
-            }
+            let mut kept = self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner());
+            retain_bake_writes(&mut kept, &ranges);
         }
-        made_due
+        self.slots_written_under(&ranges, frame, due)[2]
     }
 
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
     pub(crate) fn texture_slots_bake_written(&self, frame: u64) -> usize {
-        let mut ranges = std::mem::take(&mut *BAKE_PAGE_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()));
+        let mut ranges = std::mem::take(&mut *self.bake_page_written.lock().unwrap_or_else(|e| e.into_inner()));
         if ranges.is_empty() {
             return 0;
         }
@@ -3274,6 +3331,9 @@ impl HostHeap {
             });
             match span {
                 Some((start, end, first, held)) => {
+                    if placed.by_start.is_empty() {
+                        HEAP_CHANGES.lock().unwrap_or_else(|e| e.into_inner()).entry(self.id).or_default();
+                    }
                     SPANNED[0].fetch_min(start, Relaxed);
                     SPANNED[1].fetch_max(end, Relaxed);
                     placed.rule = stale_rule();
@@ -4842,6 +4902,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to (e.g.
+    // B5G5R5A1_UNORM on NVIDIA) removes the device even in the texture's own
+    // format: leave its slot null (Marvisak ea488a9 / #2462).
+    let typed = if view == 0 || !typeless { own } else { view };
+    if unordered && !(view == 0 && typeless) && !typed_store(typed) {
+        once!(view = typed, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }
@@ -4863,6 +4931,34 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         *format = d.Format;
     }
     true
+}
+
+/// Whether the host supports typed unordered access views in `format`.
+fn typed_store(format: u32) -> bool {
+    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
+        return ok;
+    }
+    let Some(h) = crate::host::host() else {
+        return true;
+    };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: a plain query into a struct of its size.
+    let ok = unsafe {
+        h.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    }
+    .is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+    known.push((format, ok));
+    ok
 }
 
 /// The title's unordered access view of a depth texture, as a view of the
@@ -6656,6 +6752,84 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [(1, 0)]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    #[test]
+    fn physical_page_writes_reach_each_view_heap() {
+        let Some(first) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let Some(second) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let address = 0x7fec_0100_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        for (heap, slot) in [(&first, 1u32), (&second, 3u32)] {
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            heap.texture_slot_done(slot, write, None);
+        }
+        page_written(address as usize, 4096);
+        for heap in [&first, &second] {
+            heap.texture_slots_page_written(50);
+        }
+        for (heap, slot) in [(&first, 1u32), (&second, 3u32)] {
+            if crate::watch::page_writes() & 2 == 0 {
+                assert_eq!(heap.texture_slots_bake_written(51), 1);
+            }
+            let due: Vec<_> = heap.texture_slots_due(52, 8).0.into_iter().map(|(s, _)| s).collect();
+            assert_eq!(due, [slot]);
+        }
+    }
+
+    #[test]
+    fn remaps_reach_each_view_heap() {
+        let Some(first) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let Some(second) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let address = 0x7fec_0200_0000u64;
+        let mut desc = [0u32; 16];
+        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+        let view = View::Placed(false, [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0], desc);
+        for (heap, slot) in [(&first, 1u32), (&second, 3u32)] {
+            assert!(heap.note_buffer(slot, Some(&view), false).is_empty());
+            let (queued, write) = heap.texture_slots_due(u64::MAX, 8).0[0];
+            assert_eq!(queued, slot);
+            heap.texture_slot_done(slot, write, None);
+        }
+        remapped(address as usize, 4096);
+        for (heap, slot) in [(&second, 3u32), (&first, 1u32)] {
+            assert_eq!(heap.texture_slots_remapped(50), 1);
+            assert!(heap.texture_slots_due(50, 8).0.is_empty());
+            let due: Vec<_> = heap.texture_slots_due(51, 8).0.into_iter().map(|(s, _)| s).collect();
+            assert_eq!(due, [slot]);
+        }
+    }
+
+    #[test]
+    fn fresh_slots_keep_reserved_share_under_again_backlog() {
+        let mut q = TextureQueue::default();
+        // 10 `again` slots (already looked at) + 6 `fresh` slots, max = 8.
+        for slot in 0..10u32 {
+            q.written(slot, 1, 1, false);
+            let write = q.slots[&slot].write;
+            q.later(slot, write, 1, 1);
+        }
+        for slot in 100..106u32 {
+            q.written(slot, 5, 5, false);
+        }
+        let batch = q.due(10, 8);
+        assert_eq!(batch.len(), 8);
+        let fresh_count = batch.iter().filter(|&&(s, _)| s >= 100).count();
+        assert_eq!(fresh_count, 2, "25% of max=8 must be reserved for fresh slots");
+        let again_count = batch.iter().filter(|&&(s, _)| s < 10).count();
+        assert_eq!(again_count, 6);
     }
 
     #[test]

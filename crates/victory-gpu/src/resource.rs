@@ -1850,17 +1850,33 @@ pub(crate) fn targets_room_kept() -> u64 {
 }
 
 /// The most kept for targets in all, and whether it was set by hand:
-/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` keeps that many in all (0: none),
-/// as the fixed rule did; without it, 3,072 MB at most ([`targets_rule`]).
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB=<n>` keeps that many in all (0: none);
+/// without it, derived from the DXGI local VRAM budget (`clamp(floor_256(budget/4), 1536 MB, 3072 MB)`)
+/// so 8–12 GB cards keep extra streaming headroom without hard-clipping RT residency.
 #[cfg(windows)]
 fn targets_most() -> (u64, bool) {
-    static MOST: std::sync::OnceLock<(u64, bool)> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        match std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
-            Some(mb) => (mb.min(8192) << 20, true),
-            None => (3072 << 20, false),
-        }
-    })
+    static BY_HAND: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let by_hand = *BY_HAND.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    });
+    let budget = crate::host::host().and_then(|h| h.video_memory()).map(|m| m[0]);
+    targets_most_for_budget(by_hand, budget)
+}
+
+pub(crate) fn targets_most_for_budget(by_hand: Option<u64>, budget: Option<u64>) -> (u64, bool) {
+    match by_hand {
+        Some(mb) => (mb.min(8192) << 20, true),
+        None => match budget {
+            Some(b) if b > 0 => {
+                const STEP: u64 = 256 << 20;
+                let quarter = (b / 4) & !(STEP - 1);
+                (quarter.clamp(1536 << 20, 3072 << 20), false)
+            }
+            _ => (3072 << 20, false),
+        },
+    }
 }
 
 /// The most bytes the textures the host writes held at once, since the

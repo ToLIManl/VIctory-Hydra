@@ -320,14 +320,17 @@ fn create_foveated_image(
 }
 
 /// Applies the configured host VRS state to `list` for a graphics draw with
-/// color target count `color_targets` and active viewport `(vp_w, vp_h)`.
+/// color target count `color_targets`, active depth-writing PSO+DSV state
+/// `depth_write`, and active viewport `(vp_w, vp_h)`.
 ///
-/// Only applies coarse shading on main color passes (`color_targets > 0` and
-/// `vp_w >= 640 && vp_h >= 360`); shadow/depth-only and small passes are always
-/// kept at `1x1`.
+/// Only applies coarse shading on opaque 3D depth-writing color passes
+/// (`color_targets > 0 && depth_write && vp_w >= 640 && vp_h >= 360`);
+/// shadow/depth-only passes, read-only-depth deferred/decal/fog passes,
+/// post-DLSS tonemap/composite passes, and UI are always kept at `1x1`.
 pub(crate) fn apply_for_draw(
     list: &crate::host::HostList,
     color_targets: usize,
+    depth_write: bool,
     vp_w: u32,
     vp_h: u32,
     last_key: &mut u64,
@@ -343,7 +346,7 @@ pub(crate) fn apply_for_draw(
     if c.tier == 0 {
         return;
     }
-    let eligible = color_targets > 0 && vp_w >= 640 && vp_h >= 360;
+    let eligible = color_targets > 0 && depth_write && vp_w >= 640 && vp_h >= 360;
     let (rate, image_dims) = if !eligible {
         (D3D12_SHADING_RATE_1X1, None)
     } else {

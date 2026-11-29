@@ -318,6 +318,9 @@ pub fn run(
             if std::env::var_os("VICTORY_RENDER_SCALE").is_none() || available.dlss {
                 std::env::set_var("VICTORY_RENDER_SCALE", format!("{:.4}", asked.mode.scale()));
             }
+            if available.dlss && std::env::var_os("VICTORY_FFX_SCALE").is_none() {
+                std::env::set_var("VICTORY_FFX_SCALE", format!("{:.4}", asked.mode.scale()));
+            }
         }
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;

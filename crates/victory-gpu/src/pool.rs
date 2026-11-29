@@ -48,8 +48,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
+    let main_limit = texture_spares(false, limit);
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        pool.reclaim(tick, main_limit, true);
+    }
+    if small_apart()
+        && let Ok(mut pool) = SMALL.try_lock()
+    {
+        pool.reclaim(tick, texture_spares(true, limit), true);
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -377,7 +383,34 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+static SMALL: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(1));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+
+/// Keeps 4 KiB-aligned texture placements in blocks of their own so mixing
+/// them with 64 KiB placements cannot produce black textures (VI-BR-PORT b3933bc / tn1 #1543).
+/// On by default; `VICTORY_POOL_SMALL_APART=0` shares `TEXTURES` again.
+fn small_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL_APART").is_none_or(|v| v != "0"))
+}
+
+fn texture_pool(alignment: u64) -> (&'static Mutex<Pool<ID3D12Heap>>, bool) {
+    if small_apart() && alignment == u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+        (&SMALL, true)
+    } else {
+        (&TEXTURES, false)
+    }
+}
+
+/// Shares the spare-block allowance between `TEXTURES` and `SMALL` so keeping
+/// 4 KiB placements apart never doubles idle VRAM blocks under pressure.
+fn texture_spares(small: bool, keep: usize) -> usize {
+    if small {
+        1
+    } else {
+        keep.saturating_sub(usize::from(small_apart()))
+    }
+}
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -389,12 +422,14 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let blocks = lock(&TEXTURES).blocks() + if small_apart() { lock(&SMALL).blocks() } else { 0 };
+    (blocks as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line and F3 stats panel: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let tex_blocks = lock(&TEXTURES).blocks() + if small_apart() { lock(&SMALL).blocks() } else { 0 };
+    [tex_blocks as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -445,6 +480,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    small: bool,
 }
 
 struct Methods([*const (); 3]);
@@ -482,7 +518,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
             HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            lock(if gone.small { &SMALL } else { &TEXTURES }).give(gone.piece, now());
         }
         left
     }
@@ -508,9 +544,9 @@ fn made_now(texture: &ID3D12Resource) {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
-fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+fn give_back_with(texture: &ID3D12Resource, piece: Piece, small: bool) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, small }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -581,8 +617,9 @@ pub(crate) unsafe fn texture(
         return TextureAlloc::BudgetFull;
     }
     let mut budget_full = false;
+    let (pool, small) = texture_pool(info.Alignment);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let taken = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+    let taken = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
         if gate() || force_full {
             let mem = crate::host::host().and_then(|h| h.video_memory());
             if force_full || !crate::resource::block_room(mem) {
@@ -628,14 +665,14 @@ pub(crate) unsafe fn texture(
     match (result, made) {
         (Ok(()), Some(made)) => {
             HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece);
+            give_back_with(&made, piece, small);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
             {
                 crate::book::made(&made, || "a texture in a block".into());
                 crate::book::block(&heap, &made, piece.start, BLOCK);
                 crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                    let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
                     let (submission, since) = block.unwrap_or_default();
                     format!(
                         "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
@@ -651,7 +688,7 @@ pub(crate) unsafe fn texture(
             TextureAlloc::Pooled(made)
         }
         _ => {
-            lock(&TEXTURES).give(piece, now());
+            lock(pool).give(piece, now());
             TextureAlloc::Fallback
         }
     }

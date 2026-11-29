@@ -116,6 +116,10 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword set for draws under
+/// `OMSetSampleMaskX` ([`super::with_pixel_mask`]): bit `i` set when pixel `i`
+/// of each 2x2 quad (`(x & 1) | ((y & 1) << 1)`) is drawn.
+pub const USER_PIXEL_MASK: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

@@ -13,8 +13,40 @@
 //! atomic load per draw/dispatch.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Barrier category counters collected during a profiled frame.
+#[derive(Clone, Copy)]
+pub(crate) enum BarrierKind {
+    EnhGlobal = 0,
+    EnhScopedTex = 1,
+    EnhScopedBuf = 2,
+    EnhBufFallback = 3,
+    EnhSkip = 4,
+    PipeSync = 5,
+    LegacyUav = 6,
+    LegacyTrans = 7,
+}
+
+static BARRIER_COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+#[inline]
+pub(crate) fn note_barrier(kind: BarrierKind, count: u64) {
+    if CAPTURING.load(Ordering::Relaxed) {
+        BARRIER_COUNTS[kind as usize].fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+fn reset_barriers() {
+    for c in &BARRIER_COUNTS {
+        c.store(0, Ordering::Relaxed);
+    }
+}
+
+fn snapshot_barriers() -> [u64; 8] {
+    std::array::from_fn(|i| BARRIER_COUNTS[i].load(Ordering::Relaxed))
+}
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -171,7 +203,7 @@ fn init_resources(host: &crate::host::Host) -> windows::core::Result<GpuResource
 enum Phase {
     Idle { next_frame: u64 },
     Capturing { started_frame: u64 },
-    WaitingResolve { frame: u64, fence: u64, count: u32 },
+    WaitingResolve { frame: u64, fence: u64, count: u32, barriers: [u64; 8] },
 }
 
 struct ProfState {
@@ -264,6 +296,7 @@ pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64)
             // don't waste captures on 1-draw splash screens.
             if st.world_frames >= 10 && frame >= next_frame {
                 st.records.clear();
+                reset_barriers();
                 NEXT_SLOT.store(0, Ordering::Release);
                 CAPTURING.store(true, Ordering::Release);
                 st.phase = Phase::Capturing { started_frame: frame };
@@ -271,6 +304,7 @@ pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64)
         }
         Phase::Capturing { started_frame } => {
             CAPTURING.store(false, Ordering::Release);
+            let barriers = snapshot_barriers();
             let count = NEXT_SLOT.load(Ordering::Acquire).min(MAX_QUERIES);
             if count < 2 || st.records.is_empty() {
                 st.records.clear();
@@ -291,6 +325,7 @@ pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64)
                     frame: started_frame,
                     fence,
                     count,
+                    barriers,
                 };
             } else {
                 st.records.clear();
@@ -303,6 +338,7 @@ pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64)
             frame: captured_frame,
             fence,
             count,
+            barriers,
         } => {
             if host.completed_fence() < fence {
                 return;
@@ -312,7 +348,7 @@ pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64)
                 next_frame: frame + period,
             };
             drop(st);
-            report(res, captured_frame, count, &records);
+            report(res, captured_frame, count, &records, barriers);
         }
     }
 }
@@ -324,7 +360,7 @@ struct Agg {
     max_ticks: u64,
 }
 
-fn report(res: &GpuResources, frame: u64, count: u32, records: &[SpanRecord]) {
+fn report(res: &GpuResources, frame: u64, count: u32, records: &[SpanRecord], barriers: [u64; 8]) {
     // SAFETY: resolve fence has completed; buffer holds `MAX_QUERIES` u64 entries.
     let stamps: &[u64] =
         unsafe { std::slice::from_raw_parts(res.data_ptr as *const u64, count as usize) };
@@ -397,6 +433,19 @@ fn report(res: &GpuResources, frame: u64, count: u32, records: &[SpanRecord]) {
         cat_ms(PassKind::Detile),
     );
 
+    tracing::info!(
+        "GPU_BARRIERS frame={frame} enh_global={} enh_scoped_tex={} enh_scoped_buf={} \
+         enh_buf_fb={} enh_skip={} pipe_sync={} legacy_uav={} legacy_trans={}",
+        barriers[0],
+        barriers[1],
+        barriers[2],
+        barriers[3],
+        barriers[4],
+        barriers[5],
+        barriers[6],
+        barriers[7],
+    );
+
     let mut rows: Vec<_> = by_key.into_iter().collect();
     rows.sort_by_key(|a| std::cmp::Reverse(a.1.ticks));
     for (rank, ((kind, hash, w64), agg)) in rows.into_iter().take(25).enumerate() {
@@ -410,8 +459,9 @@ fn report(res: &GpuResources, frame: u64, count: u32, records: &[SpanRecord]) {
             "w32"
         };
         if hash != 0 {
+            let name = crate::pipeline::shader_name_by_u64(hash);
             tracing::info!(
-                "  GPU_TOP #{:02} {:<7} {:016x} [{:<6}] {:6.2} ms ({:4}x, max {:5.2} ms)",
+                "  GPU_TOP #{:02} {:<7} {:016x} [{:<6}] {:6.2} ms ({:4}x, max {:5.2} ms) {}",
                 rank + 1,
                 kind.label(),
                 hash,
@@ -419,6 +469,7 @@ fn report(res: &GpuResources, frame: u64, count: u32, records: &[SpanRecord]) {
                 ms,
                 agg.calls,
                 max_ms,
+                name.as_deref().unwrap_or(""),
             );
         } else {
             tracing::info!(

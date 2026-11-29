@@ -1551,6 +1551,35 @@ pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle:
     record(handle, view);
 }
 
+/// Whether views keep the title's uninitialized filler words (`VICTORY_PLACED_FILLER=1`)
+/// instead of zeroing unused union tails and console trailing words (flamingo c1a2328).
+fn filler_kept() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1"))
+}
+
+/// Zeroes SRV word 3 padding and unused union tail words in a 10-word SRV/UAV
+/// description so stack garbage does not split identical views apart.
+fn canonical_view(mut d: [u32; 10], unordered: bool) -> [u32; 10] {
+    if filler_kept() {
+        return d;
+    }
+    let (start, used) = if unordered {
+        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
+        (2, USED.get(d[1] as usize).copied())
+    } else {
+        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
+        (4, USED.get(d[1] as usize).copied())
+    };
+    if let Some(used) = used.filter(|_| d[1] != 0) {
+        if !unordered {
+            d[3] = 0;
+        }
+        d[start + used..10].fill(0);
+    }
+    d
+}
+
 /// Device method.
 pub(crate) extern "system" fn create_srv(
     _: This,
@@ -1558,7 +1587,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    record(handle, View::Shader(resource as usize, words(desc)));
+    record(handle, View::Shader(resource as usize, words(desc).map(|d| canonical_view(d, false))));
 }
 
 /// Device method.
@@ -1569,7 +1598,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
-    let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    let view = View::Unordered(resource as usize, counter as usize, words(desc).map(|d| canonical_view(d, true)));
     record(handle, view);
 }
 
@@ -1589,23 +1618,17 @@ fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
     Some(fields)
 }
 
-/// Zero unused union tail words and SRV word 3 padding in placed view descs
-/// so uninitialized caller stack garbage never multiplies shape entries.
+/// Zero unused union tail words, SRV word 3 padding, and console trailing filler
+/// words `12..16` (after the 64-bit placed address in `10..12`) so uninitialized
+/// caller stack garbage never multiplies shape entries (flamingo c1a2328).
 fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
     let mut d = words(desc)?;
-    let (start, used) = if unordered {
-        const USED: [usize; 9] = [0, 7, 1, 3, 2, 4, 0, 2, 3];
-        (2, USED.get(d[1] as usize).copied())
-    } else {
-        const USED: [usize; 12] = [0, 5, 3, 5, 4, 6, 0, 2, 3, 3, 5, 2];
-        (4, USED.get(d[1] as usize).copied())
-    };
-    if let Some(used) = used.filter(|_| d[1] != 0) {
-        if !unordered {
-            d[3] = 0;
-        }
-        d[start + used..10].fill(0);
+    if filler_kept() {
+        return Some(d);
     }
+    let head: [u32; 10] = d[..10].try_into().unwrap();
+    d[..10].copy_from_slice(&canonical_view(head, unordered));
+    d[12..16].fill(0);
     Some(d)
 }
 
@@ -2032,11 +2055,13 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses (padding words 1 and 13 zeroed).
+        // A resource description and a view no other test uses (padding words 1 and 13 zeroed,
+        // and console trailing filler words 12..16 zeroed by `placed_view_words`).
         let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         resource[1] = 0;
         resource[13] = 0;
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        desc[12..16].fill(0);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2089,14 +2114,16 @@ mod tests {
         assert_eq!(clean_res[2], 64);
         assert_eq!(clean_res[13], 0);
 
-        // SRV dimension 4 (Texture2D): word 3 is padding, union uses 4 words (4..8), 8..10 zeroed.
+        // SRV dimension 4 (Texture2D): word 3 is padding, union uses 4 words (4..8),
+        // 8..10 and console trailing words 12..16 are zeroed; 10..12 hold the address.
         let mut srv = [0xAAAA_AAAAu32; 16];
         srv[1] = 4;
         let clean_srv = placed_view_words(&srv, false).unwrap();
         assert_eq!(clean_srv[3], 0);
         assert_eq!(clean_srv[4..8], [0xAAAA_AAAA; 4]);
         assert_eq!(clean_srv[8..10], [0, 0]);
-        assert_eq!(clean_srv[10..16], [0xAAAA_AAAA; 6]);
+        assert_eq!(clean_srv[10..12], [0xAAAA_AAAA; 2]);
+        assert_eq!(clean_srv[12..16], [0; 4]);
 
         // Ownerless FIFO cap evicts oldest entries cleanly.
         let mut views = Views {

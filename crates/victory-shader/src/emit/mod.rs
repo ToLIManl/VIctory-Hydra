@@ -120,14 +120,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use lower::{host_settings, set_host_max_wave, set_host_rdna, with_pixel_mask};
 pub use rect::rect_list_gs;
 pub use shader::{
     LAUNCH_SPACE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE,
     SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES,
     SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS,
-    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, CbvMode, cbv_mode, constants_raw, raw_views, set_raw_views,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_PIXEL_MASK, USER_ROOT_ADDRESS,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, CbvMode, cbv_mode, constants_raw, raw_views, set_raw_views,
     set_view_heap_limit, view_heap_limit,
 };
 
@@ -300,6 +300,16 @@ pub fn builder_fences() -> bool {
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Whether a load by address in a program that walks the title's structures
+/// reuses an earlier lookup of the same 64 KiB page instead of repeating the
+/// directory load (`lower.rs` `memory_near`, `intersect.rs` `bvh_second_words`;
+/// `VICTORY_MEMORY_NEAR=0`: every load looks up anew; ported from fxceless f299fba).
+/// Part of the translation: the shader cache keys on it.
+pub fn memory_near() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MEMORY_NEAR").is_none_or(|v| v != "0"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -696,20 +706,59 @@ pub fn with_wave_pairs<T>(on: bool, translate: impl FnOnce() -> T) -> T {
     translate()
 }
 
-/// Uses the wave-wide form only for the named container hashes.
+/// Compute programs that take the wave-wide form on 32-lane hosts unless
+/// `VICTORY_WAVE_WIDE_ONLY` overrides them (`0` or `none` disables).
+/// Covers confirmed scene compute shaders that otherwise fail wave32 lowering:
+/// `2cc4c197ee29e291` (SSR tiling / `scene_input`), `369cbe906ea72764`,
+/// `5dc3b25986622949`, `6f225b641c5b0708`, `6b82bc7d22016cb5`
+/// (`CS_CollectTriangles_Meshlets`), and `6871d6e4b3ac9a10`.
+const DEFAULT_WAVE_WIDE_HASHES: [&str; 6] = [
+    "2cc4c197ee29e291",
+    "369cbe906ea72764",
+    "5dc3b25986622949",
+    "6f225b641c5b0708",
+    "6b82bc7d22016cb5",
+    "6871d6e4b3ac9a10",
+];
+
+/// Uses the wave-wide form only for the named container hashes (or
+/// [`DEFAULT_WAVE_WIDE_HASHES`] when `VICTORY_WAVE_WIDE_ONLY` is unset/empty;
+/// `0` or `none` disables).
 pub fn wave_wide_only(hash: &str) -> bool {
-    static ONLY: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    ONLY.get_or_init(|| {
-        std::env::var("VICTORY_WAVE_WIDE_ONLY")
-            .unwrap_or_default()
-            .split(',')
-            .map(str::trim)
-            .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .map(str::to_owned)
-            .collect()
-    })
-    .iter()
-    .any(|candidate| candidate.eq_ignore_ascii_case(hash))
+    enum Mode {
+        Default,
+        Disabled,
+        Custom(Vec<String>),
+    }
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    match MODE.get_or_init(|| match std::env::var("VICTORY_WAVE_WIDE_ONLY") {
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+                Mode::Disabled
+            } else if trimmed.is_empty() {
+                Mode::Default
+            } else {
+                Mode::Custom(
+                    trimmed
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            }
+        }
+        Err(_) => Mode::Default,
+    }) {
+        Mode::Default => DEFAULT_WAVE_WIDE_HASHES
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(hash)),
+        Mode::Disabled => false,
+        Mode::Custom(list) => list
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(hash)),
+    }
 }
 
 /// Runs one translation with its own wave-wide policy on this thread.
@@ -1003,7 +1052,7 @@ fn emit_with_paired(
         && lower::host_max_wave() == 32
         && native.stage == HwStage::Cs
         && native.wave64
-        && allow_paired
+        && (allow_paired || WIDE_HERE.get())
     {
         match emit_paired(c, native, p, st) {
             Ok((shader, Some(32))) => return Ok(shader),

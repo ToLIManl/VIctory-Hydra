@@ -191,6 +191,18 @@ fn specular() -> Option<Specular> {
     *specular_cell().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Whether `VICTORY_AMBIENT_SPECULAR` is currently enabled.
+pub(crate) fn has_specular() -> bool {
+    specular().is_some()
+}
+
+/// Whether `raise` zeroes NaN, infinite and negative channels individually
+/// (`VICTORY_AMBIENT_SCRUB=0`: kept as before; ported from VI-BR-PORT cfe81df/9caddd6).
+fn scrub_probes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SCRUB").is_none_or(|v| v != "0"))
+}
+
 /// Updates `VICTORY_AMBIENT_SPECULAR` live from the F1 menu on the next frame.
 pub(crate) fn set_specular_live(spec: &str) {
     let parsed = parse_specular(spec);
@@ -461,8 +473,13 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
     float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    // Near the camera bound by the lesser of the room's mean and the surface seen there
+    // so a menu, lamp or bright outdoors does not fill dark interiors with a milky veil
+    // (VIctory-NVIDIA#1930 / VI-BR-PORT 3efc9d4).
+    float seen_luma = max(dot(seen_there, LUMA), 0.0);
+    float near_luma = min(max(dot(cells[CELLS].rgb, LUMA), 0.0), seen_luma);
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = air * lerp(near_luma, seen_luma, far);
     float3 c = scattered[at];
     float has = dot(c, LUMA);
     if (has > cap) scattered[at] = c * (cap / has);
@@ -631,6 +648,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
     float3 was = unpack(light[p]);
+#ifdef SCRUB_AMBIENT
+    // Zero NaN, infinite or negative channels individually using integer bit tests
+    // so fast-math cannot fold the check away (VI-BR-PORT cfe81df / 9caddd6).
+    uint3 fb = asuint(found);
+    found = ((fb & 0x7f800000u) == 0x7f800000u || (fb & 0x80000000u) != 0u) ? 0.0 : found;
+    uint3 wb = asuint(was);
+    was = ((wb & 0x7f800000u) == 0x7f800000u || (wb & 0x80000000u) != 0u) ? 0.0 : was;
+#endif
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does.
     if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
@@ -687,7 +712,8 @@ unsafe impl Sync for Pass {}
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let scrub = if scrub_probes() { "#define SCRUB_AMBIENT\n" } else { "" };
+        let code = crate::host::compile(&format!("#define {part}\n{scrub}{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is built here; plain creations.
         unsafe {
             if root.is_none() {
