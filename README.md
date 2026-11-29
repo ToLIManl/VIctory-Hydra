@@ -208,6 +208,8 @@ Tuning knobs worth knowing (all optional, set before launching):
 | `VICTORY_WATER_LIGHT` | `1` | `0` skips the lit-water pass (saves ~0.3 ms, water goes dark) |
 | `VICTORY_GPU_PASS_PROF` | off | e.g. `60` prints per-shader GPU timings with RAGE 9 names |
 
+**Hardware auto-tune.** On start `Play-VIctory.cmd` runs `scripts\autotune.ps1` and fills (only if you have not set them) the CPU worker threads from your logical core count, the streaming workers from HDD vs SSD of the game drive, and the texture residency share from your NVIDIA VRAM. On the reference rig (12 threads, HDD, 12 GB) it reproduces the measured settings exactly. Other tiers (more/fewer cores, SSD, 8 GB) are extrapolations and are **not measured**. Disable with `set VICTORY_AUTOTUNE=0`; any `VICTORY_*` you set yourself always wins. A faster PC should give a higher base FPS, mostly through more CPU workers and a faster disk.
+
 The profile was tuned on an RTX 3060 12 GB + Ryzen 5 5600X (6 cores) + HDD. On 8 GB cards use `Play-VIctory-4GB.cmd`; on weaker GPUs lower `VICTORY_OUTPUT` or `VICTORY_DLSS_MODE`.
 
 Press **`F1`** in-game anytime to adjust GI, specular, shadows (`1536` / `1280` / `1024`), LOD scale, small-object culling, vehicle LOD bias, DLSS mode/preset, and FSR 3 Frame Gen live.

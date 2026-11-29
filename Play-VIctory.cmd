@@ -38,6 +38,11 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   exit /b 2
 )
 
+:: Hardware auto-tune (CPU threads, HDD/SSD streaming, VRAM share). Only fills variables you have not set; skip with VICTORY_AUTOTUNE=0.
+if not "%VICTORY_AUTOTUNE%"=="0" if exist "%~dp0scripts\autotune.ps1" (
+  for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\autotune.ps1" "%VICTORY_GAME_DIR%"`) do if not defined %%A set "%%A=%%B"
+)
+
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"
 
@@ -56,11 +61,11 @@ if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
 if not defined VICTORY_LIBRARY_SAVE_S set "VICTORY_LIBRARY_SAVE_S=120"
 
 :: Lighting, Reflection, Texture Stability & Stage 11-14 Optimizations
-if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
+if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.9"
 if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=0"
 if not defined VICTORY_AMBIENT_SPECULAR_ALPHA set "VICTORY_AMBIENT_SPECULAR_ALPHA=0"
 if not defined VICTORY_AMBIENT_ONCE set "VICTORY_AMBIENT_ONCE=0"
-if not defined VICTORY_AMBIENT_SHADE set "VICTORY_AMBIENT_SHADE=1.0,0.6"
+if not defined VICTORY_AMBIENT_SHADE set "VICTORY_AMBIENT_SHADE=0.85,0.6"
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
 if not defined VICTORY_AMBIENT_REFLECT set "VICTORY_AMBIENT_REFLECT=0"
 if not defined VICTORY_KEEP_SHOWN set "VICTORY_KEEP_SHOWN=1"
