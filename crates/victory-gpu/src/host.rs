@@ -458,6 +458,11 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        send::trim_spare();
+        crate::shadow::trim_snapshot_pool();
+        if let Some(h) = host_made() {
+            h.texture_readbacks.trim_idle();
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2100,6 +2105,18 @@ impl<T> ReadbackPool<T> {
         stats.active_bytes += bytes;
         stats.peak_active_bytes = stats.peak_active_bytes.max(stats.active_bytes);
         ReadbackLease { pool: self, buffer: Some(buffer), bytes, idle_limit }
+    }
+
+    /// Drops idle readback buffers under host memory pressure, releasing D3D12
+    /// resources outside the pool lock.
+    fn trim_idle(&self) {
+        let drained = {
+            let (idle, stats) = &mut *self.0.lock().unwrap_or_else(|e| e.into_inner());
+            idle.bytes = 0;
+            stats.idle_bytes = 0;
+            std::mem::take(&mut idle.kept)
+        };
+        drop(drained);
     }
 }
 

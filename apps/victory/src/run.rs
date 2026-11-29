@@ -105,6 +105,7 @@ fn apply_menu_settings() {
             match dlss.to_ascii_lowercase().as_str() {
                 "off" => {
                     std::env::set_var("VICTORY_DLSS", "0");
+                    std::env::remove_var("VICTORY_DLSS_MODE");
                 }
                 mode @ ("quality" | "balanced" | "performance" | "ultraperformance" | "dlaa") => {
                     std::env::set_var("VICTORY_DLSS", "1");
@@ -181,7 +182,7 @@ fn apply_menu_settings() {
         // Sync effective runtime values into VICTORY_MENU_* so F1 shows accurate active state.
         let dlss_on = std::env::var("VICTORY_DLSS").is_ok_and(|v| v == "1");
         let dlss_val = if dlss_on {
-            std::env::var("VICTORY_DLSS_MODE").unwrap_or_else(|_| "quality".to_owned())
+            std::env::var("VICTORY_DLSS_MODE").unwrap_or_else(|_| "performance".to_owned())
         } else {
             "off".to_owned()
         };

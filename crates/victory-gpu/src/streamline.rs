@@ -96,27 +96,42 @@ impl Asked {
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
         let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let dlss = on("VICTORY_DLSS");
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
-        let mode = match var("VICTORY_DLSS_MODE") {
+        let mode = match var("VICTORY_DLSS_MODE").filter(|v| !v.trim().is_empty()) {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
             })?,
-            // Frame generation alone keeps the scene at the output's size.
-            None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,
-            None => Mode::Quality,
+            // Without DLSS, keep the title's standard 2/3 render scale (0.667) instead of native 1.000 DLAA.
+            None if !dlss && (framegen || fsr_framegen) => Mode::Quality,
+            None => Mode::Performance,
         };
         let preset = match var("VICTORY_DLSS_PRESET") {
             Some(name) => plan::preset(&name)
                 .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, e, f, j, k, l, m"))?,
             None => 0,
         };
+        let dir = var("VICTORY_STREAMLINE_DIR")
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if let Ok(exe) = std::env::current_exe()
+                    && let Some(parent) = exe.parent()
+                {
+                    let beside = parent.join("nvidia-sdk").join("Streamline").join("bin").join("x64");
+                    if beside.join(INTERPOSER).is_file() {
+                        return beside;
+                    }
+                }
+                PathBuf::from(DEFAULT_DIR)
+            });
         Ok(Asked {
-            dlss: on("VICTORY_DLSS"),
+            dlss,
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            dir,
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),

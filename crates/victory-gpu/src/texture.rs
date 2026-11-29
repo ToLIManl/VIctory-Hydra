@@ -454,14 +454,24 @@ thread_local! {
 }
 
 /// Calls `f` with `size` bytes of this thread's read buffer (their
-/// contents are whatever the last texture left).
+/// contents are whatever the last texture left). Buffers above 16 MiB are
+/// allocated transiently so one large texture never pins 64+ MiB per thread.
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    const KEEP_MAX: usize = 16 << 20;
+    if size > KEEP_MAX {
+        let mut tmp = vec![0u8; size];
+        return f(&mut tmp);
+    }
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        if read.capacity() > KEEP_MAX {
+            *read = Vec::new();
+        }
+        out
     })
 }
 

@@ -872,7 +872,7 @@ impl State {
         n: u32,
     ) -> Option<u32> {
         let host_id = host.id();
-        if dynamic_slab_on() && n > 0 {
+        if dynamic_slab_on() && n > 0 && n <= DYNAMIC_SLAB {
             if let Some((h, id, first, len, used)) = &mut self.slab
                 && *h == heap
                 && *id == host_id

@@ -1782,7 +1782,7 @@ mod bits {
     }
 
     /// The first slot of `[from, to)` that is taken (`set`) or free, else `to`.
-    fn next(bits: &[u64], from: usize, to: usize, set: bool) -> usize {
+    pub(super) fn next(bits: &[u64], from: usize, to: usize, set: bool) -> usize {
         let mut at = from;
         while at < to {
             let (word, low) = (at / 64, at % 64);
@@ -1793,6 +1793,22 @@ mod bits {
             at = (word + 1) * 64;
         }
         to
+    }
+
+    /// One past the highest slot of `[0, to)` that is taken (`set`) or free, else `0`.
+    fn prev_end(bits: &[u64], to: usize, set: bool) -> usize {
+        let mut at = to;
+        while at > 0 {
+            let word = (at - 1) / 64;
+            let high = at - word * 64;
+            let mask = if high == 64 { u64::MAX } else { (1u64 << high) - 1 };
+            let w = (if set { bits[word] } else { !bits[word] }) & mask;
+            if w != 0 {
+                return word * 64 + (64 - w.leading_zeros() as usize);
+            }
+            at = word * 64;
+        }
+        0
     }
 
     /// The first slot at or past `from` that starts `n` free slots all below `to`.
@@ -1812,12 +1828,37 @@ mod bits {
         None
     }
 
-    /// The first slot of a run of `n` free slots, searched from `cursor` to `end`, then from the
-    /// start (the run may not wrap past `end`, and may begin before `cursor` and reach past it:
-    /// the search from the start goes `n - 1` slots beyond the cursor).
-    pub(super) fn ring_run(bits: &[u64], cursor: usize, end: usize, n: usize) -> Option<usize> {
-        let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-        first_run(bits, cursor, end, n).or_else(|| first_run(bits, 0, second_end, n))
+    /// The highest slot below `end` that starts `n` free slots all below `end`.
+    /// Large allocations (> `LARGE_DYNAMIC`) take from the top down so small slab
+    /// tails cannot fragment the upper region needed by >256-slot tables.
+    pub(super) fn last_run(bits: &[u64], end: usize, n: usize) -> Option<usize> {
+        let mut at = end;
+        while at >= n {
+            let free_end = prev_end(bits, at, false);
+            if free_end < n {
+                return None;
+            }
+            let taken_end = prev_end(bits, free_end, true);
+            if free_end - taken_end >= n {
+                return Some(free_end - n);
+            }
+            at = taken_end;
+        }
+        None
+    }
+
+    /// Threshold above which dynamic descriptor tables allocate top-down instead of bottom-up.
+    pub(super) const LARGE_DYNAMIC: usize = 256;
+
+    /// Two-ended allocator search: `<= LARGE_DYNAMIC` searches bottom-up from the lowest-free
+    /// hint `low` (exact first-fit over `[0, end)`), while `> LARGE_DYNAMIC` searches top-down
+    /// via [`last_run`] over `[0, end)`.
+    pub(super) fn two_ended_run(bits: &[u64], low: usize, end: usize, n: usize) -> Option<usize> {
+        if n > LARGE_DYNAMIC {
+            last_run(bits, end, n)
+        } else {
+            first_run(bits, low, end, n)
+        }
     }
 
     /// The most slots free in a row of the `len`.
@@ -2158,9 +2199,10 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start (`bits::ring_run`).
+        // Two-ended search: small (<= 256) bottom-up from lowest-free hint `next`,
+        // large (> 256) top-down (`bits::two_ended_run`) to prevent slab fragmentation.
         let end = self.dynamic as usize;
-        let found = if enough { bits::ring_run(taken, *next as usize, end, n) } else { None };
+        let found = if enough { bits::two_ended_run(taken, *next as usize, end, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
@@ -2195,7 +2237,9 @@ impl HostHeap {
             .saturating_sub(n as u32);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
+        if first <= *next as usize {
+            *next = bits::next(taken, *next as usize, end, false) as u32;
+        }
         Some(self.count + first as u32)
     }
 
@@ -2216,9 +2260,9 @@ impl HostHeap {
         let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
         let too_long = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let end = self.dynamic as usize;
-        let try_alloc = |n: u32, taken: &[u64], cursor: usize| -> Option<usize> {
+        let try_alloc = |n: u32, taken: &[u64], low: usize| -> Option<usize> {
             if free >= n && n < too_long {
-                bits::ring_run(taken, cursor, end, n as usize)
+                bits::two_ended_run(taken, low, end, n as usize)
             } else {
                 None
             }
@@ -2264,7 +2308,9 @@ impl HostHeap {
             .saturating_sub(got);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + got as usize) % end) as u32;
+        if first <= *next as usize {
+            *next = bits::next(taken, *next as usize, end, false) as u32;
+        }
         Some((self.count + first as u32, got))
     }
 
@@ -3428,6 +3474,9 @@ impl HostHeap {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             bits::fill(&mut guard.1, at as usize, end, false);
+            if given > 0 {
+                guard.0 = guard.0.min(at);
+            }
         }
     }
 
@@ -6888,14 +6937,15 @@ mod tests {
         let Some(heap) = HostHeap::new(false, 4) else {
             return; // no host GPU
         };
+        // Large (> 256) allocates top-down; small (<= 256) allocates bottom-up.
         let a = heap.dynamic(heap.dynamic - 100).unwrap();
         let b = heap.dynamic(60).unwrap();
-        assert_eq!((a, b), (4, 4 + heap.dynamic - 100));
-        // 40 left at the end: 50 do not fit until something is given back.
+        assert_eq!((a, b), (4 + 100, 4));
+        // 40 left at [64..104): 50 do not fit until something is given back.
         assert_eq!(heap.dynamic(50), None);
         heap.release(heap.id(), a, 50);
-        assert_eq!(heap.dynamic(50), Some(4));
-        assert_eq!(heap.dynamic(40), Some(4 + heap.dynamic - 40));
+        assert_eq!(heap.dynamic(50), Some(4 + 60));
+        assert_eq!(heap.dynamic(40), Some(4 + 110));
     }
 
     #[test]
@@ -6928,7 +6978,7 @@ mod tests {
         let rest = heap.dynamic(heap.dynamic - 5).unwrap();
         assert_eq!((first, left, right, rest), (4, 5, 7, 9));
 
-        // Reallocating the left half puts the cursor back in the middle.
+        // Releasing and reallocating merges adjacent holes and packs from the low end.
         heap.release(heap.id(), left, 2);
         assert_eq!(heap.dynamic(2), Some(left));
         heap.release(heap.id(), left, 2);
@@ -6954,18 +7004,44 @@ mod tests {
         // Returning the unused tail frees it immediately for subsequent allocations.
         heap.release(heap.id(), first + 3, got - 3);
         let used = heap.dynamic(heap.dynamic - 20).unwrap();
-        assert_eq!(used, first + 3);
-        // Only 17 slots remain: asking for 8 with slab=256 falls back to exact 8.
+        // Large (> 256) allocates from the top down: [20..heap.dynamic).
+        assert_eq!(used, 4 + 20);
+        // Only 17 slots remain at [7..24): asking for 8 with slab=256 falls back to exact 8.
         let (fallback_first, fallback_got) = heap.dynamic_slab(8, 256).unwrap();
-        assert_eq!(fallback_got, 8);
-        assert!(fallback_first >= heap.count);
+        assert_eq!((fallback_first, fallback_got), (first + 3, 8));
         heap.release(heap.id(), first, 3);
         heap.release(heap.id(), used, heap.dynamic - 20);
         heap.release(heap.id(), fallback_first, fallback_got);
     }
 
-    /// What `HostHeap::dynamic` and `release` did with one `bool` for each slot: the model the
-    /// packed bits are held to, step for step.
+    #[test]
+    fn large_dynamic_allocations_stay_isolated_from_small_slab_fragmentation() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            eprintln!("no host descriptor heap; skipped");
+            return;
+        };
+        // Churn many small slabs and leave odd-numbered 3-slot prefixes pinned while freeing tails.
+        let mut pinned = Vec::new();
+        for _ in 0..400 {
+            let (first, got) = heap.dynamic_slab(3, 256).unwrap();
+            heap.release(heap.id(), first + 3, got - 3);
+            pinned.push((first, 3));
+        }
+        // Large >256 tables (like the 258-slot table seen in logs) still get contiguous space at the top.
+        let big1 = heap.dynamic(258).unwrap();
+        let big2 = heap.dynamic(300).unwrap();
+        assert_eq!(big1, heap.count + heap.dynamic - 258);
+        assert_eq!(big2, heap.count + heap.dynamic - 258 - 300);
+        heap.release(heap.id(), big1, 258);
+        heap.release(heap.id(), big2, 300);
+        for (first, n) in pinned {
+            heap.release(heap.id(), first, n);
+        }
+    }
+
+    /// What `HostHeap::dynamic` and `release` do with one `bool` for each slot: the model the
+    /// packed bits are held to, step for step (two-ended: <= LARGE_DYNAMIC bottom-up first-fit,
+    /// > LARGE_DYNAMIC top-down).
     struct Reference {
         next: usize,
         taken: Vec<bool>,
@@ -6984,21 +7060,29 @@ mod tests {
                 return None;
             }
             let enough = self.free as usize >= n && n < self.too_long as usize;
-            let cursor = self.next;
-            let second_end = cursor.saturating_add(n.saturating_sub(1)).min(end);
-            let starts = (cursor..end).chain(0..second_end);
-            let (mut run, mut found, mut last) = (0, None, usize::MAX);
-            for at in starts.take(if enough { usize::MAX } else { 0 }) {
-                if at != last.wrapping_add(1) {
-                    run = 0;
+            let found = if !enough {
+                None
+            } else if n > bits::LARGE_DYNAMIC {
+                let (mut run, mut res) = (0, None);
+                for at in (0..end).rev() {
+                    run = if self.taken[at] { 0 } else { run + 1 };
+                    if run == n {
+                        res = Some(at);
+                        break;
+                    }
                 }
-                last = at;
-                run = if self.taken[at] { 0 } else { run + 1 };
-                if run == n {
-                    found = Some(at + 1 - n);
-                    break;
+                res
+            } else {
+                let (mut run, mut res) = (0, None);
+                for at in self.next..end {
+                    run = if self.taken[at] { 0 } else { run + 1 };
+                    if run == n {
+                        res = Some(at + 1 - n);
+                        break;
+                    }
                 }
-            }
+                res
+            };
             let Some(first) = found else {
                 if enough {
                     self.too_long = self.too_long.min(n as u32);
@@ -7007,16 +7091,22 @@ mod tests {
             };
             self.taken[first..first + n].fill(true);
             self.free -= n as u32;
-            self.next = (first + n) % end;
+            if first <= self.next {
+                self.next = (self.next..end).find(|&i| !self.taken[i]).unwrap_or(end);
+            }
             Some(first)
         }
 
         fn release(&mut self, at: usize, n: usize) {
             let end = (at + n).min(self.taken.len());
             if let Some(slots) = self.taken.get_mut(at..end) {
-                self.free += slots.iter().filter(|t| **t).count() as u32;
+                let given = slots.iter().filter(|t| **t).count() as u32;
+                self.free += given;
                 self.too_long = u32::MAX;
                 slots.fill(false);
+                if given > 0 {
+                    self.next = self.next.min(at);
+                }
             }
         }
     }
@@ -7059,9 +7149,13 @@ mod tests {
                     reference.release(at, n);
                     let end = (at + n).min(slots);
                     if at <= end {
-                        free += bits::count(&bits_taken, at, end) as u32;
+                        let given = bits::count(&bits_taken, at, end) as u32;
+                        free += given;
                         too_long = u32::MAX;
                         bits::fill(&mut bits_taken, at, end, false);
+                        if given > 0 {
+                            next = next.min(at as u32);
+                        }
                     }
                 } else {
                     let big = rng.below(10) == 0;
@@ -7072,12 +7166,14 @@ mod tests {
                         None
                     } else {
                         let enough = free as usize >= n && n < too_long as usize;
-                        let found = if enough { bits::ring_run(&bits_taken, next as usize, slots, n) } else { None };
+                        let found = if enough { bits::two_ended_run(&bits_taken, next as usize, slots, n) } else { None };
                         match found {
                             Some(first) => {
                                 bits::fill(&mut bits_taken, first, first + n, true);
                                 free -= n as u32;
-                                next = ((first + n) % slots) as u32;
+                                if first <= next as usize {
+                                    next = bits::next(&bits_taken, next as usize, slots, false) as u32;
+                                }
                                 Some(first)
                             }
                             None => {

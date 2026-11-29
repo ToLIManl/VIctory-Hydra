@@ -161,12 +161,26 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
-    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-    spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let mut gone = Vec::new();
+    {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.push(memory);
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+            gone.push(spare.remove(0));
+        }
     }
+    drop(gone);
+}
+
+/// Drops idle submission upload buffers under host memory pressure (up to
+/// 768 MiB of system upload memory), releasing D3D12 resources outside the lock.
+pub(super) fn trim_spare() {
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *spare)
+    };
+    drop(gone);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,

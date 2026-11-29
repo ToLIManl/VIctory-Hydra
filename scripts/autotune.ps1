@@ -123,7 +123,19 @@ if ($vendor -eq 'AMD') {
     $out['VICTORY_CARD_AWAKE'] = 0
 }
 
+# --- Host RAM: avoid frequent 1.5 GB pipeline-library disk flushes on 16 GB systems --------------------------
+$ramGb = 0
+$cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
+if ($cs -and $cs.TotalPhysicalMemory) {
+    $ramGb = [int][math]::Round([double]$cs.TotalPhysicalMemory / 1GB)
+}
+if ($ramGb -gt 0 -and $ramGb -le 18) {
+    $out['VICTORY_LIBRARY_SAVE_S'] = 600
+    $ramNote = '16 GB RAM detected: lengthening pipeline library save interval to 600s (set a 32+ GB pagefile on SSD if textures stall).'
+    $note = if ($note) { "$note $ramNote" } else { $ramNote }
+}
+
 foreach ($k in $out.Keys) { Write-Output ("{0}={1}" -f $k, $out[$k]) }
 
-[Console]::Error.WriteLine(("autotune: {0} logical threads -> {1}; game drive: {2}; GPU: {3} [{4}] ({5} MB)" -f $logical, $cpu.tier, $media, $gpuName, $vendor, $vramMb))
+[Console]::Error.WriteLine(("autotune: {0} logical threads -> {1}; RAM: {2} GB; game drive: {3}; GPU: {4} [{5}] ({6} MB)" -f $logical, $cpu.tier, $ramGb, $media, $gpuName, $vendor, $vramMb))
 if ($note) { [Console]::Error.WriteLine("autotune: " + $note) }

@@ -290,9 +290,9 @@ const ITEMS: &[Item] = &[
         var: "VICTORY_MENU_DLSS",
         label: "DLSS SUPER RES",
         values: &[
-            ("quality", "QUALITY (0.67)"),
-            ("balanced", "BALANCED (0.58)"),
             ("performance", "PERFORMANCE (0.50)"),
+            ("balanced", "BALANCED (0.58)"),
+            ("quality", "QUALITY (0.67)"),
             ("ultraperformance", "ULTRA PERF (0.33)"),
             ("dlaa", "DLAA (NATIVE)"),
             ("off", "OFF"),

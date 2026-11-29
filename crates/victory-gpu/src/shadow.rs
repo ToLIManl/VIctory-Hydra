@@ -1834,6 +1834,16 @@ fn give_back(v: Vec<u8>) {
     drop(gone);
 }
 
+/// Drops idle CPU snapshot buffers under host memory pressure (up to 512 MiB),
+/// freeing them outside the pool lock.
+pub(crate) fn trim_snapshot_pool() {
+    let gone = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    drop(gone);
+}
+
 const NOT_WATCHED: u8 = 2;
 /// Watched, not by the kernel but by the guards, when last asked about.
 const GUARDED: u8 = 3;

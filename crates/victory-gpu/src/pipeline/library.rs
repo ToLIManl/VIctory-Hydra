@@ -769,7 +769,9 @@ pub(crate) fn save(now: bool) {
         let _alone = library.saving.write().unwrap_or_else(|e| e.into_inner());
         let added = library.added.load(Ordering::Relaxed);
         let since_ms = crate::host::now_ms().saturating_sub(WRITTEN_AT.load(Ordering::Relaxed));
-        let write_library = added > 0 && (!batched() || library_due(now, added, since_ms));
+        let defer_pressure = !now && crate::residency::pressured();
+        let write_library =
+            !defer_pressure && added > 0 && (!batched() || library_due(now, added, since_ms));
         if !USED_CHANGED.swap(false, Ordering::Relaxed) && !write_library {
             return;
         }

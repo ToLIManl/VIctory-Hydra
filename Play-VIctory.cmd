@@ -240,11 +240,13 @@ if not defined VICTORY_FPS_LINE set "VICTORY_FPS_LINE=1"
 if not defined VICTORY_MENU_PLAY set "VICTORY_MENU_PLAY=%~f0"
 if not defined VICTORY_MENU_FILE set "VICTORY_MENU_FILE=%~dp0victory-settings.txt"
 
-:: Output & Pacing (1080p + DLSS 4 Preset K + FSR 3 FG 2x default; change live/restart via F1)
+:: Output & Pacing (1080p + DLSS Performance + FSR 3 FG 2x default; change live/restart via F1)
 if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=1920x1080"
-if not defined VICTORY_DLSS if not defined VICTORY_FSR_FRAMEGEN (
-  if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
+if /i not "%VICTORY_DLSS%"=="1" (
   if not defined VICTORY_RENDER_SCALE set "VICTORY_RENDER_SCALE=0.667"
+  if not defined VICTORY_FSR_FRAMEGEN (
+    if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
+  )
 )
 if not defined VICTORY_FRAME_INTERVAL_MS set "VICTORY_FRAME_INTERVAL_MS=0"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
