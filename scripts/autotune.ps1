@@ -57,19 +57,73 @@ switch ($media) {
     default { $out['VICTORY_DSTORAGE_WORKERS'] = 3; $out['VICTORY_DSTORAGE_DECODE_WORKERS'] = 3; $out['VICTORY_PIPELINE_LOWEST'] = 0 }
 }
 
-# --- GPU: NVIDIA VRAM -> texture residency share --------------------------------------------------------------
-$vramMb = 0; $gpuName = 'unknown'
+# --- GPU: NVIDIA / AMD / Intel VRAM & vendor detection -> residency share & vendor guardrails ----------------
+$vramMb = 0; $gpuName = 'unknown'; $vendor = 'UNKNOWN'
 $smi = Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue
 if ($smi) {
     $line = & $smi.Source --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
-    if ($line -match '^(.+),\s*(\d+)\s*$') { $gpuName = $Matches[1].Trim(); $vramMb = [int]$Matches[2] }
+    if ($line -match '^(.+),\s*(\d+)\s*$') {
+        $gpuName = $Matches[1].Trim()
+        $vramMb = [int]$Matches[2]
+        $vendor = 'NVIDIA'
+    }
 }
+
+if ($vendor -eq 'UNKNOWN') {
+    # Map Registry HardwareInformation.qwMemorySize by MatchingDeviceId / DriverDesc (WMI AdapterRAM caps at 4 GiB)
+    $regVramByDesc = @{}
+    $regClass = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}'
+    Get-ChildItem $regClass -ErrorAction SilentlyContinue | ForEach-Object {
+        $p = Get-ItemProperty $_.PSPath -ErrorAction SilentlyContinue
+        if ($p -and $p.DriverDesc -and $p.'HardwareInformation.qwMemorySize') {
+            $mb = [int]([uint64]$p.'HardwareInformation.qwMemorySize' / 1MB)
+            if ($mb -gt 0) { $regVramByDesc[$p.DriverDesc.Trim()] = $mb }
+        }
+    }
+    $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -and $_.Name -notmatch 'Microsoft Basic|Parsec|Virtual|Remote|Meta|Oculus'
+    })
+    $pick = $gpus | Sort-Object @{
+        Expression = {
+            if ($_.Name -match 'NVIDIA|RTX|GTX') { 3 }
+            elseif ($_.Name -match 'AMD|Radeon') { 2 }
+            elseif ($_.Name -match 'Intel') { 1 }
+            else { 0 }
+        }; Descending = $true
+    } | Select-Object -First 1
+    if ($pick) {
+        $gpuName = $pick.Name.Trim()
+        if ($gpuName -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { $vendor = 'NVIDIA' }
+        elseif ($gpuName -match 'AMD|Radeon|ATI') { $vendor = 'AMD' }
+        elseif ($gpuName -match 'Intel|Arc|UHD|Iris') { $vendor = 'INTEL' }
+        if ($regVramByDesc.ContainsKey($gpuName)) {
+            $vramMb = $regVramByDesc[$gpuName]
+        } elseif ($pick.AdapterRAM) {
+            $vramMb = [int]([uint64]$pick.AdapterRAM / 1MB)
+        }
+    }
+}
+
+$out['VICTORY_GPU_VENDOR'] = $vendor
 $note = ''
-if ($vramMb -ge 11000)    { $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 88 }
-elseif ($vramMb -ge 7500) { $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 80 }
-elseif ($vramMb -gt 0)    { $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 70; $note = 'Under 8 GB VRAM: Play-VIctory-4GB.cmd is the better starting point.' }
+if ($vramMb -ge 11000) {
+    $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 88
+} elseif ($vramMb -ge 7500) {
+    $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 78
+    $out['VICTORY_CARD_BUFFERS_MB'] = 768
+    $out['VICTORY_CARD_WINDOWS_MB'] = 512
+} elseif ($vramMb -gt 0) {
+    $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 70
+    $out['VICTORY_CARD_BUFFERS_MB'] = 512
+    $out['VICTORY_CARD_WINDOWS_MB'] = 256
+    $note = 'Under 8 GB VRAM: Play-VIctory-4GB.cmd is the better starting point.'
+}
+if ($vendor -eq 'AMD') {
+    # Avoid keeping AMD's async compute queue busy between submissions if not explicitly requested.
+    $out['VICTORY_CARD_AWAKE'] = 0
+}
 
 foreach ($k in $out.Keys) { Write-Output ("{0}={1}" -f $k, $out[$k]) }
 
-[Console]::Error.WriteLine(("autotune: {0} logical threads -> {1}; game drive: {2}; GPU: {3} ({4} MB)" -f $logical, $cpu.tier, $media, $gpuName, $vramMb))
+[Console]::Error.WriteLine(("autotune: {0} logical threads -> {1}; game drive: {2}; GPU: {3} [{4}] ({5} MB)" -f $logical, $cpu.tier, $media, $gpuName, $vendor, $vramMb))
 if ($note) { [Console]::Error.WriteLine("autotune: " + $note) }

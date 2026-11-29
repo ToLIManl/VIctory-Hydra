@@ -215,14 +215,16 @@ if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
 
-:: NVIDIA DLSS Super Resolution & AMD FSR 3 Frame Generation (auto-enabled when SDK DLLs are fetched)
-if not defined VICTORY_STREAMLINE_DIR (
-  if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
-)
-if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
-  if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
-  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
-  if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=e"
+:: NVIDIA DLSS Super Resolution & AMD FSR 3 Frame Generation (auto-enabled when SDK DLLs are fetched; skip Streamline on AMD/Intel)
+if /i not "%VICTORY_GPU_VENDOR%"=="AMD" if /i not "%VICTORY_GPU_VENDOR%"=="INTEL" (
+  if not defined VICTORY_STREAMLINE_DIR (
+    if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
+  )
+  if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
+    if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
+    if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
+    if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=e"
+  )
 )
 if not defined VICTORY_FIDELITYFX_DIR (
   if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
