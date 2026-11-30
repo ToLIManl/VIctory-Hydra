@@ -33,10 +33,9 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   exit /b 2
 )
 
-set "runner=%~dp0target\release\victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
-if not exist "%runner%" (
+set "runner="
+for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@('%~dp0target\release\victory.exe','%~dp0victory.exe','%~dp0victory-rtx-unified.exe') | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+if not defined runner (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
   echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
@@ -221,21 +220,21 @@ if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
 
-:: NVIDIA DLSS Super Resolution & AMD FSR 3 Frame Generation (auto-enabled when SDK DLLs are fetched; skip Streamline on AMD/Intel)
-if /i not "%VICTORY_GPU_VENDOR%"=="AMD" if /i not "%VICTORY_GPU_VENDOR%"=="INTEL" (
-  if not defined VICTORY_STREAMLINE_DIR (
-    if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
-  )
-  if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
-    if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
-    if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
-    if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=e"
-  )
+:: NVIDIA DLSS Super Resolution & AMD FSR 3 Frame Generation (auto-enabled when SDK DLLs are fetched; skip Streamline on AMD/Intel).
+:: Note: avoid wrapping set+use in (...) under DisableDelayedExpansion so %VICTORY_STREAMLINE_DIR% expands properly.
+if /i "%VICTORY_GPU_VENDOR%"=="AMD" goto :skip_streamline
+if /i "%VICTORY_GPU_VENDOR%"=="INTEL" goto :skip_streamline
+if not defined VICTORY_STREAMLINE_DIR if exist "%~dp0nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" set "VICTORY_STREAMLINE_DIR=%~dp0nvidia-sdk\Streamline\bin\x64"
+if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interposer.dll" (
+  if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
+  if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
+  if not defined VICTORY_DLSS_PRESET set "VICTORY_DLSS_PRESET=e"
 )
-if not defined VICTORY_FIDELITYFX_DIR (
-  if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
-)
-if defined VICTORY_FIDELITYFX_DIR if exist "%VICTORY_FIDELITYFX_DIR%\amd_fidelityfx_framegeneration_dx12.dll" (
+:skip_streamline
+
+if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
+:: Only auto-enable FSR 3 FG when DLSS is active; without DLSS, FidelityFX path 7 falls back to the title's own upscaler (+21 MB/frame readback).
+if /i "%VICTORY_DLSS%"=="1" if defined VICTORY_FIDELITYFX_DIR if exist "%VICTORY_FIDELITYFX_DIR%\amd_fidelityfx_framegeneration_dx12.dll" (
   if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=1"
   if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=2"
   if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=88"
@@ -246,15 +245,14 @@ if not defined VICTORY_FPS_LINE set "VICTORY_FPS_LINE=1"
 if not defined VICTORY_MENU_PLAY set "VICTORY_MENU_PLAY=%~f0"
 if not defined VICTORY_MENU_FILE set "VICTORY_MENU_FILE=%~dp0victory-settings.txt"
 
-:: Output & Pacing (1080p + DLSS Performance + FSR 3 FG 2x default; change live/restart via F1)
+:: Output & Pacing (1080p + DLSS Performance + FSR 3 FG 2x default on NVIDIA; TAAU 0.667 on AMD/Intel/no-DLSS)
 if not defined VICTORY_OUTPUT set "VICTORY_OUTPUT=1920x1080"
 if /i not "%VICTORY_DLSS%"=="1" (
   if not defined VICTORY_RENDER_SCALE set "VICTORY_RENDER_SCALE=0.667"
-  if not defined VICTORY_FSR_FRAMEGEN (
-    if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
-  )
+  if not defined VICTORY_UPSCALER set "VICTORY_UPSCALER=6"
 )
-if not defined VICTORY_FRAME_INTERVAL_MS set "VICTORY_FRAME_INTERVAL_MS=0"
+:: 16.667 ms (60 Hz) caps loading screens so they do not spin CPU at 450 FPS against DStorage; gameplay under 60 FPS never waits.
+if not defined VICTORY_FRAME_INTERVAL_MS set "VICTORY_FRAME_INTERVAL_MS=16.667"
 if not defined VICTORY_LOG if not defined RUST_LOG set "VICTORY_LOG=warn"
 
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute %*

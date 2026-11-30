@@ -16,10 +16,9 @@ if not defined VICTORY_LDS_WRITE_ONLY_OK set "VICTORY_LDS_WRITE_ONLY_OK=1"
 if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
-set "runner=%~dp0target\release\victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
-if not exist "%runner%" (
+set "runner="
+for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@('%~dp0target\release\victory.exe','%~dp0victory.exe','%~dp0victory-rtx-unified.exe') | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+if not defined runner (
   echo Build the runtime first: .\Setup-VIctory.cmd  ^(or: cargo build --release --locked -p victory^) 1>&2
   if "%~1"=="" pause
   exit /b 2

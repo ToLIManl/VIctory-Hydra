@@ -1,11 +1,11 @@
-//! Bounded on-disk SSD cache for decoded DirectStorage BCPack texture chunks.
+//! Bounded on-disk SSD cache for decoded DirectStorage BCPack & ZLIB chunks.
 //!
 //! When the title's `.rpf` archives sit on an HDD (or even on an SSD), every
-//! BCPack texture request normally performs: file read -> zlib inflate ->
-//! BCPack decode. Caching the decoded BC1-BC7 blocks inside a size-capped ring
-//! pack on the user's cache SSD lets repeated loads skip HDD seeks, zlib, and
-//! BCPack CPU decoding completely while keeping miss latency unchanged via a
-//! bounded low-priority background writer.
+//! compressed DirectStorage request normally performs: file read -> zlib
+//! inflate and/or BCPack decode. Caching the decoded bytes inside a size-capped
+//! ring pack on an SSD lets repeated loads skip HDD seeks, zlib, and BCPack CPU
+//! decoding completely while keeping miss latency unchanged via a bounded
+//! low-priority background writer. HDD cache targets are skipped automatically.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -17,17 +17,19 @@ use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
-const DAT_NAME: &str = "bcpack-v1.dat";
-const IDX_NAME: &str = "bcpack-v1.idx";
-const IDX_TMP_NAME: &str = "bcpack-v1.idx.tmp";
+const DAT_NAME: &str = "bcpack-v2.dat";
+const IDX_NAME: &str = "bcpack-v2.idx";
+const IDX_TMP_NAME: &str = "bcpack-v2.idx.tmp";
+const LEGACY_DAT_NAME: &str = "bcpack-v1.dat";
+const LEGACY_IDX_NAME: &str = "bcpack-v1.idx";
 
 const RECORD_MAGIC: u32 = 0x4B43_5042; // "BPCK"
 const INDEX_MAGIC: u32 = 0x5844_4942; // "BIDX"
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 
-const RECORD_HEADER_SIZE: usize = 48;
+const RECORD_HEADER_SIZE: usize = 56;
 const INDEX_HEADER_SIZE: usize = 24;
-const INDEX_ENTRY_SIZE: usize = 56;
+const INDEX_ENTRY_SIZE: usize = 64;
 const RECORD_ALIGN: u64 = 64;
 
 /// Default maximum on-disk size: 8 GiB (`VICTORY_BCPACK_CACHE_MB=8192`).
@@ -39,12 +41,13 @@ const MIN_DRIVE_FREE_BYTES: u64 = 2 << 30;
 /// Skip caching individual chunks larger than 32 MiB.
 const MAX_ENTRY_BYTES: usize = 32 << 20;
 /// Bound in-flight background write copies so 16 GiB RAM systems never spike.
-const MAX_PENDING_WRITE_BYTES: usize = 32 << 20;
-const WRITE_QUEUE_DEPTH: usize = 64;
-const IDX_SAVE_EVERY_WRITES: u64 = 128;
+const MAX_PENDING_WRITE_BYTES: usize = 48 << 20;
+const WRITE_QUEUE_DEPTH: usize = 256;
+const WRITER_BUF_KEEP_MAX: usize = 4 << 20;
+const IDX_SAVE_EVERY_WRITES: u64 = 256;
 const IDX_IDLE_SAVE_SECS: u64 = 5;
 
-/// Exact identifier of a file-backed DirectStorage BCPack request.
+/// Exact identifier of a file-backed DirectStorage compressed request.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct CacheKey {
     pub file_id: u64,
@@ -56,10 +59,11 @@ pub(crate) struct CacheKey {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Entry {
+pub(crate) struct Entry {
     pos: u64,
     generation: u64,
     total_len: u64,
+    payload_len: u32,
 }
 
 #[derive(Default)]
@@ -117,6 +121,8 @@ impl Index {
             buf.extend_from_slice(&entry.pos.to_le_bytes());
             buf.extend_from_slice(&entry.generation.to_le_bytes());
             buf.extend_from_slice(&entry.total_len.to_le_bytes());
+            buf.extend_from_slice(&entry.payload_len.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
         }
         buf
     }
@@ -156,8 +162,12 @@ impl Index {
             let pos = u64::from_le_bytes(chunk[32..40].try_into().ok()?);
             let generation = u64::from_le_bytes(chunk[40..48].try_into().ok()?);
             let total_len = u64::from_le_bytes(chunk[48..56].try_into().ok()?);
-            let expected_len = align_record_len(key.dest_size as usize);
-            if total_len != expected_len || pos.checked_add(total_len).is_none_or(|e| e > limit) {
+            let payload_len = u32::from_le_bytes(chunk[56..60].try_into().ok()?);
+            let expected_len = align_record_len(payload_len as usize);
+            if payload_len > key.dest_size
+                || total_len != expected_len
+                || pos.checked_add(total_len).is_none_or(|e| e > limit)
+            {
                 continue;
             }
             if generation > idx.next_gen {
@@ -169,6 +179,7 @@ impl Index {
                     pos,
                     generation,
                     total_len,
+                    payload_len,
                 },
             );
         }
@@ -193,7 +204,7 @@ struct Shared {
     dropped_writes: AtomicU64,
 }
 
-/// Process-wide (or test-scoped) SSD BCPack texture cache handle.
+/// Process-wide (or test-scoped) SSD BCPack/ZLIB stream cache handle.
 pub(crate) struct BcpackCache {
     shared: Arc<Shared>,
     tx: SyncSender<WriteJob>,
@@ -201,7 +212,7 @@ pub(crate) struct BcpackCache {
 
 impl BcpackCache {
     /// Returns the process-wide cache if enabled by `VICTORY_BCPACK_CACHE` and
-    /// a cache directory is configured (`VICTORY_BCPACK_CACHE_DIR` or
+    /// a cache directory on an SSD is configured (`VICTORY_BCPACK_CACHE_DIR` or
     /// `VICTORY_CACHE_DIR`).
     pub(crate) fn global() -> Option<&'static BcpackCache> {
         static CACHE: OnceLock<Option<BcpackCache>> = OnceLock::new();
@@ -209,8 +220,15 @@ impl BcpackCache {
     }
 
     fn from_env() -> Option<Self> {
-        if let Ok(v) = std::env::var("VICTORY_BCPACK_CACHE")
-            && matches!(v.trim(), "0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO")
+        let mode = std::env::var("VICTORY_BCPACK_CACHE").ok();
+        let force_hdd = mode
+            .as_deref()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("force"));
+        if let Some(ref v) = mode
+            && matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
         {
             return None;
         }
@@ -233,26 +251,38 @@ impl BcpackCache {
             // Unset in unit tests or headless runs without a configured cache dir.
             return None;
         };
+        if !force_hdd && drive_is_hdd(&dir) == Some(true) {
+            tracing::info!(
+                dir = %dir.display(),
+                "dstorage: SSD stream cache skipped because target drive is an HDD (set VICTORY_BCPACK_CACHE=force to override)"
+            );
+            return None;
+        }
         let requested_cap = cap_mb
             .saturating_mul(1 << 20)
             .clamp(MIN_CAP_BYTES, MAX_CAP_BYTES);
         match Self::open(&dir, requested_cap, true) {
             Ok(cache) => Some(cache),
             Err(error) => {
-                tracing::warn!(dir = %dir.display(), %error, "dstorage: SSD BCPack texture cache unavailable; continuing without it");
+                tracing::warn!(dir = %dir.display(), %error, "dstorage: SSD stream cache unavailable; continuing without it");
                 None
             }
         }
     }
 
-    /// Opens or creates a bounded BCPack cache in `dir`. When `enforce_free_headroom`
-    /// is true, caps the ring size so at least `MIN_DRIVE_FREE_BYTES` remain free.
+    /// Opens or creates a bounded SSD stream cache in `dir`. When
+    /// `enforce_free_headroom` is true, caps the ring size so at least
+    /// `MIN_DRIVE_FREE_BYTES` remain free.
     pub(crate) fn open(
         dir: &Path,
         requested_cap: u64,
         enforce_free_headroom: bool,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        // Clean up superseded v1 (BCPack-only) files so they do not waste SSD space.
+        let _ = std::fs::remove_file(dir.join(LEGACY_DAT_NAME));
+        let _ = std::fs::remove_file(dir.join(LEGACY_IDX_NAME));
+
         let dat_path = dir.join(DAT_NAME);
         let idx_path = dir.join(IDX_NAME);
 
@@ -314,54 +344,48 @@ impl BcpackCache {
             cap_mib = cap_bytes >> 20,
             loaded_entries,
             existing_mib = dat_len >> 20,
-            "dstorage: SSD BCPack texture cache ready"
+            "dstorage: SSD stream cache (ZLIB+BCPack v2) ready"
         );
 
         Ok(Self { shared, tx })
     }
 
-    /// Fast O(1) presence check (~30 ns) so misses never pay extra I/O setup.
+    /// Single O(1) lookup returning the entry metadata if cached.
     #[inline]
-    pub(crate) fn contains(&self, key: &CacheKey) -> bool {
+    pub(crate) fn lookup(&self, key: &CacheKey) -> Option<Entry> {
         self.shared
             .index
             .read()
             .ok()
-            .is_some_and(|idx| idx.by_key.contains_key(key))
+            .and_then(|idx| idx.by_key.get(key).copied())
     }
 
-    /// Reads the cached decoded BCn blocks directly into `out`.
-    /// Returns `true` only when the inline header matches `key` AND the entry
-    /// stayed live in the index across the entire read (torn-read proof).
-    pub(crate) fn try_read(&self, key: &CacheKey, out: &mut [u8]) -> bool {
-        if out.len() != key.dest_size as usize {
-            return false;
+    /// Reads the cached decoded bytes for `entry` directly into `out`.
+    /// Returns `Some(payload_len)` only when the inline header matches `key`
+    /// AND the entry stayed live in the index across the entire read.
+    pub(crate) fn try_read_entry(
+        &self,
+        key: &CacheKey,
+        entry: Entry,
+        out: &mut [u8],
+    ) -> Option<usize> {
+        let payload_len = entry.payload_len as usize;
+        if payload_len > out.len() {
+            return None;
         }
-        let entry = {
-            let Ok(idx) = self.shared.index.read() else {
-                return false;
-            };
-            let Some(&e) = idx.by_key.get(key) else {
-                return false;
-            };
-            e
-        };
 
         let mut hdr = [0u8; RECORD_HEADER_SIZE];
-        if read_exact_at(&self.shared.reader, &mut hdr, entry.pos).is_err() {
-            return false;
+        read_exact_at(&self.shared.reader, &mut hdr, entry.pos).ok()?;
+        if !verify_record_header(&hdr, key, entry.generation, entry.payload_len) {
+            return None;
         }
-        if !verify_record_header(&hdr, key, entry.generation) {
-            return false;
-        }
-        if read_exact_at(
-            &self.shared.reader,
-            out,
-            entry.pos + RECORD_HEADER_SIZE as u64,
-        )
-        .is_err()
-        {
-            return false;
+        if payload_len > 0 {
+            read_exact_at(
+                &self.shared.reader,
+                &mut out[..payload_len],
+                entry.pos + RECORD_HEADER_SIZE as u64,
+            )
+            .ok()?;
         }
 
         // Confirm the writer did not evict and begin overwriting this slot
@@ -372,38 +396,39 @@ impl BcpackCache {
                 .is_some_and(|e| e.pos == entry.pos && e.generation == entry.generation)
         });
         if !still_live {
-            return false;
+            return None;
         }
 
         let hits = self.shared.hits.fetch_add(1, Ordering::Relaxed) + 1;
         let hit_bytes = self
             .shared
             .hit_bytes
-            .fetch_add(out.len() as u64, Ordering::Relaxed)
-            + out.len() as u64;
+            .fetch_add(payload_len as u64, Ordering::Relaxed)
+            + payload_len as u64;
         if hits == 1 || hits.is_multiple_of(500) {
             tracing::info!(
                 hits,
                 hit_mib = hit_bytes >> 20,
                 written = self.shared.written.load(Ordering::Relaxed),
                 evictions = self.shared.evictions.load(Ordering::Relaxed),
-                "dstorage: SSD BCPack texture cache stats"
+                dropped = self.shared.dropped_writes.load(Ordering::Relaxed),
+                "dstorage: SSD stream cache stats"
             );
         }
-        true
+        Some(payload_len)
     }
 
-    /// Non-blocking enqueue of decoded BCn bytes for background SSD caching.
+    /// Non-blocking enqueue of decoded bytes for background SSD caching.
     /// Drops silently if the bounded queue or pending-byte budget is full so
     /// gameplay and DirectStorage workers never stall.
     pub(crate) fn enqueue_write(&self, key: CacheKey, data: &[u8]) {
-        if data.is_empty() || data.len() > MAX_ENTRY_BYTES {
+        if data.len() > MAX_ENTRY_BYTES || data.len() > key.dest_size as usize {
             return;
         }
         if align_record_len(data.len()) > self.shared.cap_bytes {
             return;
         }
-        if self.contains(&key) {
+        if self.lookup(&key).is_some() {
             return;
         }
         let len = data.len();
@@ -477,7 +502,11 @@ fn align_record_len(payload_len: usize) -> u64 {
     (raw + (RECORD_ALIGN - 1)) & !(RECORD_ALIGN - 1)
 }
 
-fn encode_record_header(key: &CacheKey, generation: u64) -> [u8; RECORD_HEADER_SIZE] {
+fn encode_record_header(
+    key: &CacheKey,
+    generation: u64,
+    payload_len: u32,
+) -> [u8; RECORD_HEADER_SIZE] {
     let mut hdr = [0u8; RECORD_HEADER_SIZE];
     hdr[0..4].copy_from_slice(&RECORD_MAGIC.to_le_bytes());
     hdr[4..8].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -488,10 +517,16 @@ fn encode_record_header(key: &CacheKey, generation: u64) -> [u8; RECORD_HEADER_S
     hdr[36..40].copy_from_slice(&key.dest_size.to_le_bytes());
     hdr[40..44].copy_from_slice(&key.transform.to_le_bytes());
     hdr[44..48].copy_from_slice(&key.intermediate_size.to_le_bytes());
+    hdr[48..52].copy_from_slice(&payload_len.to_le_bytes());
     hdr
 }
 
-fn verify_record_header(hdr: &[u8; RECORD_HEADER_SIZE], key: &CacheKey, generation: u64) -> bool {
+fn verify_record_header(
+    hdr: &[u8; RECORD_HEADER_SIZE],
+    key: &CacheKey,
+    generation: u64,
+    payload_len: u32,
+) -> bool {
     let magic = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
     let version = u32::from_le_bytes(hdr[4..8].try_into().unwrap());
     let got_gen = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
@@ -501,9 +536,11 @@ fn verify_record_header(hdr: &[u8; RECORD_HEADER_SIZE], key: &CacheKey, generati
     let dest_size = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
     let transform = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
     let intermediate_size = u32::from_le_bytes(hdr[44..48].try_into().unwrap());
+    let got_len = u32::from_le_bytes(hdr[48..52].try_into().unwrap());
     magic == RECORD_MAGIC
         && version == FORMAT_VERSION
         && got_gen == generation
+        && got_len == payload_len
         && file_id == key.file_id
         && offset == key.offset
         && source_size == key.source_size
@@ -545,6 +582,7 @@ fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> 
 fn writer_loop(shared: Arc<Shared>, writer: File, dir: PathBuf, rx: mpsc::Receiver<WriteJob>) {
     lower_current_thread_priority();
     let mut dirty_writes: u64 = 0;
+    let mut scratch: Vec<u8> = Vec::new();
     loop {
         let recv = if dirty_writes > 0 {
             rx.recv_timeout(Duration::from_secs(IDX_IDLE_SAVE_SECS))
@@ -554,8 +592,12 @@ fn writer_loop(shared: Arc<Shared>, writer: File, dir: PathBuf, rx: mpsc::Receiv
         match recv {
             Ok(job) => {
                 let len = job.data.len();
-                let wrote = write_one(&shared, &writer, job.key, &job.data);
+                let wrote = write_one(&shared, &writer, &mut scratch, job.key, &job.data);
                 shared.pending_bytes.fetch_sub(len, Ordering::AcqRel);
+                if scratch.capacity() > WRITER_BUF_KEEP_MAX {
+                    scratch.clear();
+                    scratch.shrink_to(WRITER_BUF_KEEP_MAX);
+                }
                 if wrote {
                     dirty_writes += 1;
                     if dirty_writes >= IDX_SAVE_EVERY_WRITES {
@@ -580,7 +622,13 @@ fn writer_loop(shared: Arc<Shared>, writer: File, dir: PathBuf, rx: mpsc::Receiv
     }
 }
 
-fn write_one(shared: &Shared, writer: &File, key: CacheKey, data: &[u8]) -> bool {
+fn write_one(
+    shared: &Shared,
+    writer: &File,
+    scratch: &mut Vec<u8>,
+    key: CacheKey,
+    data: &[u8],
+) -> bool {
     let total_len = align_record_len(data.len());
     if total_len > shared.cap_bytes {
         return false;
@@ -611,25 +659,18 @@ fn write_one(shared: &Shared, writer: &File, key: CacheKey, data: &[u8]) -> bool
         (pos, generation)
     };
 
-    let hdr = encode_record_header(&key, generation);
-    if write_all_at(writer, &hdr, pos).is_err() {
+    let payload_len = data.len() as u32;
+    let hdr = encode_record_header(&key, generation, payload_len);
+    let total_usize = total_len as usize;
+    scratch.clear();
+    scratch.reserve(total_usize);
+    scratch.extend_from_slice(&hdr);
+    scratch.extend_from_slice(data);
+    scratch.resize(total_usize, 0);
+
+    // Single contiguous write syscall for header + payload + alignment pad.
+    if write_all_at(writer, scratch, pos).is_err() {
         return false;
-    }
-    if write_all_at(writer, data, pos + RECORD_HEADER_SIZE as u64).is_err() {
-        return false;
-    }
-    let pad = (total_len as usize) - (RECORD_HEADER_SIZE + data.len());
-    if pad > 0 {
-        let zeros = [0u8; RECORD_ALIGN as usize];
-        if write_all_at(
-            writer,
-            &zeros[..pad],
-            pos + (RECORD_HEADER_SIZE + data.len()) as u64,
-        )
-        .is_err()
-        {
-            return false;
-        }
     }
 
     if let Ok(mut idx) = shared.index.write() {
@@ -639,6 +680,7 @@ fn write_one(shared: &Shared, writer: &File, key: CacheKey, data: &[u8]) -> bool
                 pos,
                 generation,
                 total_len,
+                payload_len,
             },
         );
         shared.written.fetch_add(1, Ordering::Relaxed);
@@ -693,6 +735,70 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Queries `StorageDeviceSeekPenaltyProperty` (no admin rights needed) to
+/// distinguish a spinning HDD (`Some(true)`) from an SSD (`Some(false)`).
+fn drive_is_hdd(dir: &Path) -> Option<bool> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let abs = std::path::absolute(dir).ok()?;
+    let s = abs.to_string_lossy();
+    let trimmed = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let letter = (bytes[0] as char).to_ascii_uppercase();
+    let volume = format!(r"\\.\{letter}:");
+    let wide: Vec<u16> = std::ffi::OsStr::new(&volume)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: NUL-terminated UTF-16 volume path; zero desired access requires no elevation.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut query = [0u8; 12];
+    query[0..4].copy_from_slice(&7u32.to_le_bytes()); // StorageDeviceSeekPenaltyProperty
+    let mut out = [0u8; 12];
+    let mut returned = 0u32;
+    // SAFETY: valid open volume handle and properly sized 12-byte query/output buffers.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            0x002D_1400, // IOCTL_STORAGE_QUERY_PROPERTY
+            query.as_ptr().cast(),
+            query.len() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: handle opened above.
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || returned < 12 {
+        return None;
+    }
+    let incurs_seek_penalty = u32::from_le_bytes(out[8..12].try_into().ok()?) != 0;
+    Some(incurs_seek_penalty)
+}
+
 fn drive_free_bytes(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -740,40 +846,40 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_persists_across_reopen() {
+    fn round_trip_persists_across_reopen_including_short_zlib_payload() {
         let dir = tempfile::tempdir().unwrap();
         let payload_a: Vec<u8> = (0..4096).map(|i| (i * 13 + 7) as u8).collect();
-        let payload_b: Vec<u8> = (0..8192).map(|i| (i * 29 + 3) as u8).collect();
+        // Simulate a ZLIB-only stream whose inflated output is shorter than dest_size.
+        let payload_short: Vec<u8> = (0..3000).map(|i| (i * 29 + 3) as u8).collect();
         let ka = key(0x1000, payload_a.len() as u32);
-        let kb = key(0x9000, payload_b.len() as u32);
+        let kb = key(0x9000, 8192);
 
         {
             let cache = BcpackCache::open(dir.path(), 1 << 20, false).unwrap();
-            assert!(!cache.contains(&ka));
+            assert!(cache.lookup(&ka).is_none());
             cache.enqueue_write(ka, &payload_a);
-            cache.enqueue_write(kb, &payload_b);
+            cache.enqueue_write(kb, &payload_short);
             let deadline = std::time::Instant::now() + Duration::from_secs(3);
-            while (!cache.contains(&ka) || !cache.contains(&kb))
+            while (cache.lookup(&ka).is_none() || cache.lookup(&kb).is_none())
                 && std::time::Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            assert!(cache.contains(&ka));
-            assert!(cache.contains(&kb));
+            let ea = cache.lookup(&ka).unwrap();
+            let eb = cache.lookup(&kb).unwrap();
 
             let mut out_a = vec![0u8; payload_a.len()];
-            let mut out_b = vec![0u8; payload_b.len()];
-            assert!(cache.try_read(&ka, &mut out_a));
-            assert!(cache.try_read(&kb, &mut out_b));
+            let mut out_b = vec![0xEEu8; 8192];
+            assert_eq!(cache.try_read_entry(&ka, ea, &mut out_a), Some(4096));
+            assert_eq!(cache.try_read_entry(&kb, eb, &mut out_b), Some(3000));
             assert_eq!(out_a, payload_a);
-            assert_eq!(out_b, payload_b);
+            assert_eq!(&out_b[..3000], &payload_short[..]);
             let (hits, written, evictions) = cache.stats();
             assert_eq!(hits, 2);
             assert_eq!(written, 2);
             assert_eq!(evictions, 0);
         }
 
-        // Wait briefly for writer thread shutdown to flush bcpack-v1.idx.
         let idx_path = dir.path().join(IDX_NAME);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
         while !idx_path.exists() && std::time::Instant::now() < deadline {
@@ -781,22 +887,21 @@ mod tests {
         }
         assert!(idx_path.exists(), "index should be saved on close");
 
-        // Reopen from disk and verify hits without re-writing.
         let cache2 = BcpackCache::open(dir.path(), 1 << 20, false).unwrap();
-        assert!(cache2.contains(&ka));
-        assert!(cache2.contains(&kb));
+        let ea = cache2.lookup(&ka).unwrap();
+        let eb = cache2.lookup(&kb).unwrap();
         let mut got_a = vec![0u8; payload_a.len()];
-        let mut got_b = vec![0u8; payload_b.len()];
-        assert!(cache2.try_read(&ka, &mut got_a));
-        assert!(cache2.try_read(&kb, &mut got_b));
+        let mut got_b = vec![0u8; 8192];
+        assert_eq!(cache2.try_read_entry(&ka, ea, &mut got_a), Some(4096));
+        assert_eq!(cache2.try_read_entry(&kb, eb, &mut got_b), Some(3000));
         assert_eq!(got_a, payload_a);
-        assert_eq!(got_b, payload_b);
+        assert_eq!(&got_b[..3000], &payload_short[..]);
     }
 
     #[test]
     fn ring_cap_evicts_oldest_and_never_exceeds_limit() {
         let dir = tempfile::tempdir().unwrap();
-        // Each 4096-byte payload + 48B header aligns to 4160 bytes; a 16 KiB cap holds 3 records.
+        // Each 4096-byte payload + 56B header aligns to 4160 bytes; a 16 KiB cap holds 3 records.
         let cap = 16 * 1024;
         let cache = BcpackCache::open(dir.path(), cap, false).unwrap();
         let payloads: Vec<Vec<u8>> = (0..6u8).map(|i| vec![i.wrapping_add(11); 4096]).collect();
@@ -804,10 +909,10 @@ mod tests {
             let k = key(i as u64 * 0x1000, 4096);
             cache.enqueue_write(k, payload);
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while !cache.contains(&k) && std::time::Instant::now() < deadline {
+            while cache.lookup(&k).is_none() && std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(2));
             }
-            assert!(cache.contains(&k));
+            assert!(cache.lookup(&k).is_some());
         }
 
         let dat_size = std::fs::metadata(dir.path().join(DAT_NAME)).unwrap().len();
@@ -819,11 +924,12 @@ mod tests {
         assert_eq!(written, 6);
         assert!(evictions >= 3, "expected ring evictions, got {evictions}");
 
-        // Latest entries must read back intact; evicted oldest entry must miss cleanly.
-        assert!(!cache.contains(&key(0, 4096)));
+        assert!(cache.lookup(&key(0, 4096)).is_none());
         for i in 3..6usize {
+            let k = key(i as u64 * 0x1000, 4096);
+            let e = cache.lookup(&k).unwrap();
             let mut got = vec![0u8; 4096];
-            assert!(cache.try_read(&key(i as u64 * 0x1000, 4096), &mut got));
+            assert_eq!(cache.try_read_entry(&k, e, &mut got), Some(4096));
             assert_eq!(got, payloads[i]);
         }
     }
@@ -836,11 +942,11 @@ mod tests {
         let data = vec![0xABu8; 1024];
         cache.enqueue_write(k, &data);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while !cache.contains(&k) && std::time::Instant::now() < deadline {
+        while cache.lookup(&k).is_none() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
         }
+        let e = cache.lookup(&k).unwrap();
 
-        // Corrupt magic byte in bcpack-v1.dat.
         let dat = OpenOptions::new()
             .read(true)
             .write(true)
@@ -850,7 +956,7 @@ mod tests {
 
         let mut out = vec![0u8; 1024];
         assert!(
-            !cache.try_read(&k, &mut out),
+            cache.try_read_entry(&k, e, &mut out).is_none(),
             "corrupt record must report miss"
         );
     }

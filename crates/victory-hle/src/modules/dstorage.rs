@@ -1895,7 +1895,7 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out, file).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let cache = (bc != 0 && options & MEMORY_SOURCE == 0)
+    let cache = (options & MEMORY_SOURCE == 0)
         .then(super::bcpack_cache::BcpackCache::global)
         .flatten();
     let cache_key = cache.and_then(|_| {
@@ -1916,13 +1916,13 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
         })
     });
     if let (Some(cache), Some(key)) = (cache, cache_key)
-        && cache.contains(&key)
+        && let Some(entry) = cache.lookup(&key)
     {
-        // SSD cache HIT: skip HDD read, decode semaphore, zlib inflate, and BCPack CPU decode.
+        // SSD cache HIT (ZLIB or BCPack): skip HDD read, decode semaphore, zlib inflate, and BCPack CPU decode.
         let mut cache_missed = false;
         let hit_res = into_destination(request, size, |out| {
-            if cache.try_read(&key, out) {
-                Ok(out.len())
+            if let Some(n) = cache.try_read_entry(&key, entry, out) {
+                Ok(n)
             } else {
                 cache_missed = true;
                 Err(E_PENDING)
@@ -1934,7 +1934,7 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
                 options = format_args!("{options:#x}"),
                 offset = request.offset,
                 size,
-                "dstorage: request served from SSD BCPack cache"
+                "dstorage: request served from SSD stream cache"
             );
             return Ok(());
         }
@@ -1954,19 +1954,22 @@ fn execute(request: &Request, file: Option<&Files>) -> Result<(), HRESULT> {
         DecodedSource::Raw(source)
     };
     let mut cache_enqueued = false;
-    into_destination(request, size, |out| match tables {
-        Some(tables) => {
-            bcpack::decode(bc, &source, out, tables)
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
-            if !cache_enqueued
-                && let (Some(cache), Some(key)) = (cache, cache_key)
-            {
-                cache.enqueue_write(key, out);
-                cache_enqueued = true;
+    into_destination(request, size, |out| {
+        let n = match tables {
+            Some(tables) => {
+                bcpack::decode(bc, &source, out, tables)
+                    .map_err(|e| fail(INVALID_DATA, &e.to_string()))?;
+                out.len()
             }
-            Ok(out.len())
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if !cache_enqueued
+            && let (Some(cache), Some(key)) = (cache, cache_key)
+        {
+            cache.enqueue_write(key, &out[..n]);
+            cache_enqueued = true;
         }
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        Ok(n)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),

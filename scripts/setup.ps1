@@ -284,6 +284,11 @@ if ($configuredCacheDir) {
     $cdInfo = $fixedDrives | Where-Object { $_.Letter -eq $cdLetter } | Select-Object -First 1
     $cdMeta = if ($cdInfo) { "$($cdInfo.Media), $($cdInfo.FreeGB) GB free" } else { 'unknown drive' }
     Write-Host "[OK]   Existing cache_dir kept: $configuredCacheDir ($cdMeta)"
+    if ($cdInfo -and $cdInfo.Media -eq 'HDD') {
+        Write-Host "[WARN] Existing cache_dir is on an HDD (${cdLetter}:). Move VICTORY_CACHE_DIR to an SSD for faster loading (BCPack/ZLIB SSD cache auto-skips HDD targets)." -ForegroundColor Yellow
+    } elseif ($cdInfo -and $cdInfo.FreeGB -lt 18) {
+        Write-Host "[WARN] ${cdLetter}: has $($cdInfo.FreeGB) GB free (recommend ~18-20 GB for shaders + 8 GB SSD cache; cache auto-caps to keep >= 2 GB free)." -ForegroundColor Yellow
+    }
 } elseif ($gameMedia -eq 'SSD' -and $gameDrive) {
     # Game is ALREADY on an SSD -> auto-place shader + BCPack texture cache on that same SSD without prompting!
     $autoCache = if ($gameDrive -eq $sysDrive) {
@@ -416,15 +421,15 @@ if (-not $SkipBuild) {
     }
 }
 
-# 6. Locate any built runtime binary and run `victory.exe probe`
+# 6. Locate the newest built runtime binary and run `victory.exe probe`
 $probeExe = $builtExe
-foreach ($cand in @(
-    (Join-Path $root 'target\release\victory.exe'),
-    (Join-Path $root 'victory.exe'),
-    (Join-Path $root 'victory-rtx-unified.exe'),
-    (Join-Path (Split-Path $root -Parent) 'victory-rtx-unified.exe')
-)) {
-    if (-not $probeExe -and (Test-Path $cand)) { $probeExe = $cand }
+if (-not $probeExe) {
+    $probeExe = @(
+        (Join-Path $root 'target\release\victory.exe'),
+        (Join-Path $root 'victory.exe'),
+        (Join-Path $root 'victory-rtx-unified.exe'),
+        (Join-Path (Split-Path $root -Parent) 'victory-rtx-unified.exe')
+    ) | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1
 }
 
 Write-Host ""

@@ -20,10 +20,9 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
 )
-set "runner=%~dp0target\release\victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory.exe"
-if not exist "%runner%" set "runner=%~dp0victory-rtx-unified.exe"
-if not exist "%runner%" (
+set "runner="
+for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@('%~dp0target\release\victory.exe','%~dp0victory.exe','%~dp0victory-rtx-unified.exe') | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+if not defined runner (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
   echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
   exit /b 2
@@ -43,14 +42,14 @@ if not exist "%runner_dir%D3D12\D3D12Core.dll" (
   exit /b 2
 )
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
-if not defined VICTORY_HAIR set "VICTORY_HAIR=1"
+if not defined VICTORY_HAIR set "VICTORY_HAIR=0"
 
 if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
   for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
-if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=1"
-if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=8192"
+if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=0"
+if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=4096"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT=0.8"
 set "VICTORY_TEXTURE_NO_WAIT=1"
