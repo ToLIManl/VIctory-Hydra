@@ -520,22 +520,68 @@ pub(super) fn bury_lag() -> u64 {
     })
 }
 
+/// Drops retired host objects off the submission/relay thread so D3D12 COM
+/// `Release()` / WDDM unmapping bursts (up to tens of milliseconds during area
+/// transitions) do not stall frame submission. `VICTORY_BURY_ASIDE=0`: drop
+/// synchronously on the caller thread, as before.
+fn bury_aside() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BURY_ASIDE").is_none_or(|v| v != "0"))
+}
+
+fn bury_sender() -> Option<&'static Mutex<std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>>> {
+    static SENDER: OnceLock<Option<Mutex<std::sync::mpsc::SyncSender<Vec<(u64, Retired)>>>>> =
+        OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<(u64, Retired)>>(128);
+            match std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    for batch in rx {
+                        drop(batch);
+                    }
+                }) {
+                Ok(_) => Some(Mutex::new(tx)),
+                Err(err) => {
+                    tracing::warn!("victory-bury thread failed to start ({err}); dropping inline");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     uav_pool::drain_retired_uavs(finished);
+    let sender = bury_aside().then(bury_sender).flatten();
+    let mut batch: Vec<(u64, Retired)> = Vec::new();
     for part in &RETIRED {
-        let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
-            let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
-        };
-        drop(done);
+        let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
+        if n == 0 {
+            continue;
+        }
+        batch.extend(retired.drain(..n));
+    }
+    if batch.is_empty() {
+        return;
+    }
+    if let Some(tx) = sender {
+        let send = tx.lock().unwrap_or_else(|e| e.into_inner()).try_send(batch);
+        if let Err(
+            std::sync::mpsc::TrySendError::Full(batch)
+            | std::sync::mpsc::TrySendError::Disconnected(batch),
+        ) = send
+        {
+            drop(batch);
+        }
+    } else {
+        drop(batch);
     }
 }
 
