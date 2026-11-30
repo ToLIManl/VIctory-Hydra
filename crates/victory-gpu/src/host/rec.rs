@@ -42,6 +42,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync:
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
@@ -50,8 +51,19 @@ pub(crate) struct Rec {
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         use windows::core::Interface;
+        let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
-        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self { list, list6, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+    }
+
+    /// Cached `ID3D12GraphicsCommandList6` (for `DispatchMesh`), flushing any
+    /// held barriers first so ordering matches [`Deref`].
+    #[inline]
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list6.as_ref()
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
