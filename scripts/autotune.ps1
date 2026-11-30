@@ -52,7 +52,7 @@ public static class SeekPenalty {
     }
 }
 switch ($media) {
-    'HDD' { $out['VICTORY_DSTORAGE_WORKERS'] = 2; $out['VICTORY_DSTORAGE_DECODE_WORKERS'] = 2; $out['VICTORY_PIPELINE_LOWEST'] = 1 }
+    'HDD' { $out['VICTORY_DSTORAGE_WORKERS'] = 2; $out['VICTORY_DSTORAGE_DECODE_WORKERS'] = 2; $out['VICTORY_PIPELINE_LOWEST'] = 1; $out['VICTORY_TEXTURE_STAGE_MS'] = 12 }
     'SSD' { $out['VICTORY_DSTORAGE_WORKERS'] = 4; $out['VICTORY_DSTORAGE_DECODE_WORKERS'] = 4; $out['VICTORY_PIPELINE_LOWEST'] = 0 }
     default { $out['VICTORY_DSTORAGE_WORKERS'] = 3; $out['VICTORY_DSTORAGE_DECODE_WORKERS'] = 3; $out['VICTORY_PIPELINE_LOWEST'] = 0 }
 }
@@ -131,7 +131,9 @@ if ($cs -and $cs.TotalPhysicalMemory) {
 }
 if ($ramGb -gt 0 -and $ramGb -le 18) {
     $out['VICTORY_LIBRARY_SAVE_S'] = 600
-    $ramNote = '16 GB RAM detected: lengthening pipeline library save interval to 600s (set a 32+ GB pagefile on SSD if textures stall).'
+    $out['VICTORY_WINDOW_KB'] = 1024
+    $out['VICTORY_WINDOW_TAILS'] = 1
+    $ramNote = '16 GB RAM detected: 1024 KB upload windows + tails and 600s library saves enabled to trim host RAM (set a 32+ GB pagefile on SSD if textures stall).'
     $note = if ($note) { "$note $ramNote" } else { $ramNote }
 }
 

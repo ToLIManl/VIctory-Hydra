@@ -3948,6 +3948,12 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
     if len != 0 {
+        crate::shadow::gpu_readonly_freed(at, len);
+    } else if crate::shadow::has_gpu_readonly_from(at) {
+        let end = allocation_end(at, at);
+        crate::shadow::gpu_readonly_freed(at, end.saturating_sub(at));
+    }
+    if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     } else if VIEWS.any(at / BLOCK, at / BLOCK + 1) {
         forget_views(at / BLOCK, allocation_end(at, at).div_ceil(BLOCK).max(at / BLOCK + 1));
