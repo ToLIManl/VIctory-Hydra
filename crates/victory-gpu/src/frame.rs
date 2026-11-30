@@ -221,6 +221,11 @@ pub(crate) extern "system" fn wait(
     }
     // A frame begun on a time-out takes no tick: its flip still does.
     if origin && (hr == S_OK || flags & TOKEN_ON_TIMEOUT != 0) {
+        // Low-latency waitable swap chain (`VICTORY_MAX_FRAME_LATENCY`): wait
+        // once per presented frame before handing the title its next frame
+        // token so input sampling aligns to actual display availability.
+        #[cfg(windows)]
+        crate::host::wait_for_frame_latency();
         // Tokens count frames (consecutive), not ticks.
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         crate::streamline::reflex_sleep(frame);
