@@ -2203,6 +2203,61 @@ struct Workers {
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
+    /// Active [`Hot`] submission guards (`VICTORY_PASSES_HOT`).
+    hot: std::sync::atomic::AtomicUsize,
+    /// Microseconds since process start when work or [`hot`] was last seen.
+    busy_at: AtomicU64,
+}
+
+fn now_us() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64
+}
+
+/// `VICTORY_PASSES_HOT=<us>` (default `0`): wakes [`wide`] helpers at submission start
+/// so wakeup overlaps planning. Clamped to `<= 50 us` on `<= 12` logical CPUs to avoid
+/// spin oversubscription on 6C/12T processors.
+pub(crate) fn passes_hot_us() -> u64 {
+    static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *US.get_or_init(|| {
+        let raw = std::env::var("VICTORY_PASSES_HOT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
+        if logical <= 12 { raw.min(50) } else { raw.min(2000) }
+    })
+}
+
+pub(crate) struct Hot(bool);
+
+/// Wakes [`wide`] helpers when submission preparing starts (`VICTORY_PASSES_HOT`).
+pub(crate) fn hot() -> Hot {
+    if passes_hot_us() == 0 {
+        return Hot(false);
+    }
+    let workers = workers();
+    workers.busy_at.store(now_us(), Ordering::Relaxed);
+    if workers.hot.fetch_add(1, Ordering::AcqRel) == 0 {
+        let _jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.more.notify_all();
+    }
+    Hot(true)
+}
+
+impl Drop for Hot {
+    fn drop(&mut self) {
+        if self.0 {
+            workers().hot.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn stay_awake(workers: &Workers) -> bool {
+    let most = passes_hot_us();
+    most != 0
+        && workers.hot.load(Ordering::Acquire) > 0
+        && now_us().saturating_sub(workers.busy_at.load(Ordering::Relaxed)) < most
 }
 
 /// Waits awake until `there` says so, `VICTORY_WIDE_SPIN` microseconds at
@@ -2234,6 +2289,8 @@ fn workers() -> &'static Workers {
         jobs: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
         there: std::sync::atomic::AtomicUsize::new(0),
+        hot: std::sync::atomic::AtomicUsize::new(0),
+        busy_at: AtomicU64::new(0),
     });
     STARTED.call_once(|| {
         for i in 0..wide_threads() {
@@ -2253,11 +2310,19 @@ fn workers() -> &'static Workers {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
+                            if stay_awake(workers) {
+                                drop(jobs);
+                                std::thread::yield_now();
+                                jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
+                    workers.busy_at.store(now_us(), Ordering::Relaxed);
                     let _working = crate::timeline::span("a job for another thread");
                     job();
+                    workers.busy_at.store(now_us(), Ordering::Relaxed);
                 }
             });
         }
