@@ -68,6 +68,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Whether the console RDNA2 shader container declares Wave64 execution.
+    #[cfg(windows)]
+    pub(crate) native_wave64: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -161,6 +164,24 @@ fn hair_strands(container: &[u8]) -> bool {
         })
 }
 
+#[cfg(windows)]
+fn container_wave64(bytes: &[u8]) -> bool {
+    let Ok(c) = victory_shader::Container::parse(bytes) else {
+        return false;
+    };
+    if let Some(part) = c.part(victory_shader::FourCC(*b"ACCC")) {
+        return victory_shader::native::fspx_program(part.data)
+            .ok()
+            .is_some_and(|p| p.wave64);
+    }
+    if let Some(part) = c.part(victory_shader::FourCC(*b"DXIL")) {
+        return victory_shader::native_programs(part.data)
+            .ok()
+            .is_some_and(|progs| progs.iter().any(|p| p.wave64));
+    }
+    false
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
@@ -179,6 +200,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 hair: hair_strands(bytes) || idle_without_rays(bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                native_wave64: container_wave64(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })

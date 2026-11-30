@@ -266,8 +266,9 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 /// Recordings begun, for [`Front::bound`] (`VICTORY_THIN_BAKE>=2`).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
-/// Lists of ours nobody uses, closed (capped to bound peak allocator retention).
-const BACKS_MAX: usize = 64;
+/// Lists of ours nobody uses, closed (backing wrappers hold `host: None` once
+/// detached, so caching up to 256 keeps zero D3D12 allocators pinned).
+const BACKS_MAX: usize = 256;
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated,
@@ -436,9 +437,18 @@ impl Drop for Recording {
                 backs.push(inner.back);
             } else {
                 drop(backs);
-                // SAFETY: `inner.back` was allocated via `Box::into_raw(super::boxed(...))`,
+                // SAFETY: `inner.back` was allocated via `Box::into_raw(super::boxed_empty(...))`,
                 // is closed, and is owned exclusively by this dropped `Recording`.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                // Any unsubmitted host list still attached (e.g. an abandoned recording)
+                // is recycled back to `IDLE` instead of destroying its D3D12 allocators.
+                let mut boxed = unsafe { Box::from_raw(inner.back as *mut List) };
+                for part in boxed.earlier.drain(..) {
+                    super::recycle_unused(part.host);
+                }
+                if let Some(host) = boxed.host.take() {
+                    super::recycle_unused(host);
+                }
+                drop(boxed);
             }
         }
     }
@@ -460,7 +470,8 @@ fn back_list(_kind: u32) -> This {
     std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast()
 }
 
-/// A list of ours, closed.
+/// A list of ours, ready for the recording's initial `RESET` (which acquires
+/// an already-reset pooled host list lazily).
 #[cfg(not(test))]
 fn back_list(kind: u32) -> This {
     if let Some(back) = held(&BACKS).pop() {
@@ -468,9 +479,7 @@ fn back_list(kind: u32) -> This {
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }
-    let list: This = Box::into_raw(super::boxed(kind, std::ptr::null(), false)).cast_const().cast();
-    super::close(list);
-    list
+    Box::into_raw(super::boxed_empty(kind)).cast_const().cast()
 }
 
 fn start() {
@@ -760,8 +769,28 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    let action = super::classify_barrier_groups(count, groups);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    super::note_enhanced_stats(action.stats, action.is_noop());
+    if action.is_noop() {
+        return;
+    }
+    let mut words = [0u64; 17];
+    let len = if action.global_uav {
+        words[0] = 1;
+        1
+    } else {
+        words[0] = (action.scoped_len as u64) << 1;
+        for (i, &r) in action.scoped_textures[..action.scoped_len].iter().enumerate() {
+            words[1 + i] = r as u64;
+        }
+        1 + action.scoped_len
+    };
+    front(this).put(BARRIER_GROUPS, &words[..len]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -1145,7 +1174,19 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                let mut action = super::EnhancedAction::empty();
+                if n & 1 != 0 {
+                    action.global_uav = true;
+                } else {
+                    let scoped = ((n >> 1) & 0x1f).min(16).min(w.len().saturating_sub(1));
+                    action.scoped_len = scoped;
+                    for (i, &ptr) in w[1..1 + scoped].iter().enumerate() {
+                        action.scoped_textures[i] = ptr as This;
+                    }
+                }
+                super::apply_enhanced_action(list, &action);
+            }
             CLEAR_RTV => {
                 super::clear_rtv(
                     list,
