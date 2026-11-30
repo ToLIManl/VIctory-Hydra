@@ -6,9 +6,11 @@ setlocal EnableExtensions DisableDelayedExpansion
 :: or define VICTORY_* in your shell before running this script.
 
 if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
+set "VICTORY_ROOT=%~dp0"
+if not defined VICTORY_CONFIG if exist "%~dp0victory.toml" set "VICTORY_CONFIG=%~dp0victory.toml"
 
 if not defined VICTORY_GAME_DIR (
-  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; foreach($f in @('%~dp0victory.toml','%~dp0victory.example.toml')){ if(Test-Path $f){ foreach($l in Get-Content $f){ if($l -match '^\s*game_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $v=$Matches[1].Trim(); if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"
+  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; $c=if($env:VICTORY_CONFIG){$env:VICTORY_CONFIG}else{Join-Path $env:VICTORY_ROOT 'victory.toml'}; foreach($f in @($c,(Join-Path $env:VICTORY_ROOT 'victory.example.toml'))){ if(Test-Path -LiteralPath $f -PathType Leaf){ foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*game_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $v=$Matches[1].Trim(); if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"
 )
 if not defined VICTORY_GAME_DIR (
   if exist "%~dp0..\Game\game_scarlett_master.exe" (
@@ -60,8 +62,8 @@ if not "%VICTORY_AUTOTUNE%"=="0" if exist "%~dp0scripts\autotune.ps1" (
   for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\autotune.ps1" "%VICTORY_GAME_DIR%"`) do if not defined %%A set "%%A=%%B"
 )
 
-if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
-  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+if not defined VICTORY_CACHE_DIR if defined VICTORY_CONFIG if exist "%VICTORY_CONFIG%" (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content -LiteralPath $env:VICTORY_CONFIG -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"

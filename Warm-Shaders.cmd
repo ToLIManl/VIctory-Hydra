@@ -6,8 +6,9 @@ setlocal EnableExtensions DisableDelayedExpansion
 
 if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
 set "VICTORY_ROOT=%~dp0"
-if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
-  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "$f=Join-Path $env:VICTORY_ROOT 'victory.toml'; foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+if not defined VICTORY_CONFIG if exist "%~dp0victory.toml" set "VICTORY_CONFIG=%~dp0victory.toml"
+if not defined VICTORY_CACHE_DIR if defined VICTORY_CONFIG if exist "%VICTORY_CONFIG%" (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "$f=$env:VICTORY_CONFIG; foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_PIPELINE_WORKERS (
