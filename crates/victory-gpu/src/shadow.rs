@@ -398,6 +398,8 @@ struct Card {
     patch: Mutex<Patch>,
     /// Whether something was put into `dirty` since it was last taken.
     touched: std::sync::atomic::AtomicBool,
+    /// Whether something was put into `patch` since [`card_patches`] last took it.
+    patched: std::sync::atomic::AtomicBool,
     /// The copy itself, set when it joins [`CARDED`]: what it puts on
     /// [`TOUCHED`] when `touched` goes up.
     me: std::sync::OnceLock<std::sync::Weak<Shadow>>,
@@ -635,6 +637,21 @@ static TOUCHED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 /// A copy that does not know itself changed (none in the game: the copies of
 /// tests): [`card_dirty`] looks at every copy once.
 static TOUCHED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The copies in the card's memory that took masked patches since
+/// [`card_patches`] last drained them: each once (its `patched` going up puts
+/// it here). Leaf lock: locked inside a copy's `patch` and inside [`CARDED`],
+/// never held across any other lock.
+static PATCHED_CARDS: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+
+/// Lock-free count of entries waiting in [`PATCHED_CARDS`]; updated only while
+/// holding [`PATCHED_CARDS`], letting [`card_patches`] return in O(1) without
+/// locking any mutex when no copy was patched.
+static PATCHED_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A copy that does not know itself took a masked patch (only in unit tests
+/// before [`card_joins`]): [`card_patches`] falls back to scanning [`CARDED`] once.
+static PATCHED_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether [`card_dirty`] takes the changed copies from [`TOUCHED`]
 /// (`VICTORY_CARD_TOUCHED=1`; off by default) instead of looking at every
@@ -1316,24 +1333,30 @@ pub(crate) fn patched_word(old: u32, w: PatchWord) -> u32 {
 /// ([`folded`]), and the byte runs they set, joined. With [`relay`] the runs
 /// are noted as sent, as the changed ranges are.
 pub(crate) fn card_patches(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<PatchWord>, Vec<(usize, usize)>)> {
+    card_patches_from(sent_as, true)
+}
+
+/// [`card_patches`], from [`PATCHED_CARDS`] if `listed`.
+fn card_patches_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<PatchWord>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
     if masked_patch_mode() == 0 {
         return out;
     }
-    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if listed && !PATCHED_ALL.load(Ordering::Acquire) && PATCHED_PENDING.load(Ordering::Acquire) == 0 {
+        return out;
+    }
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    for weak in carded.iter() {
-        let Some(shadow) = weak.upgrade() else {
-            continue;
-        };
+    let lean = patch_lean_now();
+    let mut take = |shadow: Arc<Shadow>| {
         let Some(c) = shadow.card.as_ref() else {
-            continue;
+            return;
         };
         let (taken, ranges) = {
             let _dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let mut patch = c.patch.lock().unwrap_or_else(|e| e.into_inner());
+            c.patched.store(false, Ordering::Release);
             if patch.words.is_empty() {
-                continue;
+                return;
             }
             let taken = std::mem::take(&mut *patch);
             let ranges = joined(taken.ranges);
@@ -1346,8 +1369,35 @@ pub(crate) fn card_patches(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<PatchWord>, Ve
         };
         // The runs are only hashed again (`Host::card_before`): lean, one
         // span per piece ([`piece_spans`]), the same pieces.
-        let runs = if patch_lean_now() { piece_spans(shadow.start as usize, &ranges) } else { ranges };
-        out.push((shadow.clone(), folded(taken), runs));
+        let runs = if lean { piece_spans(shadow.start as usize, &ranges) } else { ranges };
+        out.push((shadow, folded(taken), runs));
+    };
+    if listed && !PATCHED_ALL.load(Ordering::Acquire) {
+        let list = {
+            let mut pending = PATCHED_CARDS.lock().unwrap_or_else(|e| e.into_inner());
+            PATCHED_PENDING.store(0, Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        for shadow in list.into_iter().filter_map(|w| w.upgrade()) {
+            take(shadow);
+        }
+        if out.len() > 1 {
+            out.sort_by_key(|(shadow, _, _)| shadow.start);
+        }
+        return out;
+    }
+    let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    if listed {
+        PATCHED_ALL.store(false, Ordering::Release);
+        let mut pending = PATCHED_CARDS.lock().unwrap_or_else(|e| e.into_inner());
+        pending.clear();
+        PATCHED_PENDING.store(0, Ordering::Release);
+    }
+    for weak in carded.iter() {
+        let Some(shadow) = weak.upgrade() else {
+            continue;
+        };
+        take(shadow);
     }
     out
 }
@@ -5199,6 +5249,18 @@ impl Shadow {
         let mut patch = card.patch.lock().unwrap_or_else(|e| e.into_inner());
         patch.words.extend(words);
         patch.ranges.extend(runs.iter().map(|&(r, m)| (at + r, at + r + m)));
+        // (Under the lock: `card_patches` either drains this patch now or
+        // sees `me` on `PATCHED_CARDS` / `PATCHED_ALL` on the next call.)
+        if !card.patched.swap(true, Ordering::AcqRel) {
+            match card.me.get() {
+                Some(me) => {
+                    let mut list = PATCHED_CARDS.lock().unwrap_or_else(|e| e.into_inner());
+                    list.push(me.clone());
+                    PATCHED_PENDING.store(list.len(), Ordering::Release);
+                }
+                None => PATCHED_ALL.store(true, Ordering::Release),
+            }
+        }
     }
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
@@ -5579,6 +5641,63 @@ mod touched_tests {
         copies[1].resend(16, 24);
         assert_eq!(of(&mine, true), [(1, vec![(16, 24)])]);
     }
+
+    #[test]
+    #[ignore = "takes patches in every copy of the process, and its copies have no buffers: a process of its own"]
+    fn the_list_of_patched_copies_gives_what_the_look_at_every_copy_gives() {
+        let mut bytes = vec![0u8; 3 * 0x2_0000];
+        let copies: Vec<Arc<Shadow>> = (0..3)
+            .map(|i| {
+                // SAFETY: inside `bytes`, which outlives the copies' use here.
+                let data = unsafe { bytes.as_mut_ptr().add(i * 0x2_0000) };
+                let shadow = Shadow::unbacked(0x7800_0000_0000 + (i as u64) * 0x2_0000, data, 0x2_0000, true);
+                card_joins(&shadow);
+                shadow
+            })
+            .collect();
+        let mine: Vec<&Arc<Shadow>> = copies.iter().collect();
+        let patches_of = |listed: bool| -> Vec<(usize, Vec<PatchWord>, Vec<(usize, usize)>)> {
+            card_patches_from(0, listed)
+                .into_iter()
+                .filter_map(|(s, w, r)| mine.iter().position(|m| Arc::ptr_eq(m, &s)).map(|i| (i, w, r)))
+                .collect()
+        };
+        // Fast path when nothing patched.
+        assert!(patches_of(true).is_empty());
+        assert!(patches_of(false).is_empty());
+        // One copy patched twice: folded once, then empty.
+        let page1 = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        copies[1].card_patched(0x100, &page1, &[(0, 4)]);
+        copies[1].card_patched(0x100, &page1, &[(4, 4)]);
+        let got = patches_of(true);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 1);
+        assert_eq!(got[0].1.len(), 2);
+        assert_eq!(got[0].2, vec![(0x100, 0x108)]);
+        assert!(patches_of(true).is_empty(), "drained once");
+        // Two copies, higher address patched first: returned sorted by address.
+        copies[2].card_patched(0x20, &page1, &[(0, 2)]);
+        copies[0].card_patched(0x40, &page1, &[(2, 2)]);
+        let got = patches_of(true);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), vec![0, 2]);
+        assert!(patches_of(true).is_empty());
+        // Full scan followed by listed scan neither loses nor duplicates patches.
+        copies[0].card_patched(0x80, &page1, &[(0, 4)]);
+        assert_eq!(patches_of(false).len(), 1);
+        assert!(patches_of(true).is_empty());
+        copies[0].card_patched(0x84, &page1, &[(4, 4)]);
+        assert_eq!(patches_of(true).len(), 1);
+        // Unjoined stray copy sets PATCHED_ALL once, scans CARDED, then restores O(1) list.
+        let stray = Shadow::unbacked(0x7800_1000_0000, bytes.as_mut_ptr(), 0x1000, true);
+        stray.card_patched(0, &page1, &[(0, 4)]);
+        copies[2].card_patched(0x10, &page1, &[(0, 4)]);
+        assert!(PATCHED_ALL.load(Ordering::Acquire));
+        let got = patches_of(true);
+        assert_eq!(got.iter().map(|x| x.0).collect::<Vec<_>>(), vec![2]);
+        assert!(!PATCHED_ALL.load(Ordering::Acquire));
+        copies[1].card_patched(0x18, &page1, &[(0, 4)]);
+        assert_eq!(patches_of(true).iter().map(|x| x.0).collect::<Vec<_>>(), vec![1]);
+    }
 }
 
 /// For tests: copies with no host buffer behind them.
@@ -5598,6 +5717,7 @@ impl Shadow {
                 sent: Mutex::default(),
                 patch: Mutex::default(),
                 touched: Default::default(),
+                patched: Default::default(),
                 me: Default::default(),
                 size: len.next_multiple_of(PIECE as u64),
             });
@@ -5762,6 +5882,7 @@ mod land_tests {
             sent: Mutex::default(),
             patch: Mutex::default(),
             touched: Default::default(),
+            patched: Default::default(),
             me: Default::default(),
             size: len as u64,
         });
@@ -6241,6 +6362,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     sent: Mutex::default(),
                     patch: Mutex::default(),
                     touched: Default::default(),
+                    patched: Default::default(),
                     me: Default::default(),
                     size,
                 };
@@ -6471,6 +6593,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         sent: Mutex::default(),
         patch: Mutex::default(),
         touched: Default::default(),
+        patched: Default::default(),
         me: Default::default(),
         size: len,
     });
@@ -6564,6 +6687,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 sent: Mutex::default(),
                 patch: Mutex::default(),
                 touched: Default::default(),
+                patched: Default::default(),
                 me: Default::default(),
                 size: len,
             };

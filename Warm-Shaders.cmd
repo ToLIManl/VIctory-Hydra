@@ -7,6 +7,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
 set "VICTORY_ROOT=%~dp0"
 if defined VICTORY_CONFIG set "VICTORY_CONFIG=%VICTORY_CONFIG:"=%"
+if not defined VICTORY_CONFIG if exist "%~dp0victory.toml" set "VICTORY_CONFIG=%~dp0victory.toml"
 if defined VICTORY_CONFIG if not exist "%VICTORY_CONFIG%" (
   echo ERROR: VICTORY_CONFIG points at "%VICTORY_CONFIG%", which does not exist. 1>&2
   if "%~1"=="" pause

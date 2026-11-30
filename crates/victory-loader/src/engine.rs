@@ -34,6 +34,10 @@ use crate::patch::{Change, Patched, Site};
 /// Shadow map resolution override requested via `VICTORY_LOW_SHADOWS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowPreset {
+    /// Custom micro-low (`512` px, `512x2048` 4-cascade atlas): 4x fewer shadow pixels for 8 GB GPUs.
+    Micro512,
+    /// Custom micro-low (`768` px, `768x3072` 4-cascade atlas): 1.78x fewer shadow pixels than 1024.
+    Micro768,
     /// Tier 1 (`1280` px, `1280x5120` 4-cascade atlas): exact PS5 `low_shadows=1`.
     Low1280,
     /// Engine fallback (`1024` px, `1024x4096` 4-cascade atlas): smallest native size.
@@ -48,6 +52,8 @@ impl ShadowPreset {
     pub fn parse(spec: &str) -> Option<Self> {
         match spec.trim().to_ascii_lowercase().as_str() {
             "" | "0" | "off" | "stock" => None,
+            "512" | "micro" => Some(Self::Micro512),
+            "768" => Some(Self::Micro768),
             "1" | "low" | "1280" => Some(Self::Low1280),
             "2" | "ultra" | "ultralow" | "1024" => Some(Self::UltraLow1024),
             "med" | "medium" | "1536" => Some(Self::Med1536),
@@ -58,6 +64,8 @@ impl ShadowPreset {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Micro512 => "512px (8 GB micro-low)",
+            Self::Micro768 => "768px (8 GB low)",
             Self::Low1280 => "1280px (tier 1)",
             Self::UltraLow1024 => "1024px (ultra-low)",
             Self::Med1536 => "1536px (tier 0)",
@@ -225,6 +233,119 @@ pub fn asked_tess_low() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
 }
 
+/// Reads `VICTORY_RING_INIT_GUARD` (`1`/`on`/`true` = guards `sub_144FD1B20`'s Frame-0 call to
+/// `sub_140122190` until RAGE 9's ring #1 base & state globals are initialized by `sub_140CC8170`,
+/// eliminating the intermittent `+0x31f50` `__debugbreak()` startup race under fast NVMe loads).
+pub fn asked_ring_init_guard() -> bool {
+    std::env::var("VICTORY_RING_INIT_GUARD")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
+}
+
+/// Reads `VICTORY_SHADOW_DIST` (`0`/`min`/`low`/`off` = forces minimum extended shadow
+/// distance `[rsi+0x1c4]` and shrinks all 4 shadow cascade distances `[rsi+0xbc]`).
+pub fn asked_min_shadow_dist() -> bool {
+    std::env::var("VICTORY_SHADOW_DIST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "min" | "low" | "off"))
+}
+
+/// Reads `VICTORY_FOLIAGE_TIER` (`0`/`low`/`off` = forces `[rsi+0x180] = 0` into
+/// `sub_145EB78D0`, lowering secondary foliage/tree distance float table tier).
+pub fn asked_low_foliage_tier() -> bool {
+    std::env::var("VICTORY_FOLIAGE_TIER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off"))
+}
+
+/// Reads `VICTORY_ITER_TIER` (`0`/`low`/`off` = forces `[rsi+0x60]=0, [rsi+0xd0]=0` into
+/// `sub_1459D8FC0`, cutting iteration-count tier from 100-120 to 40 and 8-10 to 6).
+pub fn asked_low_iter_tier() -> bool {
+    std::env::var("VICTORY_ITER_TIER")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off"))
+}
+
+/// Parses `VICTORY_STREAM_POOL_MB` (`1536..=3968` MiB, rounded to 16 MiB; stock Series S = `3977` MiB).
+pub fn parse_stream_pool_mb(spec: &str) -> Option<u32> {
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" {
+        return None;
+    }
+    let mb = s.parse::<u32>().ok()?;
+    if !(1536..=3968).contains(&mb) {
+        return None;
+    }
+    Some(mb & !15)
+}
+
+/// Reads `VICTORY_STREAM_POOL_MB` (Series S physical streaming pool budget in MiB, `1536..=3968`).
+pub fn asked_stream_pool_mb() -> Option<u32> {
+    let spec = std::env::var("VICTORY_STREAM_POOL_MB").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("stock") {
+        return None;
+    }
+    let val = parse_stream_pool_mb(trimmed);
+    if val.is_none() {
+        eprintln!("VIctory: VICTORY_STREAM_POOL_MB={spec}: expected 0/stock or MiB 1536..=3968");
+    }
+    val
+}
+
+/// Parses `VICTORY_WORLD_DIST_SCALE` (`0.20..1.0`, stock = `1.0`; scales all 3 squared world LOD distances).
+pub fn parse_world_dist_scale(spec: &str) -> Option<f32> {
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" || s == "1" || s == "1.0" {
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite() && (0.20..1.0).contains(v))
+}
+
+/// Reads `VICTORY_WORLD_DIST_SCALE` (`0.20..1.0`, scales `sub_144FD0680` LOD0/LOD1/LOD2 squared distances).
+pub fn asked_world_dist_scale() -> Option<f32> {
+    let spec = std::env::var("VICTORY_WORLD_DIST_SCALE").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed == "1" || trimmed == "1.0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("stock") {
+        return None;
+    }
+    let val = parse_world_dist_scale(trimmed);
+    if val.is_none() {
+        eprintln!("VIctory: VICTORY_WORLD_DIST_SCALE={spec}: expected 0/1/stock or float 0.20..1.0");
+    }
+    val
+}
+
+/// Parses `VICTORY_SHADOW_CASCADES` (`1..=3`, stock = `4`).
+pub fn parse_shadow_cascades(spec: &str) -> Option<u32> {
+    let s = spec.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" || s == "4" {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|&v| (1..=3).contains(&v))
+}
+
+/// Reads `VICTORY_SHADOW_CASCADES` (`1..=3`, caps active shadow cascades vs stock `4`).
+pub fn asked_shadow_cascades() -> Option<u32> {
+    let spec = std::env::var("VICTORY_SHADOW_CASCADES").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed == "4" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("stock") {
+        return None;
+    }
+    let val = parse_shadow_cascades(trimmed);
+    if val.is_none() {
+        eprintln!("VIctory: VICTORY_SHADOW_CASCADES={spec}: expected 0/4/stock or 1..=3");
+    }
+    val
+}
+
+/// Reads `VICTORY_RT_POOL_LOW` (`1`/`on`/`low` = forces native BVH/RT pool tier `0` in `sub_1456F6CC0`).
+pub fn asked_rt_pool_low() -> bool {
+    std::env::var("VICTORY_RT_POOL_LOW")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
+}
+
 /// Verified image RVA of the `u32[4]` shadow map resolution table
 /// `[1536, 1280, 2048, 4096]` in `game_scarlett_master.exe` `1.0.2.1`.
 pub const SHADOW_TABLE_RVA: usize = 0x63deff8;
@@ -297,6 +418,16 @@ pub const VOLUMETRIC_RES: Site = Site {
 pub fn shadow_res_code(preset: ShadowPreset) -> Vec<u8> {
     let mut code = SHADOW_RES.bytes.to_vec();
     match preset {
+        ShadowPreset::Micro512 => {
+            // mov esi, 0x200 (512) at bytes 7..12; mov edx, 1; jmp +0x0b at bytes 12..19
+            code[7..12].copy_from_slice(&[0xbe, 0x00, 0x02, 0x00, 0x00]);
+            code[12..19].copy_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]);
+        }
+        ShadowPreset::Micro768 => {
+            // mov esi, 0x300 (768) at bytes 7..12; mov edx, 1; jmp +0x0b at bytes 12..19
+            code[7..12].copy_from_slice(&[0xbe, 0x00, 0x03, 0x00, 0x00]);
+            code[12..19].copy_from_slice(&[0xba, 0x01, 0x00, 0x00, 0x00, 0xeb, 0x0b]);
+        }
         ShadowPreset::Med1536 => {
             code[12..19].copy_from_slice(&[0xba, 0x00, 0x00, 0x00, 0x00, 0x89, 0xd0]);
         }
@@ -452,6 +583,226 @@ pub const TESS_DEEPSURF_CALL: Site = Site {
         0xe8, 0xb7, 0x42, 0x3c, 0x00, // call +0x2607a00
     ],
 };
+
+/// Verified image RVAs for RAGE 9's GPU constant ring #1 (initialized by `sub_140CC8170`):
+/// - `RING_BASE1_RVA` (`+0x77ae318`): `qword_1477AE310[1]` base pointer.
+/// - `RING_STATE1_RVA` (`+0x77ae348`): `ymmword_1477AE340[1]` `(limit<<32)|offset` state (`0` -> `+0x31f50` trap).
+/// - `RING_GUARD_TARGET_RVA` (`+0x122190`): `sub_140122190` called from `sub_144FD1B20`.
+pub const RING_BASE1_RVA: usize = 0x77ae318;
+pub const RING_STATE1_RVA: usize = 0x77ae348;
+pub const RING_GUARD_TARGET_RVA: usize = 0x122190;
+
+/// `+0x4fd1c2b`..`+0x4fd1c3e` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_144FD1B20` render-thread call `if (qword_149AAE570) sub_140122190(qword_149AAE570, 1)`.
+pub const RING_INIT_GUARD_CALL: Site = Site {
+    at: 0x4fd1c2b,
+    what: "Frame-0 ring-init guard call site",
+    bytes: &[
+        0x48, 0x8b, 0x0d, 0x3e, 0xc9, 0xad, 0x04, // mov rcx, [+0x9aae570]
+        0x48, 0x85, 0xc9, // test rcx, rcx
+        0x74, 0x07, // jz +7
+        0xb2, 0x01, // mov dl, 1
+        0xe8, 0x52, 0x05, 0x15, 0xfb, // call +0x122190
+    ],
+};
+
+/// `+0x5f40970`..`+0x5f4098a` (`game_scarlett_master.exe` `1.0.2.1`): 26 bytes of
+/// 16-byte-aligned `0xCC` executable slack padding at the end of `.text`
+/// (`vsize=0x5f3f966`, `rsize=0x5f3fa00`).
+pub const RING_INIT_GUARD_CAVE: Site = Site {
+    at: 0x5f40970,
+    what: "Frame-0 ring-init guard .text cave",
+    bytes: &[0xcc; 26],
+};
+
+/// `+0x5ad09fd`..`+0x5ad0a05` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `ShadowSettingsApply` loading extended shadow distance `[rsi+0x1c4]` into `xmm0`.
+pub const SHADOW_DIST_EXT: Site = Site {
+    at: 0x5ad09fd,
+    what: "extended shadow distance override",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xc4, 0x01, 0x00, 0x00],
+};
+
+/// `+0x5ad0a66`..`+0x5ad0a6e` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `ShadowSettingsApply` loading 4-cascade shadow distance scale `[rsi+0xbc]` into `xmm0`.
+pub const SHADOW_DIST_CASCADES: Site = Site {
+    at: 0x5ad0a66,
+    what: "4-cascade shadow distance override",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xbc, 0x00, 0x00, 0x00],
+};
+
+/// `+0x224370a`..`+0x2243715` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `[rsi+0x180]` before `call +0x5eb78d0`.
+pub const FOLIAGE_LOD_TIER: Site = Site {
+    at: 0x224370a,
+    what: "foliage distance tier override",
+    bytes: &[
+        0x8b, 0x8e, 0x80, 0x01, 0x00, 0x00, // mov ecx, [rsi+0x180]
+        0xe8, 0xbb, 0x41, 0xc7, 0x03, // call +0x5eb78d0
+    ],
+};
+
+/// `+0x2243767`..`+0x2243775` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `CSettingsManager::ApplySettings` loading `[rsi+0x60]` & `[rsi+0xd0]` before `call +0x59d8fc0`.
+pub const SUBSYSTEM_ITER_TIER: Site = Site {
+    at: 0x2243767,
+    what: "subsystem iteration-count tier override",
+    bytes: &[
+        0x8b, 0x4e, 0x60, // mov ecx, [rsi+0x60]
+        0x8b, 0x96, 0xd0, 0x00, 0x00, 0x00, // mov edx, [rsi+0xd0]
+        0xe8, 0x4b, 0x58, 0x79, 0x03, // call +0x59d8fc0
+    ],
+};
+
+/// Verified image RVA of `ymmword_147453E20 + 4` (`[LOD0, LOD1, LOD2, cat1]` float table).
+pub const WORLD_LOD_TABLE_RVA: usize = 0x7453e24;
+
+/// Verified image RVA of `dword_1484DCE38` (active shadow cascade count, stock `4`).
+pub const SHADOW_CASCADE_COUNT_GLOBAL_RVA: usize = 0x84dce38;
+
+/// `+0x24796d3`..`+0x24796e6` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_142479690` setting Series S `qword_149C3E060` (main 64 KiB physical streaming pool, stock `0xF8900000` = 3977 MiB).
+pub const STREAM_POOL_BUDGET_SS: Site = Site {
+    at: 0x24796d3,
+    what: "Series S physical streaming pool budget",
+    bytes: &[
+        0x41, 0xb9, 0x00, 0x00, 0x90, 0xf8, // mov r9d, 0F8900000h (3977 MiB)
+        0x48, 0x0f, 0x45, 0xd0, // cmovnz rdx, rax
+        0xb8, 0x00, 0x00, 0x40, 0x06, // mov eax, 6400000h (100 MiB)
+        0x4d, 0x0f, 0x45, 0xd9, // cmovnz r11, r9
+    ],
+};
+
+/// `+0x4fd06cb`..`+0x4fd070c` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_144FD0680` writing the 3 squared world LOD threshold distances (`LOD0`, `LOD1`, `LOD2`) into `[rdi]->[0..12]`.
+pub const WORLD_LOD_DIST_SCALE: Site = Site {
+    at: 0x4fd06cb,
+    what: "master squared world LOD distance multiplier",
+    bytes: &[
+        0xc5, 0xfa, 0x10, 0x0d, 0x51, 0x37, 0x48, 0x02, // vmovss xmm1, [+0x7453e24]
+        0x48, 0x8b, 0x07, // mov rax, [rdi]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc8, // vmulss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x08, // vmovss [rax], xmm1
+        0xc5, 0xfa, 0x10, 0x0d, 0x3e, 0x37, 0x48, 0x02, // vmovss xmm1, [+0x7453e28]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc8, // vmulss xmm1, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x48, 0x04, // vmovss [rax+4], xmm1
+        0xc5, 0xfa, 0x10, 0x0d, 0x2d, 0x37, 0x48, 0x02, // vmovss xmm1, [+0x7453e2c]
+        0xc5, 0xf2, 0x59, 0xc9, // vmulss xmm1, xmm1, xmm1
+        0xc5, 0xf2, 0x59, 0xc0, // vmulss xmm0, xmm1, xmm0
+        0xc5, 0xfa, 0x11, 0x40, 0x08, // vmovss [rax+8], xmm0
+    ],
+};
+
+/// `+0x5705b63`..`+0x5705b6d` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_145705920` initializing active shadow cascade count `dword_1484DCE38 = 4`.
+pub const SHADOW_CASCADE_COUNT: Site = Site {
+    at: 0x5705b63,
+    what: "active shadow cascade count",
+    bytes: &[
+        0xc7, 0x05, 0xcb, 0x72, 0xdd, 0x02, 0x04, 0x00, 0x00, 0x00, // mov dword ptr [+0x84dce38], 4
+    ],
+};
+
+/// `+0x56f6cce`..`+0x56f6cdd` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_1456F6CC0` forwarding `CSettingsManager[+0xA8]` (BVH/RT pool tier) to `sub_140BFB0B0 -> sub_14325E740`.
+pub const RT_BVH_POOL_TIER: Site = Site {
+    at: 0x56f6cce,
+    what: "BVH/RT pool quality tier override",
+    bytes: &[
+        0x8b, 0x88, 0xa8, 0x00, 0x00, 0x00, // mov ecx, [rax+0xA8]
+        0x48, 0x83, 0xc4, 0x28, // add rsp, 28h
+        0xe9, 0xd3, 0x43, 0x50, 0xfb, // jmp +0xbfb0b0
+    ],
+};
+
+/// Replacement bytes for [`RING_INIT_GUARD_CAVE`] (`26` bytes):
+/// skips `sub_140122190` on Frame 0 while `qword_1477AE318 == 0 || qword_1477AE348 == 0`,
+/// otherwise tail-calls directly into `sub_140122190` with zero register or stack overhead.
+pub fn ring_init_guard_cave_code() -> Vec<u8> {
+    let c = RING_INIT_GUARD_CAVE.at as i64;
+    let base1_disp = (RING_BASE1_RVA as i64 - (c + 8)) as i32;
+    let state1_disp = (RING_STATE1_RVA as i64 - (c + 18)) as i32;
+    let target_rel = (RING_GUARD_TARGET_RVA as i64 - (c + 25)) as i32;
+    ring_init_guard_cave_code_with_disps(base1_disp, state1_disp, target_rel)
+}
+
+fn ring_init_guard_cave_code_with_disps(base1_disp: i32, state1_disp: i32, target_rel: i32) -> Vec<u8> {
+    let mut code = Vec::with_capacity(26);
+    code.extend_from_slice(&[0x48, 0x83, 0x3d]); // cmp qword ptr [rip+disp], 0  [0..8]
+    code.extend_from_slice(&base1_disp.to_le_bytes());
+    code.push(0x00);
+    code.extend_from_slice(&[0x74, 0x0f]); // je +15 (to ret at [25])             [8..10]
+    code.extend_from_slice(&[0x48, 0x83, 0x3d]); // cmp qword ptr [rip+disp], 0  [10..18]
+    code.extend_from_slice(&state1_disp.to_le_bytes());
+    code.push(0x00);
+    code.extend_from_slice(&[0x74, 0x05]); // je +5  (to ret at [25])             [18..20]
+    code.push(0xe9); // jmp rel32 (tail-call sub_140122190)                       [20..25]
+    code.extend_from_slice(&target_rel.to_le_bytes());
+    code.push(0xc3); // ret                                                       [25]
+    code
+}
+
+/// Replacement bytes for [`RING_INIT_GUARD_CALL`] (`19` bytes): retargets `call +0x122190`
+/// to [`RING_INIT_GUARD_CAVE`].
+pub fn ring_init_guard_call_code() -> Vec<u8> {
+    let mut code = RING_INIT_GUARD_CALL.bytes.to_vec();
+    let rel = (RING_INIT_GUARD_CAVE.at as i64 - (RING_INIT_GUARD_CALL.at + 19) as i64) as i32;
+    code[15..19].copy_from_slice(&rel.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`STREAM_POOL_BUDGET_SS`]: sets `r9d = mb << 20` (16 MiB-aligned).
+pub fn stream_pool_budget_ss_code(mb: u32) -> Vec<u8> {
+    let bytes = (mb & !15) << 20;
+    let mut code = STREAM_POOL_BUDGET_SS.bytes.to_vec();
+    code[2..6].copy_from_slice(&bytes.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`WORLD_LOD_DIST_SCALE`] (`65` bytes, AVX1 vectorized):
+/// scales `xmm0` by `scale^2`, then computes `[rax+0..12] = [LOD0, LOD1, LOD2]^2 * xmm0`
+/// using one `vmovups` from [`WORLD_LOD_TABLE_RVA`] (`+0x7453e24`), preserving `rax = [rdi]`.
+pub fn world_lod_dist_scale_code(scale: f32) -> Vec<u8> {
+    world_lod_dist_scale_code_with_disp(
+        scale,
+        (WORLD_LOD_TABLE_RVA as i64 - (WORLD_LOD_DIST_SCALE.at + 26) as i64) as i32,
+    )
+}
+
+fn world_lod_dist_scale_code_with_disp(scale: f32, table_disp: i32) -> Vec<u8> {
+    let scale_sq = scale * scale;
+    let mut code = Vec::with_capacity(WORLD_LOD_DIST_SCALE.bytes.len());
+    code.push(0xb8); // mov eax, imm32 (scale^2)                     [0..5]
+    code.extend_from_slice(&scale_sq.to_bits().to_le_bytes());
+    code.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc8]); // vmovd xmm1, eax [5..9]
+    code.extend_from_slice(&[0xc5, 0xfa, 0x59, 0xc1]); // vmulss xmm0, xmm0, xmm1 [9..13]
+    code.extend_from_slice(&[0xc5, 0xf8, 0xc6, 0xc0, 0x00]); // vshufps xmm0, xmm0, xmm0, 0 [13..18]
+    code.extend_from_slice(&[0xc5, 0xf8, 0x10, 0x0d]); // vmovups xmm1, [rip+disp] [18..26]
+    code.extend_from_slice(&table_disp.to_le_bytes());
+    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc9]); // vmulps xmm1, xmm1, xmm1 [26..30]
+    code.extend_from_slice(&[0xc5, 0xf0, 0x59, 0xc8]); // vmulps xmm1, xmm1, xmm0 [30..34]
+    code.extend_from_slice(&[0x48, 0x8b, 0x07]); // mov rax, [rdi]                [34..37]
+    code.extend_from_slice(&[0xc5, 0xf8, 0x13, 0x08]); // vmovlps [rax], xmm1     [37..41]
+    code.extend_from_slice(&[0xc4, 0xe3, 0x79, 0x17, 0x48, 0x08, 0x02]); // vextractps [rax+8], xmm1, 2 [41..48]
+    code.resize(WORLD_LOD_DIST_SCALE.bytes.len(), 0x90); // 17x nop -> 65B
+    code
+}
+
+/// Replacement bytes for [`SHADOW_CASCADE_COUNT`]: writes `count` (`1..=3`) instead of `4`.
+pub fn shadow_cascade_count_code(count: u32) -> Vec<u8> {
+    let mut code = SHADOW_CASCADE_COUNT.bytes.to_vec();
+    code[6..10].copy_from_slice(&count.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`RT_BVH_POOL_TIER`]: replaces `mov ecx, [rax+0xA8]` with `xor ecx, ecx; 4x nop`.
+pub fn rt_bvh_pool_low_code() -> Vec<u8> {
+    let mut code = RT_BVH_POOL_TIER.bytes.to_vec();
+    code[0..6].copy_from_slice(&[0x31, 0xc9, 0x90, 0x90, 0x90, 0x90]);
+    code
+}
 
 /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
 /// so `eax` remains `0`, fixing resolution to `128` and mip count to `7`.
@@ -720,6 +1071,108 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         record_status("VICTORY_ENGINE_STATUS_TESS_LOW", done);
         println!("engine         {} (low) at title+{:#x}: {done:?}", TESS_DEEPSURF_CALL.what, TESS_DEEPSURF_CALL.at);
     }
+
+    if asked_ring_init_guard() {
+        let changes = [
+            Change {
+                site: &RING_INIT_GUARD_CAVE,
+                code: ring_init_guard_cave_code(),
+            },
+            Change {
+                site: &RING_INIT_GUARD_CALL,
+                code: ring_init_guard_call_code(),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_RING_INIT_GUARD", done);
+        println!(
+            "engine         Frame-0 ring-init race guard at title+{:#x} -> cave+{:#x}: {done:?}",
+            RING_INIT_GUARD_CALL.at, RING_INIT_GUARD_CAVE.at
+        );
+    }
+
+    if asked_min_shadow_dist() {
+        let zero_xmm0 = vec![0xc5, 0xf8, 0x57, 0xc0, 0x90, 0x90, 0x90, 0x90]; // vxorps xmm0, xmm0, xmm0; 4x nop
+        let changes = [
+            Change { site: &SHADOW_DIST_EXT, code: zero_xmm0.clone() },
+            Change { site: &SHADOW_DIST_CASCADES, code: zero_xmm0 },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_SHADOW_DIST", done);
+        println!("engine         shadow extended+4-cascade distance (min) at title+{:#x}: {done:?}", SHADOW_DIST_EXT.at);
+    }
+
+    if asked_low_foliage_tier() {
+        let changes = [Change {
+            site: &FOLIAGE_LOD_TIER,
+            code: replace_ecx_imm(&FOLIAGE_LOD_TIER, 0),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_FOLIAGE_TIER", done);
+        println!("engine         {} (0/low) at title+{:#x}: {done:?}", FOLIAGE_LOD_TIER.what, FOLIAGE_LOD_TIER.at);
+    }
+
+    if asked_low_iter_tier() {
+        let mut code = SUBSYSTEM_ITER_TIER.bytes.to_vec();
+        code[0..9].copy_from_slice(&[0x31, 0xc9, 0x31, 0xd2, 0x90, 0x90, 0x90, 0x90, 0x90]); // xor ecx,ecx; xor edx,edx; 5x nop
+        let changes = [Change { site: &SUBSYSTEM_ITER_TIER, code }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_ITER_TIER", done);
+        println!("engine         {} (0/low) at title+{:#x}: {done:?}", SUBSYSTEM_ITER_TIER.what, SUBSYSTEM_ITER_TIER.at);
+    }
+
+    if let Some(mb) = asked_stream_pool_mb() {
+        let changes = [Change {
+            site: &STREAM_POOL_BUDGET_SS,
+            code: stream_pool_budget_ss_code(mb),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_STREAM_POOL_MB", done);
+        println!("engine         {} ({mb} MiB) at title+{:#x}: {done:?}", STREAM_POOL_BUDGET_SS.what, STREAM_POOL_BUDGET_SS.at);
+    }
+
+    if let Some(scale) = asked_world_dist_scale() {
+        let changes = [Change {
+            site: &WORLD_LOD_DIST_SCALE,
+            code: world_lod_dist_scale_code(scale),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_WORLD_DIST_SCALE", done);
+        println!(
+            "engine         {} ({scale:.2}x dist / {:.2}x area) at title+{:#x}: {done:?}",
+            WORLD_LOD_DIST_SCALE.what,
+            scale * scale,
+            WORLD_LOD_DIST_SCALE.at
+        );
+    }
+
+    if let Some(cascades) = asked_shadow_cascades() {
+        let changes = [Change {
+            site: &SHADOW_CASCADE_COUNT,
+            code: shadow_cascade_count_code(cascades),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_SHADOW_CASCADES", done);
+        println!("engine         {} ({cascades} vs stock 4) at title+{:#x}: {done:?}", SHADOW_CASCADE_COUNT.what, SHADOW_CASCADE_COUNT.at);
+    }
+
+    if asked_rt_pool_low() {
+        let changes = [Change {
+            site: &RT_BVH_POOL_TIER,
+            code: rt_bvh_pool_low_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_RT_POOL_LOW", done);
+        println!("engine         {} (tier 0) at title+{:#x}: {done:?}", RT_BVH_POOL_TIER.what, RT_BVH_POOL_TIER.at);
+    }
 }
 
 #[cfg(test)]
@@ -841,8 +1294,9 @@ mod tests {
                 let s = sec_base + i * 40;
                 let vs = u32::from_le_bytes(pe[s + 8..s + 12].try_into().unwrap()) as usize;
                 let va = u32::from_le_bytes(pe[s + 12..s + 16].try_into().unwrap()) as usize;
+                let rs = u32::from_le_bytes(pe[s + 16..s + 20].try_into().unwrap()) as usize;
                 let raw = u32::from_le_bytes(pe[s + 20..s + 24].try_into().unwrap()) as usize;
-                if rva >= va && rva < va + vs {
+                if rva >= va && rva < va + vs.max(rs) && (rva - va) < rs {
                     return raw + (rva - va);
                 }
             }
@@ -863,6 +1317,16 @@ mod tests {
             &TREE_QUAL_2_CALL,
             &SHADOW_ALPHA_PARTICLE,
             &TESS_DEEPSURF_CALL,
+            &RING_INIT_GUARD_CALL,
+            &RING_INIT_GUARD_CAVE,
+            &SHADOW_DIST_EXT,
+            &SHADOW_DIST_CASCADES,
+            &FOLIAGE_LOD_TIER,
+            &SUBSYSTEM_ITER_TIER,
+            &STREAM_POOL_BUDGET_SS,
+            &WORLD_LOD_DIST_SCALE,
+            &SHADOW_CASCADE_COUNT,
+            &RT_BVH_POOL_TIER,
         ] {
             let off = rva_to_off(site.at);
             assert_eq!(
@@ -881,5 +1345,154 @@ mod tests {
             u32::from_le_bytes(pe[tbl_off + 12..tbl_off + 16].try_into().unwrap()),
         ];
         assert_eq!(tiers, [1536, 1280, 2048, 4096]);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn ring_init_guard_geometry_and_live_x64_exec() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        assert_eq!(RING_INIT_GUARD_CALL.bytes.len(), 19);
+        assert_eq!(RING_INIT_GUARD_CAVE.bytes.len(), 26);
+        assert_eq!(rip_target(&RING_INIT_GUARD_CALL, 19), RING_GUARD_TARGET_RVA);
+
+        let call_code = ring_init_guard_call_code();
+        assert_eq!(call_code.len(), 19);
+        let call_rel = i32::from_le_bytes(call_code[15..19].try_into().unwrap());
+        assert_eq!((RING_INIT_GUARD_CALL.at + 19) as i64 + i64::from(call_rel), RING_INIT_GUARD_CAVE.at as i64);
+
+        let cave_code = ring_init_guard_cave_code();
+        assert_eq!(cave_code.len(), 26);
+        let d1 = i32::from_le_bytes(cave_code[3..7].try_into().unwrap());
+        let d2 = i32::from_le_bytes(cave_code[13..17].try_into().unwrap());
+        let jr = i32::from_le_bytes(cave_code[21..25].try_into().unwrap());
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 8) as i64 + i64::from(d1), RING_BASE1_RVA as i64);
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 18) as i64 + i64::from(d2), RING_STATE1_RVA as i64);
+        assert_eq!((RING_INIT_GUARD_CAVE.at + 25) as i64 + i64::from(jr), RING_GUARD_TARGET_RVA as i64);
+
+        // Live-execute the exact 26-byte guard stub on this CPU against mock globals & target.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let stub_off: usize = 0x00;
+            let target_off: usize = 0x40;
+            let base1_off: usize = 0x100;
+            let state1_off: usize = 0x108;
+
+            // Mock target at +0x40: `mov rax, rcx; add rax, rdx; ret` (proves rcx & dl preserved).
+            let target_bytes: [u8; 7] = [0x48, 0x89, 0xc8, 0x48, 0x01, 0xd0, 0xc3];
+            std::ptr::copy_nonoverlapping(target_bytes.as_ptr(), mem.add(target_off), target_bytes.len());
+
+            let stub = ring_init_guard_cave_code_with_disps(
+                (base1_off as i64 - (stub_off + 8) as i64) as i32,
+                (state1_off as i64 - (stub_off + 18) as i64) as i32,
+                (target_off as i64 - (stub_off + 25) as i64) as i32,
+            );
+            std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(stub_off), stub.len());
+
+            // Wrapper at +0x80: `xor eax, eax; call stub; ret` so skip returns 0 and call returns rcx+rdx.
+            let wrap_off: usize = 0x80;
+            let call_stub_rel = (stub_off as i64 - (wrap_off + 7) as i64) as i32;
+            let mut wrap = vec![0x31, 0xc0, 0xe8]; // xor eax, eax; call rel32
+            wrap.extend_from_slice(&call_stub_rel.to_le_bytes());
+            wrap.push(0xc3); // ret
+            std::ptr::copy_nonoverlapping(wrap.as_ptr(), mem.add(wrap_off), wrap.len());
+
+            let f: extern "system" fn(u64, u64) -> u64 = std::mem::transmute(mem.add(wrap_off));
+            let base1 = mem.add(base1_off).cast::<u64>();
+            let state1 = mem.add(state1_off).cast::<u64>();
+
+            *base1 = 0;
+            *state1 = 0;
+            assert_eq!(f(0x1000, 1), 0, "must skip when both ring globals are 0");
+            *base1 = 0;
+            *state1 = 0x0040_0000_0000_0000;
+            assert_eq!(f(0x1000, 1), 0, "must skip when base1 is 0");
+            *base1 = 0x3500_0000;
+            *state1 = 0;
+            assert_eq!(f(0x1000, 1), 0, "must skip when state1 is 0");
+            *base1 = 0x3500_0000;
+            *state1 = 0x0040_0000_0000_0000;
+            assert_eq!(f(0x1000, 1), 0x1001, "must tail-call target with rcx & rdx intact once initialized");
+
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn pool_lod_cascade_sites_geometry_and_live_avx_exec() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        assert_eq!(ShadowPreset::parse("512"), Some(ShadowPreset::Micro512));
+        assert_eq!(ShadowPreset::parse("768"), Some(ShadowPreset::Micro768));
+        assert_eq!(parse_stream_pool_mb("2560"), Some(2560));
+        assert_eq!(parse_stream_pool_mb("2570"), Some(2560));
+        assert_eq!(parse_stream_pool_mb("512"), None);
+        assert_eq!(parse_world_dist_scale("0.60"), Some(0.60));
+        assert_eq!(parse_world_dist_scale("1.0"), None);
+        assert_eq!(parse_shadow_cascades("2"), Some(2));
+        assert_eq!(parse_shadow_cascades("4"), None);
+
+        assert_eq!(STREAM_POOL_BUDGET_SS.bytes.len(), 19);
+        assert_eq!(stream_pool_budget_ss_code(2560).len(), 19);
+        assert_eq!(
+            u32::from_le_bytes(stream_pool_budget_ss_code(2560)[2..6].try_into().unwrap()),
+            2560u32 << 20
+        );
+
+        assert_eq!(SHADOW_CASCADE_COUNT.bytes.len(), 10);
+        let sc_disp = i32::from_le_bytes(SHADOW_CASCADE_COUNT.bytes[2..6].try_into().unwrap());
+        assert_eq!((SHADOW_CASCADE_COUNT.at + 10) as i64 + i64::from(sc_disp), SHADOW_CASCADE_COUNT_GLOBAL_RVA as i64);
+        assert_eq!(shadow_cascade_count_code(2)[6..10], 2u32.to_le_bytes());
+
+        assert_eq!(RT_BVH_POOL_TIER.bytes.len(), 15);
+        assert_eq!(rt_bvh_pool_low_code().len(), 15);
+
+        assert_eq!(WORLD_LOD_DIST_SCALE.bytes.len(), 65);
+        assert_eq!(rip_target(&WORLD_LOD_DIST_SCALE, 8), WORLD_LOD_TABLE_RVA);
+        assert_eq!(rip_target(&WORLD_LOD_DIST_SCALE, 31), WORLD_LOD_TABLE_RVA + 4);
+        assert_eq!(rip_target(&WORLD_LOD_DIST_SCALE, 52), WORLD_LOD_TABLE_RVA + 8);
+
+        let real_code = world_lod_dist_scale_code(0.60);
+        assert_eq!(real_code.len(), 65);
+        let disp = i32::from_le_bytes(real_code[22..26].try_into().unwrap());
+        assert_eq!((WORLD_LOD_DIST_SCALE.at + 26) as i64 + i64::from(disp), WORLD_LOD_TABLE_RVA as i64);
+
+        // Execute the exact AVX1 replacement stub on this CPU against mock LOD floats.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let table_off: usize = 0x100;
+            let lod_table: [f32; 4] = [0.5, 1.25, 2.5, 99.0];
+            std::ptr::copy_nonoverlapping(lod_table.as_ptr().cast::<u8>(), mem.add(table_off), 16);
+
+            let mut fn_bytes: Vec<u8> = vec![
+                0x57, // push rdi
+                0x48, 0x89, 0xd7, // mov rdi, rdx
+            ];
+            let stub_start = fn_bytes.len();
+            let rel_disp = (table_off as i64 - (stub_start + 26) as i64) as i32;
+            fn_bytes.extend_from_slice(&world_lod_dist_scale_code_with_disp(0.60, rel_disp));
+            fn_bytes.extend_from_slice(&[0x5f, 0xc3]); // pop rdi; ret
+
+            std::ptr::copy_nonoverlapping(fn_bytes.as_ptr(), mem, fn_bytes.len());
+            let f: extern "system" fn(f32, *mut *mut f32) -> *mut f32 = std::mem::transmute(mem);
+
+            let mut out = [0.0f32; 4];
+            let mut out_ptr = out.as_mut_ptr();
+            let ret = f(1000.0, &mut out_ptr);
+            assert_eq!(ret, out.as_mut_ptr());
+            let expected = [0.5f32 * 0.5 * 360.0, 1.25 * 1.25 * 360.0, 2.5 * 2.5 * 360.0];
+            for i in 0..3 {
+                assert!((out[i] - expected[i]).abs() < 1e-3, "lane {i}: got {}, want {}", out[i], expected[i]);
+            }
+            assert_eq!(out[3], 0.0, "must not clobber past [rax+8]");
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
     }
 }
