@@ -165,6 +165,16 @@ const ITEMS: &[Item] = &[
         live: false,
     },
     Item {
+        var: "VICTORY_REFLEX",
+        label: "NVIDIA REFLEX",
+        values: &[
+            ("boost", "ON + BOOST"),
+            ("on", "ON (LOW LATENCY)"),
+            ("off", "OFF"),
+        ],
+        live: false,
+    },
+    Item {
         var: "VICTORY_MENU_FPS",
         label: "FRAME RATE CAP",
         values: &[
@@ -412,6 +422,7 @@ fn live(item: &Item) -> bool {
     item.live
         || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
         || (item.var == "VICTORY_DLSS_PRESET" && crate::streamline::dlss_live())
+        || (item.var == "VICTORY_REFLEX" && crate::streamline::reflex_live())
 }
 
 fn fps_line_on() -> &'static AtomicBool {
@@ -1293,6 +1304,7 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
         "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
         "VICTORY_AMBIENT_REFLECT" => crate::ambient::set_reflect_live(value),
         "VICTORY_DLSS_PRESET" => crate::streamline::set_dlss_preset_live(value),
+        "VICTORY_REFLEX" => crate::streamline::set_reflex_live(value),
         "VICTORY_MENU_FRAMEGEN" => {
             crate::streamline::set_framegen(value.parse().unwrap_or(0));
         }

@@ -89,6 +89,45 @@ pub struct Asked {
     /// FidelityFX upscales, made for the Series S sizes only: FSR 3 frame
     /// generation, which needs that upscaling, runs on Series X with DLSS only.
     pub series_s: bool,
+    /// `VICTORY_REFLEX=off|on|boost`: NVIDIA Reflex low-latency mode, decoupled
+    /// from DLSS Frame Generation so it runs alongside DLSS + FSR 3 FG on RTX 20/30+.
+    pub reflex: ReflexMode,
+}
+
+/// NVIDIA Reflex low-latency mode (`VICTORY_REFLEX`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReflexMode {
+    #[default]
+    Off,
+    On,
+    Boost,
+}
+
+impl ReflexMode {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" | "no" => Some(Self::Off),
+            "1" | "on" | "low" | "low-latency" => Some(Self::On),
+            "2" | "boost" | "on+boost" | "on-boost" => Some(Self::Boost),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On => "on",
+            Self::Boost => "boost",
+        }
+    }
+
+    fn abi_mode(self) -> u32 {
+        match self {
+            Self::Off => abi::REFLEX_OFF,
+            Self::On => abi::REFLEX_LOW_LATENCY,
+            Self::Boost => abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+        }
+    }
 }
 
 impl Asked {
@@ -99,6 +138,11 @@ impl Asked {
         let dlss = on("VICTORY_DLSS");
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
+        let reflex = match var("VICTORY_REFLEX").filter(|v| !v.trim().is_empty()) {
+            Some(name) => ReflexMode::from_name(&name)
+                .ok_or_else(|| format!("VICTORY_REFLEX={name}: not one of off, on, boost"))?,
+            None => ReflexMode::Off,
+        };
         let mode = match var("VICTORY_DLSS_MODE").filter(|v| !v.trim().is_empty()) {
             Some(name) => Mode::from_name(&name).ok_or_else(|| {
                 format!("VICTORY_DLSS_MODE={name}: not one of dlaa, quality, balanced, performance, ultraperformance")
@@ -145,16 +189,17 @@ impl Asked {
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
             series_s: var("VICTORY_MENU_CONSOLE").is_some_and(|c| c.trim() == "series-s"),
+            reflex,
         })
     }
 
     pub fn any(&self) -> bool {
-        self.dlss || self.framegen
+        self.dlss || self.framegen || self.reflex != ReflexMode::Off
     }
 }
 
 /// What [`init`] made available: the upscaling (the title's renderer may be
-/// patched to the FidelityFX path for it) and frame generation.
+/// patched to the FidelityFX path for it), frame generation, and NVIDIA Reflex.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Available {
     pub dlss: bool,
@@ -162,6 +207,8 @@ pub struct Available {
     /// AMD's DLLs for FSR 3 frame generation are in (it runs if DLSS Frame
     /// Generation does not).
     pub fsr_framegen: bool,
+    /// NVIDIA Reflex (`sl.reflex.dll`) is loaded and supported on this GPU.
+    pub reflex: bool,
 }
 
 /// One upscaling the title asked for: a FidelityFX `ffxDispatch` of an
@@ -252,6 +299,7 @@ struct Plan {
     asked: Asked,
     dlss: bool,
     framegen: bool,
+    reflex: bool,
 }
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
@@ -264,18 +312,102 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_sleep: Option<abi::SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
 static FUNCTIONS: OnceLock<Functions> = OnceLock::new();
 static DLSS_READY: AtomicBool = AtomicBool::new(false);
 static FG_READY: AtomicBool = AtomicBool::new(false);
+static REFLEX_READY: AtomicBool = AtomicBool::new(false);
+static REFLEX_MODE: AtomicU32 = AtomicU32::new(abi::REFLEX_OFF);
+static REFLEX_SLEEP_OK: AtomicBool = AtomicBool::new(true);
 /// Live-updatable DLSS model preset (`u32::MAX` = use `plan.asked.preset`).
 static LIVE_PRESET: AtomicU32 = AtomicU32::new(u32::MAX);
 
 /// Whether DLSS Super Resolution is currently running and can change preset live.
 pub fn dlss_live() -> bool {
     DLSS_READY.load(Acquire)
+}
+
+/// Whether NVIDIA Reflex is initialized on this GPU and can switch mode live from F1.
+pub fn reflex_live() -> bool {
+    REFLEX_READY.load(Acquire)
+}
+
+fn apply_reflex_options(reflex_set_options: abi::SlReflexSetOptions, mode: u32) -> i32 {
+    let options = abi::ReflexOptions {
+        base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
+        mode,
+        frame_limit_us: 0,
+        use_markers_to_optimize: false,
+        virtual_key: 0,
+        id_thread: 0,
+    };
+    // SAFETY: filled ReflexOptions structure.
+    unsafe { reflex_set_options(&options) }
+}
+
+/// Updates the NVIDIA Reflex mode live (`off` / `on` / `boost`) from the F1 menu.
+pub(crate) fn set_reflex_live(name: &str) {
+    if !REFLEX_READY.load(Acquire) {
+        return;
+    }
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
+        return;
+    };
+    let mut parsed = ReflexMode::from_name(name).unwrap_or(ReflexMode::Off);
+    // DLSS Frame Generation requires Reflex to stay at least On while active.
+    if parsed == ReflexMode::Off && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
+        tracing::warn!("NVIDIA Reflex: keeping Low Latency On because DLSS Frame Generation requires Reflex");
+        parsed = ReflexMode::On;
+    }
+    let mode = parsed.abi_mode();
+    let _guard = calls();
+    let code = apply_reflex_options(set_options, mode);
+    if code == 0 {
+        REFLEX_MODE.store(mode, Release);
+        if mode != abi::REFLEX_OFF {
+            REFLEX_SLEEP_OK.store(true, Relaxed);
+        }
+    }
+    tracing::info!(
+        mode = parsed.name(),
+        code,
+        result = abi::result_name(code),
+        "NVIDIA Reflex: updated live from F1 menu"
+    );
+}
+
+/// Calls `slReflexSleep` at the start of a new title frame when Reflex is active.
+/// If `slReflexSleep` returns an error (e.g. when Streamline does not own the swap chain),
+/// logs once and disables further sleep calls while keeping `slReflexSetOptions` (Boost) active.
+pub(crate) fn reflex_sleep(frame: u64) {
+    if !REFLEX_READY.load(Acquire)
+        || REFLEX_MODE.load(Relaxed) == abi::REFLEX_OFF
+        || !REFLEX_SLEEP_OK.load(Relaxed)
+    {
+        return;
+    }
+    let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
+        return;
+    };
+    let Some(token) = frame_token(sl, frame as u32) else {
+        return;
+    };
+    // SAFETY: valid Streamline frame token for this frame.
+    let code = unsafe { sleep(token) };
+    if code == 0 {
+        once!(info, "Streamline: slReflexSleep active");
+    } else {
+        REFLEX_SLEEP_OK.store(false, Relaxed);
+        once!(
+            warn,
+            code,
+            result = abi::result_name(code),
+            "Streamline: slReflexSleep returned error; disabling sleep calls (Reflex options/Boost stay active)"
+        );
+    }
 }
 
 /// Updates the DLSS model preset live from the F1 menu on the next upscale.
@@ -541,7 +673,11 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         features.push(abi::FEATURE_DLSS);
     }
     if framegen_asked {
-        features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
+        features.push(abi::FEATURE_DLSS_G);
+    }
+    let reflex_asked = asked.reflex != ReflexMode::Off || asked.dlss || framegen_asked;
+    if reflex_asked {
+        features.extend([abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -587,21 +723,24 @@ fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String>
         if code == 0 { Ok(()) } else { Err(format!("{} ({code})", abi::result_name(code))) }
     };
     let dlss = asked.dlss && report("DLSS Super Resolution", abi::FEATURE_DLSS, supported(abi::FEATURE_DLSS), sl);
+    let reflex = reflex_asked && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
     let framegen = framegen_asked
         && report("DLSS Frame Generation", abi::FEATURE_DLSS_G, supported(abi::FEATURE_DLSS_G), sl)
-        && report("Reflex", abi::FEATURE_REFLEX, supported(abi::FEATURE_REFLEX), sl);
+        && reflex;
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
         adapter = adapter.as_ref().map_or("?", |a| a.0.as_str()),
         dlss,
         framegen,
+        reflex,
+        reflex_mode = asked.reflex.name(),
         mode = asked.mode.name(),
         preset = asked.preset,
         "Streamline loaded (manual hooking, no downloads)"
     );
-    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen });
-    Ok(Available { dlss, framegen, fsr_framegen: false })
+    let _ = PLAN.set(Plan { asked: asked.clone(), dlss, framegen, reflex });
+    Ok(Available { dlss, framegen, fsr_framegen: false, reflex })
 }
 
 /// Logs whether a feature is supported, with its requirements; whether it is.
@@ -814,32 +953,42 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
         log_version(sl, abi::FEATURE_DLSS, "DLSS Super Resolution");
         DLSS_READY.store(ready, Release);
     }
+    if plan.reflex || plan.framegen {
+        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", abi::SlReflexSleep);
+        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        log_version(sl, abi::FEATURE_REFLEX, "Reflex");
+        if let Some(reflex_set_options) = functions.reflex_set_options {
+            let initial_mode = if plan.framegen && plan.asked.reflex == ReflexMode::Off {
+                abi::REFLEX_LOW_LATENCY
+            } else {
+                plan.asked.reflex.abi_mode()
+            };
+            let code = apply_reflex_options(reflex_set_options, initial_mode);
+            if code == 0 {
+                REFLEX_MODE.store(initial_mode, Release);
+                REFLEX_READY.store(true, Release);
+            }
+            tracing::info!(
+                mode = plan.asked.reflex.name(),
+                abi_mode = initial_mode,
+                has_sleep = functions.reflex_sleep.is_some(),
+                code,
+                result = abi::result_name(code),
+                "Streamline: NVIDIA Reflex initialized"
+            );
+        }
+    }
     let mut queue = None;
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
-        functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
-        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
-        log_version(sl, abi::FEATURE_REFLEX, "Reflex");
         let have = functions.dlssg_set_options.is_some()
             && functions.dlssg_get_state.is_some()
             && functions.reflex_set_options.is_some()
             && functions.pcl_set_marker.is_some();
         if have {
-            if let Some(reflex) = functions.reflex_set_options {
-                let options = abi::ReflexOptions {
-                    base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
-                    mode: abi::REFLEX_LOW_LATENCY,
-                    frame_limit_us: 0,
-                    use_markers_to_optimize: false,
-                    virtual_key: 0,
-                    id_thread: 0,
-                };
-                // SAFETY: filled options.
-                let code = unsafe { reflex(&options) };
-                tracing::info!(code, result = abi::result_name(code), "Streamline: Reflex low latency on (needed by frame generation)");
-            }
             queue = proxied_queue(sl, device);
         }
         FG_READY.store(have && queue.is_some(), Release);
@@ -1958,9 +2107,10 @@ fn shut_down() -> Option<String> {
     let (sl, host) = (SL.get()?, crate::host::host()?);
     resizing();
     host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_READY, &DLSS_READY, &REFLEX_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
+    REFLEX_MODE.store(abi::REFLEX_OFF, Release);
     *lock(&SUBMITTED) = None;
     lock(&HUD_SUBMITTED).clear();
     // SAFETY: initialised; nothing of it is in use or called from here on.
@@ -2227,5 +2377,26 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod reflex_tests {
+    use super::*;
+
+    #[test]
+    fn reflex_mode_parsing() {
+        assert_eq!(ReflexMode::from_name("off"), Some(ReflexMode::Off));
+        assert_eq!(ReflexMode::from_name("0"), Some(ReflexMode::Off));
+        assert_eq!(ReflexMode::from_name("on"), Some(ReflexMode::On));
+        assert_eq!(ReflexMode::from_name("1"), Some(ReflexMode::On));
+        assert_eq!(ReflexMode::from_name("low-latency"), Some(ReflexMode::On));
+        assert_eq!(ReflexMode::from_name("boost"), Some(ReflexMode::Boost));
+        assert_eq!(ReflexMode::from_name("ON+BOOST"), Some(ReflexMode::Boost));
+        assert_eq!(ReflexMode::from_name("2"), Some(ReflexMode::Boost));
+        assert_eq!(ReflexMode::from_name("invalid"), None);
+        assert_eq!(ReflexMode::Off.abi_mode(), abi::REFLEX_OFF);
+        assert_eq!(ReflexMode::On.abi_mode(), abi::REFLEX_LOW_LATENCY);
+        assert_eq!(ReflexMode::Boost.abi_mode(), abi::REFLEX_LOW_LATENCY_WITH_BOOST);
     }
 }

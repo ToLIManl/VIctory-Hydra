@@ -300,10 +300,17 @@ pub fn run(
     }
     if asked.any() || asked.fsr_framegen {
         println!(
-            "upscaling      DLSS {}, DLSS FG {}, FSR 3 FG {} (mode: {} scale {:.3})",
+            "upscaling      DLSS {}, DLSS FG {}, FSR 3 FG {}, Reflex {} (mode: {} scale {:.3})",
             if available.dlss { "on" } else if asked.dlss { "asked, not available" } else { "off" },
             if available.framegen { "on" } else if asked.framegen { "asked, not available" } else { "off" },
             if available.fsr_framegen { "on" } else if asked.fsr_framegen { "asked, not available" } else { "off" },
+            if available.reflex {
+                asked.reflex.name()
+            } else if asked.reflex != victory_hle::streamline::ReflexMode::Off {
+                "asked, not available"
+            } else {
+                "off"
+            },
             asked.mode.name(),
             asked.mode.scale(),
         );
