@@ -199,6 +199,20 @@ impl Notes {
         out
     }
 
+    /// Whether any page in `[first, last)` has a write newer than `since`
+    /// without allocating a `Vec` of page records.
+    fn any_since(&self, first: usize, last: usize, since: u64) -> bool {
+        match pieces(first, last) {
+            Some(pieces) => pieces.into_iter().any(|(from, to)| {
+                let s = self.read(shard_of(from));
+                s.written.range(from..to).any(|(_, &w)| w > since)
+            }),
+            None => (0..SHARDS).any(|shard| {
+                self.read(shard).written.range(first..last).any(|(_, &w)| w > since)
+            }),
+        }
+    }
+
     /// The parts `shards` (a bit each), held until dropped: for writing
     /// (`write`) or reading. Taken in order: whoever waits for a part holds
     /// only lower ones, so no two holders wait for each other.
@@ -284,6 +298,23 @@ impl Held<'_> {
                 let mut all = all;
                 all.sort_unstable();
                 all
+            }
+        }
+    }
+
+    /// Whether any page in `[first, last)` has a write newer than `since`;
+    /// their parts held (zero allocation).
+    fn any_since(&self, first: usize, last: usize, since: u64) -> bool {
+        match pieces(first, last) {
+            Some(pieces) => pieces
+                .into_iter()
+                .any(|(from, to)| self.shard(from).written.range(from..to).any(|(_, &w)| w > since)),
+            None => {
+                if self.write.is_empty() {
+                    self.read.iter().any(|s| s.written.range(first..last).any(|(_, &w)| w > since))
+                } else {
+                    self.write.iter().any(|s| s.written.range(first..last).any(|(_, &w)| w > since))
+                }
             }
         }
     }
@@ -785,8 +816,19 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     ask_ahead_held(ranges, false);
 }
 
+/// Whether the submission's one asking stands ([`ask_once`]), leaving nothing
+/// for [`ask_ahead`] to ask.
+pub(crate) fn asking_stands() -> bool {
+    journal().kept
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`. Check before allocating and sorting `pieces`.
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -798,11 +840,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
@@ -1415,18 +1452,46 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    writes_with(
+        start,
+        end,
+        guarded,
+        |notes, first, last| notes.range(first, last),
+        |held, first, last| held.range(first, last),
+    )
+}
+
+/// Asks the same journal as [`writes`] when only whether any page was written
+/// after `since` matters, avoiding heap allocation of the per-page `Vec`.
+pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    writes_with(
+        start,
+        end,
+        guarded,
+        |notes, first, last| notes.any_since(first, last, since),
+        |held, first, last| held.any_since(first, last, since),
+    )
+}
+
+fn writes_with<T>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    from_notes: impl Fn(&Notes, usize, usize) -> T,
+    from_held: impl Fn(&Held<'_>, usize, usize) -> T,
+) -> Option<(u64, T)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
     // notes are all in: a part at a time will do.)
-    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, j.notes.range(first, last)));
+    let ahead = |j: &Journal| j.ahead.holds(first, last).then(|| (j.ahead_asked, from_notes(&j.notes, first, last)));
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
     // holding the parts it notes in).
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        (next_asking(), from_held(&held, first, last))
     };
     if let Some(known) = ahead(&journal()) {
         return Some(known);
@@ -1508,14 +1573,14 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
-        (now, held.range(first, last))
+        (now, from_held(&held, first, last))
     } else {
         let mut j = journal_mut();
         let now = next_asking();
         for &(page, parts) in &pages {
             j.notes.note(page, parts, now);
         }
-        (now, j.notes.range(first, last))
+        (now, from_notes(&j.notes, first, last))
     };
     // Noted: what the guards made clean of it is known by its bits from
     // now on. (The range is still held: no other asking of any of it came
@@ -1532,23 +1597,25 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
 /// asked: the submission's asking covers the range, or its blocks are known
 /// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64, all_copied: bool) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+        return false;
+    };
     // The bits first, then the journal, as in `writes`.
     let known = published(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    if ranged == 0 && !all_copied && !taken.iter().all(|&at| at != 0) {
+        return false;
+    }
     let j = journal();
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -3755,15 +3822,20 @@ fn change_done() -> u64 {
             return now;
         }
         tries += 1;
-        if tries < 100 {
+        if tries < 120 {
             std::hint::spin_loop();
             continue;
         }
         if started.get_or_insert_with(std::time::Instant::now).elapsed().as_secs() >= 1 {
             return now;
         }
-        // SAFETY: gives the processor to another thread.
-        unsafe { windows_sys::Win32::System::Threading::Sleep(u32::from(tries > 200)) };
+        if tries < 128 {
+            // SAFETY: yields timeslice once without hammering NtDelayExecution.
+            unsafe { windows_sys::Win32::System::Threading::SwitchToThread() };
+        } else {
+            // SAFETY: gives the processor to the remapping thread cleanly.
+            unsafe { windows_sys::Win32::System::Threading::Sleep(1) };
+        }
     }
 }
 

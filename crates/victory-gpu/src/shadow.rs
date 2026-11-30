@@ -304,6 +304,8 @@ pub(crate) struct Shadow {
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
+    /// Whether every entry of `copied` is non-zero (monotonic once true).
+    all_copied: std::sync::atomic::AtomicBool,
     /// Two ranges of title memory taken whole, the last one and the longest,
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `copied`. Locked inside
@@ -329,8 +331,9 @@ pub(crate) struct Shadow {
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
-    /// takes `before`'s lock too. Taken ahead of that one.
-    merging: RwLock<()>,
+    /// takes `before`'s lock too. Striped by 64 KiB title page (`page % 64`)
+    /// and always locked in ascending stripe order ahead of `before`.
+    merging: [RwLock<()>; MERGE_STRIPES],
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -2381,28 +2384,112 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+/// Stripes of [`Shadow::merging`], indexed by 64 KiB title page (`page % 64`)
+/// and always locked in ascending stripe order so landings and under-flight
+/// merges in different parts of a large buffer do not block one another.
+const MERGE_STRIPES: usize = 64;
+
+#[allow(dead_code)]
+enum MergeReadGuard<'a> {
+    None,
+    One(std::sync::RwLockReadGuard<'a, ()>),
+    Many(Vec<std::sync::RwLockReadGuard<'a, ()>>),
+}
+
+#[allow(dead_code)]
+enum MergeWriteGuard<'a> {
+    None,
+    One(std::sync::RwLockWriteGuard<'a, ()>),
+    Many(Vec<std::sync::RwLockWriteGuard<'a, ()>>),
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
+/// Returns as soon as all `n` items have completed (`Ordering::AcqRel`),
+/// without waiting on late-waking helper threads that claimed no item.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
+    let helpers = wide_threads().min(n - 1);
+    if helpers == 0 {
+        for i in 0..n {
+            work(i);
+        }
+        return;
+    }
+    struct Shared {
+        next: std::sync::atomic::AtomicUsize,
+        completed: std::sync::atomic::AtomicUsize,
+        done: Mutex<bool>,
+        cv: std::sync::Condvar,
+    }
+    let shared = Arc::new(Shared {
+        next: std::sync::atomic::AtomicUsize::new(0),
+        completed: std::sync::atomic::AtomicUsize::new(0),
+        done: Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
     let work = Arc::new(work);
-    let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..helpers {
+            let (shared, work) = (shared.clone(), work.clone());
+            workers.there.fetch_add(1, Ordering::AcqRel);
+            queue.push_back(Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let i = shared.next.fetch_add(1, Ordering::Relaxed);
                     if i >= n {
                         break;
                     }
                     work(i);
+                    if shared.completed.fetch_add(1, Ordering::AcqRel) + 1 == n {
+                        *shared.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                        shared.cv.notify_all();
+                    }
                 }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+            }));
+        }
+    }
+    if helpers >= wide_threads() {
+        workers.more.notify_all();
+    } else {
+        (0..helpers).for_each(|_| workers.more.notify_one());
+    }
+    loop {
+        let i = shared.next.fetch_add(1, Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        work(i);
+        if shared.completed.fetch_add(1, Ordering::AcqRel) + 1 == n {
+            *shared.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            shared.cv.notify_all();
+        }
+    }
+    if shared.completed.load(Ordering::Acquire) == n {
+        return;
+    }
+    let began = std::time::Instant::now();
+    while shared.completed.load(Ordering::Acquire) < n && began.elapsed().as_micros() < 35 {
+        for _ in 0..16 {
+            std::hint::spin_loop();
+        }
+    }
+    if shared.completed.load(Ordering::Acquire) == n {
+        return;
+    }
+    let mut done = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+    while !*done && shared.completed.load(Ordering::Acquire) < n {
+        done = shared.cv.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -3538,8 +3625,14 @@ fn by_parts(runs: Vec<(usize, usize, bool)>, pages: &[(usize, u64)], parts: &[u1
             continue;
         }
         while let Some((&(page, _), &parts)) = pages.next_if(|((page, _), _)| page * PAGE < to) {
-            for k in (0..16).filter(|k| parts >> k & 1 != 0) {
-                let (a, b) = ((page * PAGE + k * PART).max(from), (page * PAGE + (k + 1) * PART).min(to));
+            // Coalesce contiguous set bits in `parts` (4 KiB sub-pages) into maximal runs.
+            let mut bits = parts;
+            while bits != 0 {
+                let lo = bits.trailing_zeros() as usize;
+                let run = (bits >> lo).trailing_ones() as usize;
+                let hi = lo + run;
+                bits &= !(((1u32 << run) - 1) << lo) as u16;
+                let (a, b) = ((page * PAGE + lo * PART).max(from), (page * PAGE + hi * PART).min(to));
                 if a >= b {
                     continue;
                 }
@@ -3894,13 +3987,14 @@ impl Shadow {
             start,
             len,
             copied: Mutex::new(vec![0; pages as usize]),
+            all_copied: std::sync::atomic::AtomicBool::new(false),
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             pending_nonempty: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
-            merging: RwLock::default(),
+            merging: [const { RwLock::new(()) }; MERGE_STRIPES],
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -4586,12 +4680,20 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mask = 0u64;
+            for &p in &stale {
+                mask |= 1u64 << (p % MERGE_STRIPES);
+            }
+            let merging = self.merge_write(mask);
+            let mut before = if self.card.is_none() {
+                Some(self.before.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                before.as_mut().and_then(|b| b.as_mut()).map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
                 note_stale(3);
@@ -4628,20 +4730,32 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let mut card_runs = Vec::new();
+            let mut total_runs = 0u64;
+            let mut total_bytes = 0u64;
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                total_runs += runs.len() as u64;
+                total_bytes += runs.iter().map(|r| r.1 as u64).sum::<u64>();
+                if self.card.is_some() {
+                    card_runs.extend(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if total_runs > 0 {
+                MERGED[1].fetch_add(total_runs, Ordering::Relaxed);
+                MERGED[2].fetch_add(total_bytes, Ordering::Relaxed);
+            }
+            if !card_runs.is_empty() {
+                self.card_changed_runs(card_runs.into_iter());
             }
             drop(before);
             drop(merging);
@@ -4814,7 +4928,13 @@ impl Shadow {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let ranged = self.ranged(from, to);
+        let mut all_copied = self.all_copied.load(Ordering::Relaxed);
+        if !all_copied && ranged == 0 && to - from >= 16 * PAGE && copied.iter().all(|&at| at != 0) {
+            self.all_copied.store(true, Ordering::Relaxed);
+            all_copied = true;
+        }
+        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, ranged, all_copied);
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -5248,13 +5368,63 @@ impl Shadow {
     /// snapshot) takes them and nothing is sent. What the card makes of them
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
+    fn merge_mask(from_addr: usize, to_addr: usize) -> u64 {
+        if from_addr >= to_addr {
+            return 0;
+        }
+        let first = from_addr / PAGE;
+        let last = (to_addr - 1) / PAGE;
+        if last - first >= MERGE_STRIPES - 1 {
+            return u64::MAX;
+        }
+        let mut mask = 0u64;
+        for p in first..=last {
+            mask |= 1u64 << (p % MERGE_STRIPES);
+        }
+        mask
+    }
+
+    fn merge_read(&self, mut mask: u64) -> MergeReadGuard<'_> {
+        if mask == 0 {
+            return MergeReadGuard::None;
+        }
+        if mask.is_power_of_two() {
+            let s = mask.trailing_zeros() as usize;
+            return MergeReadGuard::One(self.merging[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergeReadGuard::Many(guards)
+    }
+
+    fn merge_write(&self, mut mask: u64) -> MergeWriteGuard<'_> {
+        if mask == 0 {
+            return MergeWriteGuard::None;
+        }
+        if mask.is_power_of_two() {
+            let s = mask.trailing_zeros() as usize;
+            return MergeWriteGuard::One(self.merging[s].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergeWriteGuard::Many(guards)
+    }
+
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_write(Self::merge_mask(self.start as usize + from, self.start as usize + to));
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
@@ -5649,8 +5819,15 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        let mut mask = 0u64;
+        let base_addr = self.start as usize;
+        for &(lo, hi, _) in pieces {
+            if lo < hi && hi <= self.len as usize {
+                mask |= Self::merge_mask(base_addr + lo, base_addr + hi);
+            }
+        }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_read(mask);
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
@@ -5698,7 +5875,7 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_read(Self::merge_mask(self.start as usize + at, self.start as usize + at + n));
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
@@ -5976,12 +6153,12 @@ fn quick_find() -> bool {
 
 fn found_at(address: u64, len: u64, any: bool) -> usize {
     let h = (address ^ len.rotate_left(32) ^ u64::from(any)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    (h >> 52) as usize % FOUND_MOST
+    (h >> 52) as usize & (FOUND_MOST - 1)
 }
 
 /// What this thread remembers of an ask, if nothing changed since.
 fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
-    let changed = BUFFERS_CHANGED.load(Ordering::SeqCst);
+    let changed = BUFFERS_CHANGED.load(Ordering::Acquire);
     let shadow = FOUND.with(|f| {
         let f = f.borrow();
         let (a, n, k, at, shadow) = f.get(found_at(address, len, any))?;
@@ -5990,9 +6167,15 @@ fn found(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             .flatten()
     })?;
     // Whoever takes the map to let a copy go that nobody holds finds it held
-    // now, or had counted before: then it is not handed out.
+    // now, or had counted before: then it is not handed out. On x86-64,
+    // `Weak::upgrade()` above already executed a `LOCK CMPXCHG` (a full
+    // hardware SeqCst barrier), so a compiler fence suffices without an extra
+    // redundant `MFENCE`.
+    #[cfg(target_arch = "x86_64")]
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
-    if BUFFERS_CHANGED.load(Ordering::SeqCst) != changed {
+    if BUFFERS_CHANGED.load(Ordering::Acquire) != changed {
         return None;
     }
     if shadow.window {
