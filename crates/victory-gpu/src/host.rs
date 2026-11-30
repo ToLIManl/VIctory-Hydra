@@ -3997,6 +3997,10 @@ fn relay_exact() -> bool {
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_none_or(|v| v == "2"))
 }
 
+fn relay_mode() -> u8 {
+    if relay_exact() { 2 } else { 1 }
+}
+
 /// Whether the pieces the relay fetches from the card's memory come over the
 /// card's copy queue (`VICTORY_RELAY_COPY=1`) and not over the queue that
 /// draws.
@@ -5051,13 +5055,15 @@ fn late_threads() {
             "submissions are sent to the card without a wait for each (VICTORY_LATE_WAIT=1)"
         );
         if relay() {
+            let relay_mode = relay_mode();
             // Without it nothing would ever land.
             if let Err(e) = std::thread::Builder::new().name("victory-relay".into()).spawn(relay_worker) {
-                fail(format_args!("no thread to land submissions sent ahead (VICTORY_RELAY=1): {e}"));
+                fail(format_args!("no thread to land submissions sent ahead (VICTORY_RELAY={relay_mode}): {e}"));
             }
             tracing::info!(
+                relay = relay_mode,
                 exact = relay_exact(),
-                "what shaders wrote is copied back by a thread of its own, beside the submitting thread (VICTORY_RELAY=1)"
+                "what shaders wrote is copied back by a thread of its own, beside the submitting thread (VICTORY_RELAY={relay_mode})"
             );
         }
     });
@@ -5131,7 +5137,10 @@ fn relay_worker() {
     };
     // SAFETY: a plain event of our own.
     let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
-        fail(format_args!("no event for the thread that lands submissions sent ahead (VICTORY_RELAY=1)"));
+        fail(format_args!(
+            "no event for the thread that lands submissions sent ahead (VICTORY_RELAY={})",
+            relay_mode()
+        ));
     };
     let mut fetch: Option<RelayFetch> = None;
     loop {
@@ -5364,10 +5373,11 @@ fn late_line(frames: f64) {
     if relay() {
         let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
-            "the relay per frame (VICTORY_RELAY=1): {:.1} flights landed in {:.1} landings by the thread that copies back, \
+            "the relay per frame (VICTORY_RELAY={}): {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
              fetches of card copies' pieces, and was {:.1} ms landing in all (the frame line's \"copying back\" is its time; \
              \"settles\" above are waits of other threads for it)",
+            relay_mode(),
             r[1],
             r[0],
             r[2] / 1000.0,
@@ -7020,7 +7030,10 @@ impl Host {
             return;
         }
         let Some(f) = fetch.as_mut() else {
-            fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
+            fail(format_args!(
+                "no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY={})",
+                relay_mode()
+            ));
         };
         if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
             f.buffer = self
@@ -7029,7 +7042,10 @@ impl Host {
         }
         let Some((buffer, data, _)) = f.buffer.clone() else {
             if !crate::fetchmem::on() {
-                fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
+                fail(format_args!(
+                    "no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY={})",
+                    relay_mode()
+                ));
             }
             crate::fetchmem::skipped("relay", total, pieces.len());
             let after = match f.queue.is_some() {
@@ -7093,7 +7109,10 @@ impl Host {
         };
         let after = match ran {
             Ok(after) => after,
-            Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
+            Err(e) => fail(format_args!(
+                "what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY={})",
+                relay_mode()
+            )),
         };
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
@@ -7187,8 +7206,9 @@ impl Host {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+                    let relay_mode = if relay_exact() { 2 } else { 1 };
                     fail(format_args!(
-                        "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
+                        "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY={relay_mode}) of {} lists{}{}",
                         flights.len(),
                         runs.len(),
                         self.removal_data(&runs),
@@ -7572,18 +7592,22 @@ impl Host {
         }
         drop(submitted);
         // With the relay active, `victory-late-wait` resets landed lists off the
-        // submitting thread when poked by `relay_land`. Keep a backpressure guard
-        // in case recycling ever falls far behind.
+        // submitting thread when poked by `relay_land`. `land()` always retains
+        // `bury_lag()` entries (64 on >18 GB RAM, 16 on limited RAM), so the
+        // backpressure ceiling must sit `64` above `bury_lag()` rather than at
+        // a raw `64` (which previously forced inline `land()` on every submit).
         let recycle_inline = !relay() || !async_recycle_on() || {
+            let lag = bury_lag() as usize;
+            let cap = lag.saturating_add(64);
             let mut l = line();
             let pending = l.landed.len();
-            if pending > 0 && pending <= 64 {
+            if pending > lag && pending <= cap {
                 l.poke = true;
                 drop(l);
                 LINE_MOVED.notify_one();
                 false
             } else {
-                pending > 64
+                pending > cap
             }
         };
         if recycle_inline {
@@ -12389,13 +12413,20 @@ impl Host {
                 },
             );
             if shown.is_err() && p.presents_tearing {
-                tracing::warn!(
-                    code = %shown,
-                    frame,
-                    "a present with ALLOW_TEARING was refused; falling back to plain Present(0, 0) for the rest of the run"
-                );
-                p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                // Only permanently disable tearing on DXGI_ERROR_INVALID_CALL
+                // (e.g. exclusive fullscreen); other errors (such as DEVICE_REMOVED)
+                // must surface normally without issuing a duplicate Present on FG proxies.
+                if shown == DXGI_ERROR_INVALID_CALL {
+                    tracing::warn!(
+                        code = %shown,
+                        frame,
+                        "a present with ALLOW_TEARING was refused (DXGI_ERROR_INVALID_CALL); falling back to plain Present(0, 0) from the next frame"
+                    );
+                    p.presents_tearing = false;
+                } else if !p.present_refused {
+                    p.present_refused = true;
+                    tracing::warn!(code = %shown, frame, "host swap chain Present (tearing) returned an error");
+                }
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "host swap chain Present returned an error");
@@ -12474,6 +12505,7 @@ impl Host {
     #[allow(dead_code)]
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
+        crate::streamline::fsr::shutdown();
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

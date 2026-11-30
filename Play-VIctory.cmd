@@ -6,9 +6,18 @@ setlocal EnableExtensions DisableDelayedExpansion
 :: or define VICTORY_* in your shell before running this script.
 
 if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
+set "VICTORY_ROOT=%~dp0"
+
+if defined VICTORY_CONFIG set "VICTORY_CONFIG=%VICTORY_CONFIG:"=%"
+if defined VICTORY_CONFIG if not exist "%VICTORY_CONFIG%" (
+  echo. 1>&2
+  echo ERROR: VICTORY_CONFIG points at "%VICTORY_CONFIG%", which does not exist. 1>&2
+  echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
+  exit /b 2
+)
 
 if not defined VICTORY_GAME_DIR (
-  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; foreach($f in @('%~dp0victory.toml','%~dp0victory.example.toml')){ if(Test-Path $f){ foreach($l in Get-Content $f){ if($l -match '^\s*game_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $v=$Matches[1].Trim(); if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"
+  for /f "usebackq delims=" %%G in (`powershell -NoProfile -Command "$p=$null; $q=[char]34; $sq=[char]39; $cands=if($env:VICTORY_CONFIG){ @($env:VICTORY_CONFIG) } else { @((Join-Path $env:VICTORY_ROOT 'victory.toml'),(Join-Path $env:VICTORY_ROOT 'victory.example.toml')) }; foreach($f in $cands){ if(Test-Path -LiteralPath $f){ foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*game_dir\s*=\s*(.+)$'){ $raw=$Matches[1].Trim(); if($raw.StartsWith($q)){ $v=''; for($i=1;$i -lt $raw.Length;$i++){ if($raw[$i] -eq '\' -and $i+1 -lt $raw.Length){ $v+=$raw[$i+1]; $i++; continue }; if($raw[$i] -eq $q){ break }; $v+=$raw[$i] } } elseif($raw.StartsWith($sq)){ $e=$raw.IndexOf($sq,1); if($e -ge 1){ $v=$raw.Substring(1,$e-1) } else { $v='' } } else { $v=($raw -replace '\s*#.*$','').Trim() }; if($v -match '(?i)[\\/]game_scarlett_master\.exe$'){ $v=Split-Path $v -Parent }; if(Test-Path -LiteralPath (Join-Path $v 'game_scarlett_master.exe')){ $p=$v; break } } } }; if($p){ break } }; if($p){ $p }"`) do set "VICTORY_GAME_DIR=%%G"
 )
 if not defined VICTORY_GAME_DIR (
   if exist "%~dp0..\Game\game_scarlett_master.exe" (
@@ -33,8 +42,10 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
   exit /b 2
 )
 
-set "runner="
-for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@('%~dp0target\release\victory.exe','%~dp0victory.exe','%~dp0victory-rtx-unified.exe') | Where-Object { Test-Path $_ } | Sort-Object { (Get-Item $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+set "runner=%VICTORY_RUNNER%"
+if not defined runner (
+  for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@((Join-Path $env:VICTORY_ROOT 'target\release\victory.exe'),(Join-Path $env:VICTORY_ROOT 'victory.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+)
 if not defined runner (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
   echo %cmdcmdline% | findstr /i /c:"/c \"\"" >nul && pause
@@ -60,8 +71,8 @@ if not "%VICTORY_AUTOTUNE%"=="0" if exist "%~dp0scripts\autotune.ps1" (
   for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\autotune.ps1" "%VICTORY_GAME_DIR%"`) do if not defined %%A set "%%A=%%B"
 )
 
-if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
-  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+if not defined VICTORY_CACHE_DIR (
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "$q=[char]34; $sq=[char]39; $f=if($env:VICTORY_CONFIG){ $env:VICTORY_CONFIG } else { Join-Path $env:VICTORY_ROOT 'victory.toml' }; if(Test-Path -LiteralPath $f){ foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*(.+)$'){ $raw=$Matches[1].Trim(); if($raw.StartsWith($q)){ $v=''; for($i=1;$i -lt $raw.Length;$i++){ if($raw[$i] -eq '\' -and $i+1 -lt $raw.Length){ $v+=$raw[$i+1]; $i++; continue }; if($raw[$i] -eq $q){ break }; $v+=$raw[$i] } } elseif($raw.StartsWith($sq)){ $e=$raw.IndexOf($sq,1); if($e -ge 1){ $v=$raw.Substring(1,$e-1) } else { $v='' } } else { $v=($raw -replace '\s*#.*$','').Trim() }; if($v){ $v; break } } } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-s"

@@ -87,18 +87,32 @@ fn apply_menu_settings() {
             .map(|(_, v)| v.as_str())
     };
 
-    // Apply direct layer switches first.
+    // Apply direct layer switches first, logging every key that overrides an existing env value.
     // SAFETY: single-threaded startup.
     unsafe {
+        let mut overridden: Vec<String> = Vec::new();
         for (k, v) in &saved {
             if k.starts_with("VICTORY_MENU_") {
                 continue;
             }
+            let prev = std::env::var(k).ok();
             if v.is_empty() {
+                if let Some(old) = prev {
+                    overridden.push(format!("{k}=<unset> (was {old})"));
+                }
                 std::env::remove_var(k);
             } else {
+                if prev.as_deref() != Some(v.as_str()) {
+                    match prev {
+                        Some(old) => overridden.push(format!("{k}={v} (was {old})")),
+                        None => overridden.push(format!("{k}={v}")),
+                    }
+                }
                 std::env::set_var(k, v);
             }
+        }
+        if !overridden.is_empty() {
+            println!("settings       F1 overrides: {}", overridden.join(", "));
         }
 
         if let Some(dlss) = find_saved("VICTORY_MENU_DLSS") {
@@ -338,6 +352,17 @@ pub fn run(
                 std::env::set_var("VICTORY_FFX_SCALE", format!("{:.4}", asked.mode.scale()));
             }
         }
+    } else if asked.dlss && !available.dlss && std::env::var_os("VICTORY_RENDER_SCALE").is_none() {
+        // DLSS was requested (e.g. Streamline DLLs present) but is unavailable on this GPU
+        // (GTX 10/16, AMD, Intel). Fall back to TAAU @ 0.667 instead of rendering native 100%.
+        // SAFETY: single-threaded startup before title execution.
+        unsafe {
+            std::env::set_var("VICTORY_RENDER_SCALE", "0.667");
+            if std::env::var_os("VICTORY_UPSCALER").is_none() {
+                std::env::set_var("VICTORY_UPSCALER", "6");
+            }
+        }
+        println!("upscaling      DLSS unavailable on this GPU -> fallback TAAU (scale 0.667, upscaler 6)");
     }
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;

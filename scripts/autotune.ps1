@@ -83,24 +83,31 @@ if ($vendor -eq 'UNKNOWN') {
     $gpus = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object {
         $_.Name -and $_.Name -notmatch 'Microsoft Basic|Parsec|Virtual|Remote|Meta|Oculus'
     })
-    $pick = $gpus | Sort-Object @{
+    $gpuVram = {
+        param($g)
+        $n = $g.Name.Trim()
+        if ($regVramByDesc.ContainsKey($n)) { return [int]$regVramByDesc[$n] }
+        if ($g.AdapterRAM) { return [int]([uint64]$g.AdapterRAM / 1MB) }
+        return 0
+    }
+    $discrete = @($gpus | Where-Object { (& $gpuVram $_) -ge 2048 })
+    $pool = if ($discrete.Count -gt 0) { $discrete } else { $gpus }
+    $pick = $pool | Sort-Object @{
         Expression = {
             if ($_.Name -match 'NVIDIA|RTX|GTX') { 3 }
             elseif ($_.Name -match 'AMD|Radeon') { 2 }
             elseif ($_.Name -match 'Intel') { 1 }
             else { 0 }
         }; Descending = $true
+    }, @{
+        Expression = { & $gpuVram $_ }; Descending = $true
     } | Select-Object -First 1
     if ($pick) {
         $gpuName = $pick.Name.Trim()
         if ($gpuName -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { $vendor = 'NVIDIA' }
         elseif ($gpuName -match 'AMD|Radeon|ATI') { $vendor = 'AMD' }
         elseif ($gpuName -match 'Intel|Arc|UHD|Iris') { $vendor = 'INTEL' }
-        if ($regVramByDesc.ContainsKey($gpuName)) {
-            $vramMb = $regVramByDesc[$gpuName]
-        } elseif ($pick.AdapterRAM) {
-            $vramMb = [int]([uint64]$pick.AdapterRAM / 1MB)
-        }
+        $vramMb = & $gpuVram $pick
     }
 }
 
@@ -117,6 +124,12 @@ if ($vramMb -ge 11000) {
     $out['VICTORY_CARD_BUFFERS_MB'] = 512
     $out['VICTORY_CARD_WINDOWS_MB'] = 256
     $note = 'Under 8 GB VRAM: Play-VIctory-4GB.cmd is the better starting point.'
+} else {
+    # Conservative 8 GB fallback when VRAM size cannot be queried (never leave 12 GB defaults on unknown GPUs).
+    $out['VICTORY_TEXTURE_ROOM_PERCENT'] = 78
+    $out['VICTORY_CARD_BUFFERS_MB'] = 768
+    $out['VICTORY_CARD_WINDOWS_MB'] = 512
+    $note = 'VRAM size unknown: applied conservative 8 GB budget (override in victory.user.cmd if you have 12+ GB).'
 }
 if ($vendor -eq 'AMD') {
     # Avoid keeping AMD's async compute queue busy between submissions if not explicitly requested.

@@ -927,8 +927,18 @@ impl Menu {
         }
     }
 
-    fn apply_live(&self, i: usize) {
-        let (var, value) = (ITEMS[i].var, &self.values[i]);
+    fn apply_live(&mut self, i: usize) {
+        let var = ITEMS[i].var;
+        let effective = if var == "VICTORY_REFLEX" {
+            let eff = crate::streamline::set_reflex_live(&self.values[i]);
+            if self.values[i] != eff {
+                self.values[i] = eff.to_owned();
+            }
+            Some(eff)
+        } else {
+            None
+        };
+        let value = &self.values[i];
         // SAFETY: live variables are read on demand; Windows locks its env block.
         unsafe {
             if value.is_empty() {
@@ -937,7 +947,9 @@ impl Menu {
                 std::env::set_var(var, value);
             }
         }
-        let _ = apply_live_var(var, value);
+        if effective.is_none() {
+            let _ = apply_live_var(var, value);
+        }
     }
 
     fn settings_path() -> Option<std::path::PathBuf> {
@@ -954,33 +966,50 @@ impl Menu {
             self.note = "NO SETTINGS FILE PATH".to_owned();
             return false;
         };
-        let mut kept: Vec<(String, String)> = std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|l| {
-                let l = l.trim();
-                if l.is_empty() || l.starts_with('#') {
-                    return None;
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let mut preserved_lines: Vec<String> = Vec::new();
+        let mut kept: Vec<(String, String)> = Vec::new();
+        for raw in existing.lines() {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                if !trimmed.starts_with("# Saved by the VIctory-Hydra F1 menu") {
+                    preserved_lines.push(raw.to_owned());
                 }
-                l.split_once('=')
-                    .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
-            })
-            .filter(|(k, _)| k.starts_with("VICTORY_"))
-            .collect();
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let k = k.trim();
+                let v = v.trim();
+                if k.starts_with("VICTORY_") {
+                    if !v.is_empty() {
+                        kept.retain(|(ek, _)| ek != k);
+                        kept.push((k.to_owned(), v.to_owned()));
+                    }
+                    continue;
+                }
+            }
+            preserved_lines.push(raw.to_owned());
+        }
         for (i, item) in ITEMS.iter().enumerate() {
             if self.values[i] == self.started[i] {
                 continue;
             }
             kept.retain(|(k, _)| k != item.var);
-            kept.push((item.var.to_owned(), self.values[i].clone()));
+            if !self.values[i].is_empty() {
+                kept.push((item.var.to_owned(), self.values[i].clone()));
+            }
         }
         let mut text = String::from(
             "# Saved by the VIctory-Hydra F1 menu; loaded automatically at startup.\r\n",
         );
+        for line in &preserved_lines {
+            text.push_str(line);
+            text.push_str("\r\n");
+        }
         for (k, v) in &kept {
             text.push_str(&format!("{k}={v}\r\n"));
         }
-        match std::fs::write(&path, text) {
+        match write_settings_atomic(&path, text.as_bytes()) {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
@@ -1293,6 +1322,41 @@ impl Notice {
 /// (safe for both the F1 menu and the Hydra Control pipe thread).
 /// Returns `Err("restart-only")` for startup-only `OnceLock` knobs and
 /// `Err("unknown-var")` for unrecognized variables.
+/// Atomically writes `data` to `path` via a sibling `.tmp` file + `MoveFileExW`
+/// so a crash or kill mid-save can never truncate `victory-settings.txt`.
+fn write_settings_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("txt.tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let src: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        // SAFETY: both pointers are NUL-terminated UTF-16 paths.
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+            let err = std::io::Error::last_os_error();
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, path)
+    }
+}
+
 pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str> {
     match var {
         "VICTORY_AMBIENT" => crate::ambient::set_live(value),
@@ -1304,7 +1368,9 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
         "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
         "VICTORY_AMBIENT_REFLECT" => crate::ambient::set_reflect_live(value),
         "VICTORY_DLSS_PRESET" => crate::streamline::set_dlss_preset_live(value),
-        "VICTORY_REFLEX" => crate::streamline::set_reflex_live(value),
+        "VICTORY_REFLEX" => {
+            let _ = crate::streamline::set_reflex_live(value);
+        }
         "VICTORY_MENU_FRAMEGEN" => {
             crate::streamline::set_framegen(value.parse().unwrap_or(0));
         }

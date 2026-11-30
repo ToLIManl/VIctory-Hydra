@@ -126,12 +126,12 @@ impl Patches {
     /// Sets the word at `at` to `new`.
     ///
     /// # Safety
-    /// `at` is a writable, aligned word of a description the title passed.
+    /// `at` is a writable word of a description the title passed.
     unsafe fn set(&mut self, at: *mut usize, new: usize) {
-        // SAFETY: as the caller says.
+        // SAFETY: as the caller says; unaligned access avoids UB if a title descriptor is unaligned.
         unsafe {
-            self.0.push((at, at.read()));
-            at.write(new);
+            self.0.push((at, at.read_unaligned()));
+            at.write_unaligned(new);
         }
     }
 }
@@ -140,7 +140,7 @@ impl Drop for Patches {
     fn drop(&mut self) {
         for &(at, old) in self.0.iter().rev() {
             // SAFETY: written by `set` on the same call.
-            unsafe { at.write(old) };
+            unsafe { at.write_unaligned(old) };
         }
     }
 }
@@ -156,12 +156,12 @@ fn note(call: &str, head: *const u8) {
         let (ty, next) = unsafe { (node.cast::<u64>().read_unaligned(), node.add(8).cast::<*const u8>().read_unaligned()) };
         let fresh = {
             let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-            let key = (call.to_owned(), ty);
-            let fresh = !seen.contains(&key);
-            if fresh {
-                seen.push(key);
+            if seen.iter().any(|(c, t)| *t == ty && c == call) {
+                false
+            } else {
+                seen.push((call.to_owned(), ty));
+                true
             }
-            fresh
         };
         if fresh {
             // SAFETY: the first 12 words of a description.

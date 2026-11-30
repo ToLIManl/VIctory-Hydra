@@ -349,14 +349,15 @@ fn apply_reflex_options(reflex_set_options: abi::SlReflexSetOptions, mode: u32) 
 }
 
 /// Updates the NVIDIA Reflex mode live (`off` / `on` / `boost`) from the F1 menu.
-pub(crate) fn set_reflex_live(name: &str) {
+/// Returns the effective mode name (e.g. `"on"` if DLSS FG forced Reflex on).
+pub(crate) fn set_reflex_live(name: &str) -> &'static str {
+    let mut parsed = ReflexMode::from_name(name).unwrap_or(ReflexMode::Off);
     if !REFLEX_READY.load(Acquire) {
-        return;
+        return parsed.name();
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.reflex_set_options) else {
-        return;
+        return parsed.name();
     };
-    let mut parsed = ReflexMode::from_name(name).unwrap_or(ReflexMode::Off);
     // DLSS Frame Generation requires Reflex to stay at least On while active.
     if parsed == ReflexMode::Off && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
         tracing::warn!("NVIDIA Reflex: keeping Low Latency On because DLSS Frame Generation requires Reflex");
@@ -369,6 +370,7 @@ pub(crate) fn set_reflex_live(name: &str) {
         REFLEX_MODE.store(mode, Release);
         if mode != abi::REFLEX_OFF {
             REFLEX_SLEEP_OK.store(true, Relaxed);
+            REFLEX_SLEEP_RETRY_AT.store(0, Relaxed);
         }
     }
     tracing::info!(
@@ -377,17 +379,26 @@ pub(crate) fn set_reflex_live(name: &str) {
         result = abi::result_name(code),
         "NVIDIA Reflex: updated live from F1 menu"
     );
+    parsed.name()
 }
 
+/// Frame number after which `reflex_sleep` will retry following a transient error.
+static REFLEX_SLEEP_RETRY_AT: AtomicU64 = AtomicU64::new(0);
+
 /// Calls `slReflexSleep` at the start of a new title frame when Reflex is active.
-/// If `slReflexSleep` returns an error (e.g. when Streamline does not own the swap chain),
-/// logs once and disables further sleep calls while keeping `slReflexSetOptions` (Boost) active.
+/// On a transient error (e.g. before the swap chain is ready or across ResizeBuffers),
+/// backs off for 120 frames and retries instead of permanently disabling sleep while
+/// keeping `slReflexSetOptions` (Boost) active.
 pub(crate) fn reflex_sleep(frame: u64) {
-    if !REFLEX_READY.load(Acquire)
-        || REFLEX_MODE.load(Relaxed) == abi::REFLEX_OFF
-        || !REFLEX_SLEEP_OK.load(Relaxed)
-    {
+    if !REFLEX_READY.load(Acquire) || REFLEX_MODE.load(Relaxed) == abi::REFLEX_OFF {
         return;
+    }
+    if !REFLEX_SLEEP_OK.load(Relaxed) {
+        let retry_at = REFLEX_SLEEP_RETRY_AT.load(Relaxed);
+        if retry_at == 0 || frame < retry_at {
+            return;
+        }
+        REFLEX_SLEEP_OK.store(true, Relaxed);
     }
     let (Some(sl), Some(sleep)) = (SL.get(), FUNCTIONS.get().and_then(|f| f.reflex_sleep)) else {
         return;
@@ -398,14 +409,16 @@ pub(crate) fn reflex_sleep(frame: u64) {
     // SAFETY: valid Streamline frame token for this frame.
     let code = unsafe { sleep(token) };
     if code == 0 {
+        REFLEX_SLEEP_RETRY_AT.store(0, Relaxed);
         once!(info, "Streamline: slReflexSleep active");
     } else {
         REFLEX_SLEEP_OK.store(false, Relaxed);
+        REFLEX_SLEEP_RETRY_AT.store(frame.saturating_add(120), Relaxed);
         once!(
             warn,
             code,
             result = abi::result_name(code),
-            "Streamline: slReflexSleep returned error; disabling sleep calls (Reflex options/Boost stay active)"
+            "Streamline: slReflexSleep returned error; backing off 120 frames (Reflex options/Boost stay active)"
         );
     }
 }
@@ -1077,6 +1090,8 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 /// frame generation stays off).
 pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error>) {
     SWAP_CHAIN_PROXIED.store(proxied, Release);
+    REFLEX_SLEEP_OK.store(true, Relaxed);
+    REFLEX_SLEEP_RETRY_AT.store(0, Relaxed);
     HUDLESS_WANTED.store(proxied && FG_READY.load(Acquire) && PLAN.get().is_some_and(|p| p.asked.hudless), Release);
     if proxied {
         tracing::info!("Streamline: our swap chain is Streamline's proxy; DLSS Frame Generation can run on its presents");
@@ -2058,6 +2073,8 @@ pub(crate) fn present_ends(presenting: Option<Presenting>) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
+    REFLEX_SLEEP_OK.store(true, Relaxed);
+    REFLEX_SLEEP_RETRY_AT.store(0, Relaxed);
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return;
     }

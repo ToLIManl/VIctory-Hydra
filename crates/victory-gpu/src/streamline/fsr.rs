@@ -18,7 +18,7 @@
 //! `VICTORY_ASYNC_SUBMIT=1`), and the title's upscaling has to run (its own
 //! FidelityFX at the Series S sizes, or DLSS).
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, OsStr, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -303,15 +303,33 @@ pub(crate) fn asked_from_env() -> bool {
     std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
 }
 
-/// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
+/// `VICTORY_FIDELITYFX_DIR`, or the first existing FidelityFX bin folder near our exe
+/// (`<exe_dir>/fidelityfx`, `<exe_dir>/amd-sdk/FidelityFX/bin`, `<exe_dir>/../../amd-sdk/FidelityFX/bin`
+/// when running from `target/<profile>/victory.exe`, or `<cwd>/amd-sdk/FidelityFX/bin`).
 pub(crate) fn dir_from_env() -> PathBuf {
-    match std::env::var_os("VICTORY_FIDELITYFX_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|d| d.join("fidelityfx")))
-            .unwrap_or_else(|| PathBuf::from("fidelityfx")),
+    let env_dir = std::env::var_os("VICTORY_FIDELITYFX_DIR");
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    let cwd = std::env::current_dir().ok();
+    resolve_dir_from(env_dir.as_deref(), exe_dir.as_deref(), cwd.as_deref())
+}
+
+fn resolve_dir_from(env_dir: Option<&OsStr>, exe_dir: Option<&Path>, cwd: Option<&Path>) -> PathBuf {
+    if let Some(dir) = env_dir.filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
+    let mut candidates = Vec::with_capacity(4);
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("fidelityfx"));
+        candidates.push(dir.join("amd-sdk").join("FidelityFX").join("bin"));
+        candidates.push(dir.join("..").join("..").join("amd-sdk").join("FidelityFX").join("bin"));
+    }
+    if let Some(dir) = cwd {
+        candidates.push(dir.join("amd-sdk").join("FidelityFX").join("bin"));
+    }
+    if let Some(found) = candidates.into_iter().find(|c| c.join(FRAMEGEN).is_file()) {
+        return found;
+    }
+    exe_dir.map_or_else(|| PathBuf::from("fidelityfx"), |d| d.join("fidelityfx"))
 }
 
 /// Loads AMD's DLLs from `dir` (signatures checked first); whether they are in.
@@ -432,11 +450,21 @@ pub(crate) fn swap_chain(
     let swap_chain = match swap_chain.cast::<IDXGISwapChain3>() {
         Ok(s) => s,
         Err(e) => {
+            // Destroy the FidelityFX swap chain context before dropping so HWND is released cleanly.
+            unsafe { (ffx.destroy)(&mut *context, std::ptr::null()) };
             tracing::warn!(error = %e, "FSR 3 frame generation: the swap chain has no IDXGISwapChain3");
             return None;
         }
     };
-    *live() = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    {
+        let mut guard = live();
+        if let Some(mut old) = guard.take() {
+            retire(ffx, &mut old);
+            // SAFETY: retiring waited for all in-flight presents before destroying the swap chain context.
+            unsafe { (ffx.destroy)(&mut *old.swap_chain_context, std::ptr::null()) };
+        }
+        *guard = Some(Live { swap_chain_context: context, swap_chain: swap_chain.as_raw(), framegen: None, frame_id: 0, refused: None });
+    }
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
@@ -449,6 +477,22 @@ pub(crate) fn swap_chain(
         "FSR 3 frame generation: our swap chain is FidelityFX's frame interpolation swap chain"
     );
     Some(swap_chain)
+}
+
+/// Tears down both the frame generation context and FidelityFX swap chain context
+/// before the host releases the proxy swap chain.
+pub(crate) fn shutdown() {
+    SWAP_CHAIN.store(false, Release);
+    ON.store(false, Relaxed);
+    let Some(ffx) = FFX.get() else {
+        *live() = None;
+        return;
+    };
+    if let Some(mut old) = live().take() {
+        retire(ffx, &mut old);
+        // SAFETY: all in-flight presents have been drained by `retire`; context is owned by `old`.
+        unsafe { (ffx.destroy)(&mut *old.swap_chain_context, std::ptr::null()) };
+    }
 }
 
 /// The swap chain's buffers are about to be made again (everything sent has
@@ -948,5 +992,39 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+    }
+
+    #[test]
+    fn resolve_dir_from_finds_direct_and_repo_bin_folders() {
+        let root = std::env::temp_dir().join(format!("victory_fsr_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target_diag = root.join("target").join("diag");
+        let repo_bin = root.join("amd-sdk").join("FidelityFX").join("bin");
+        let exe_fx = target_diag.join("fidelityfx");
+        std::fs::create_dir_all(&target_diag).unwrap();
+        std::fs::create_dir_all(&repo_bin).unwrap();
+
+        // Override always wins even if target directory does not exist.
+        let custom = OsStr::new("C:\\custom\\ffx");
+        assert_eq!(resolve_dir_from(Some(custom), Some(&target_diag), Some(&root)), Path::new("C:\\custom\\ffx"));
+
+        // Direct launch from `target\diag\victory.exe` resolves `..\..\amd-sdk\FidelityFX\bin`.
+        std::fs::write(repo_bin.join(FRAMEGEN), b"").unwrap();
+        assert_eq!(
+            resolve_dir_from(None, Some(&target_diag), Some(&root)),
+            target_diag.join("..").join("..").join("amd-sdk").join("FidelityFX").join("bin")
+        );
+
+        // Running from an out-of-tree target dir with repo cwd falls back to `<cwd>\amd-sdk\FidelityFX\bin`.
+        let out_of_tree = root.join("external_target");
+        std::fs::create_dir_all(&out_of_tree).unwrap();
+        assert_eq!(resolve_dir_from(Some(OsStr::new("")), Some(&out_of_tree), Some(&root)), repo_bin);
+
+        // Local `<exe_dir>\fidelityfx` takes precedence over repo bin.
+        std::fs::create_dir_all(&exe_fx).unwrap();
+        std::fs::write(exe_fx.join(FRAMEGEN), b"").unwrap();
+        assert_eq!(resolve_dir_from(None, Some(&target_diag), Some(&root)), exe_fx);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

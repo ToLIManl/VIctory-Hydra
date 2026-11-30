@@ -93,7 +93,7 @@ pub(crate) fn start() {
             );
         } else {
             tracing::info!(
-                "display driver event-log watchdog active (nvlddmkm/Display pre-TDR; VICTORY_DRIVER_WATCH=0 to disable)"
+                "display driver event-log watchdog active (nvlddmkm/amdkmdag/igfx/Display pre-TDR; VICTORY_DRIVER_WATCH=0 to disable)"
             );
         }
     });
