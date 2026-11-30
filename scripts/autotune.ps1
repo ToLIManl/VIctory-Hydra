@@ -133,7 +133,9 @@ if ($ramGb -gt 0 -and $ramGb -le 18) {
     $out['VICTORY_LIBRARY_SAVE_S'] = 600
     $out['VICTORY_WINDOW_KB'] = 1024
     $out['VICTORY_WINDOW_TAILS'] = 1
-    $ramNote = '16 GB RAM detected: 1024 KB upload windows + tails and 600s library saves enabled to trim host RAM (set a 32+ GB pagefile on SSD if textures stall).'
+    $out['VICTORY_ALLOCATOR_TRIM'] = 1
+    $out['VICTORY_ALLOCATOR_TRIM_S'] = 30
+    $ramNote = '16 GB RAM detected: 1024 KB upload windows + tails, staggered 30s allocator trim, and 600s library saves enabled to trim host RAM (set a 32+ GB pagefile on SSD if textures stall).'
     $note = if ($note) { "$note $ramNote" } else { $ramNote }
 }
 

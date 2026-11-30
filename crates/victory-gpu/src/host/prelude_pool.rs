@@ -1,9 +1,13 @@
-use super::{Host, Prelude, host, lazy_prelude};
+use super::{Host, Prelude, host, lazy_prelude, staggered_allocator_birth};
 use std::sync::{Mutex, OnceLock};
 
 const IDLE_LIMIT: usize = 128;
 
-struct IdlePrelude(Prelude);
+/// A prelude paired with the `now_ms()` timestamp its command allocator was
+/// created or last refreshed (`VICTORY_ALLOCATOR_TRIM=1`, skornuta GPL-3.0).
+pub(super) type DatedPrelude = (Prelude, u64);
+
+struct IdlePrelude(DatedPrelude);
 
 // SAFETY: D3D12 objects are free-threaded. No list owns an idle prelude.
 unsafe impl Send for IdlePrelude {}
@@ -18,18 +22,18 @@ fn enabled() -> bool {
 }
 
 impl Pool {
-    fn take(&self) -> Option<Prelude> {
+    fn take(&self) -> Option<DatedPrelude> {
         let idle = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(IdlePrelude(prelude)) = idle {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::info!("reused a state prelude (VICTORY_PRELUDE_POOL)"));
             Some(prelude)
         } else {
-            host().and_then(Host::make_prelude)
+            host().and_then(Host::make_prelude).map(|p| (p, staggered_allocator_birth()))
         }
     }
 
-    fn give(&self, prelude: Prelude) {
+    fn give(&self, prelude: DatedPrelude) {
         let mut idle = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if idle.len() < IDLE_LIMIT {
             idle.push(IdlePrelude(prelude));
@@ -38,8 +42,8 @@ impl Pool {
 }
 
 pub(super) enum Slot {
-    Owned(OnceLock<Option<Prelude>>),
-    Pooled(Mutex<Option<Prelude>>),
+    Owned(Mutex<Option<DatedPrelude>>),
+    Pooled(Mutex<Option<DatedPrelude>>),
 }
 
 impl Slot {
@@ -48,25 +52,29 @@ impl Slot {
         if lazy && enabled() {
             return Self::Pooled(Mutex::new(None));
         }
-        let owned = OnceLock::new();
-        if !lazy {
-            let _ = owned.set(owner.make_prelude());
-        }
-        Self::Owned(owned)
+        let initial = if !lazy {
+            owner.make_prelude().map(|p| (p, staggered_allocator_birth()))
+        } else {
+            None
+        };
+        Self::Owned(Mutex::new(initial))
     }
 
-    pub(super) fn record<T>(&self, pool: &Pool, record: impl FnOnce(&Prelude) -> T) -> Option<T> {
+    pub(super) fn record<T>(&self, pool: &Pool, record: impl FnOnce(&mut DatedPrelude) -> T) -> Option<T> {
         match self {
-            Self::Owned(owned) => owned
-                .get_or_init(|| host().and_then(Host::make_prelude))
-                .as_ref()
-                .map(record),
+            Self::Owned(owned) => {
+                let mut held = owned.lock().unwrap_or_else(|e| e.into_inner());
+                if held.is_none() {
+                    *held = host().and_then(Host::make_prelude).map(|p| (p, staggered_allocator_birth()));
+                }
+                held.as_mut().map(record)
+            }
             Self::Pooled(held) => {
                 let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
                 if held.is_none() {
                     *held = pool.take();
                 }
-                held.as_ref().map(record)
+                held.as_mut().map(record)
             }
         }
     }
@@ -95,7 +103,7 @@ mod tests {
         let pool = Pool(Mutex::new(Vec::new()));
         let first = Slot::Pooled(Mutex::new(None));
         let second = Slot::Pooled(Mutex::new(None));
-        let allocator = |(allocator, _): &Prelude| allocator.as_raw() as usize;
+        let allocator = |((allocator, _), _): &mut DatedPrelude| allocator.as_raw() as usize;
         let held = first.record(&pool, allocator).unwrap();
         assert_eq!(first.record(&pool, allocator), Some(held));
         let other = second.record(&pool, allocator).unwrap();

@@ -171,6 +171,10 @@ impl Ranges {
         Ranges(BTreeMap::from([(0, size)]))
     }
 
+    fn widest(&self) -> u64 {
+        self.0.values().copied().max().unwrap_or(0)
+    }
+
     /// The lowest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.0.iter().find_map(|(&start, &size)| {
@@ -424,6 +428,17 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn texture_room() -> u64 {
     let blocks = lock(&TEXTURES).blocks() + if small_apart() { lock(&SMALL).blocks() } else { 0 };
     (blocks as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+}
+
+/// Largest single contiguous free range currently available across texture pool blocks.
+pub(crate) fn texture_widest_free() -> u64 {
+    let main = lock(&TEXTURES).blocks.iter().flatten().map(|b| b.free.widest()).max().unwrap_or(0);
+    if small_apart() {
+        let small = lock(&SMALL).blocks.iter().flatten().map(|b| b.free.widest()).max().unwrap_or(0);
+        main.max(small)
+    } else {
+        main
+    }
 }
 
 /// For the memory line and F3 stats panel: blocks of textures and of staging buffers, in MiB.

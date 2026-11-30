@@ -40,6 +40,11 @@ pub(crate) struct Pending {
     /// Taken by a worker from [`Queue::slow`].
     was_slow: AtomicBool,
     made: OnceLock<Option<HostPipeline>>,
+    /// Serialises build attempts when a compile is deferred by `crate::memguard`
+    /// and retried later (`OnceLock::get_or_init` would cache the refusal forever).
+    building: Mutex<()>,
+    /// Earliest `crate::host::now_ms()` at which a memory-deferred compile may retry.
+    retry_at: AtomicU64,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -276,6 +281,8 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
+            building: Mutex::new(()),
+            retry_at: AtomicU64::new(0),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
             reported_pending: AtomicBool::new(false),
@@ -288,16 +295,56 @@ impl Pending {
     }
 
     fn make(&self) {
-        self.made.get_or_init(|| {
+        self.make_with(|| {
             let began = Instant::now();
             let made = HostPipeline::new(&self.shaders, self.graphics.as_deref());
             super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
             made
         });
+    }
+
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
+        let _one = self.building.lock().unwrap_or_else(|e| e.into_inner());
+        if self.made.get().is_none() {
+            crate::memguard::take_deferred();
+            let (built, deferred) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+                Ok(pipeline) => (pipeline, crate::memguard::take_deferred()),
+                Err(_) => {
+                    tracing::warn!(shaders = ?self.shaders, "host pipeline build panicked");
+                    crate::memguard::take_deferred();
+                    (None, false)
+                }
+            };
+            if !settle(&self.made, built, deferred) && self.made.get().is_none() {
+                self.defer();
+            }
+        }
         let (lock, done) = &DONE;
         let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         done.notify_all();
     }
+
+    fn retry_waits(&self) -> bool {
+        let at = self.retry_at.load(Ordering::Relaxed);
+        at != 0 && crate::host::now_ms() < at
+    }
+
+    fn defer(&self) {
+        const RETRY_AFTER_MS: u64 = 1000;
+        self.retry_at
+            .store(crate::host::now_ms().saturating_add(RETRY_AFTER_MS), Ordering::Relaxed);
+        self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+    }
+}
+
+/// Records `built` into `made` unless the compile failed solely because
+/// `crate::memguard` deferred it (`built.is_none() && deferred`).
+fn settle<T>(made: &OnceLock<Option<T>>, built: Option<T>, deferred: bool) -> bool {
+    if built.is_none() && deferred {
+        return false;
+    }
+    let _ = made.set(built);
+    true
 }
 
 /// Why a pipeline has no host pipeline (diagnostics): why it was left out
@@ -386,7 +433,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     let age_at_request = p.made.get().is_none().then(|| p.created_at.elapsed().as_millis() as u64);
-    if age_at_request.is_some() {
+    if age_at_request.is_some() && !p.retry_waits() {
         start(p, REQUESTED);
         if p.required_initialization {
             // OnceLock waits for a worker already compiling this pipeline,
@@ -644,7 +691,7 @@ static AVAILABLE: Condvar = Condvar::new();
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
-    if p.queue_state.load(Ordering::Relaxed) >= priority {
+    if p.queue_state.load(Ordering::Relaxed) >= priority || p.retry_waits() {
         return;
     }
     if !workers() {

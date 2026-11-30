@@ -69,7 +69,7 @@ Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080
 > Self-assessed using the public [PortWatch VI](https://portwatch-vi.xyz/) scoring model (`50` base pts for milestones `Groundwork → Playable` + `17.5` Story + `12.5` Rendering + `10` Performance + `10` Stability). `VIctory-Hydra` is a self-reported community branch, not independently ranked on PortWatch.
 
 <p align="center">
-  <img src="docs/progress-en.svg" alt="VIctory-Hydra PortWatch-style progress tracker — 86.7%" width="100%">
+  <img src="docs/progress-en.svg" alt="VIctory-Hydra PortWatch-style progress tracker — 87.1%" width="100%">
 </p>
 
 ### Subsystem Breakdown (Measured Locally)
@@ -78,9 +78,9 @@ Verified on real **RTX 3060 12 GB + Ryzen 5 5600X** hardware (`--release`, `1080
 | **Milestones (`0–50%`)** | `50.0 / 50.0 pts` (`100%`) | `Groundwork` ● `Exe runs` ● `First frame` ● `Main menu` ● `In the world` ● `Playable` *(early/experimental)* |
 | **Story progress (`17.5 pts`)** | `6.1 / 17.5 pts` (`35%`) | Prologue cleared; open-world gameplay & HUD active (still early for full campaign runs) |
 | **Rendering (`12.5 pts`)** | `11.8 / 12.5 pts` (`94%`) | Stage 15 RAGE 9 patches, Enhanced Barriers, Scoped Sync, VRS Tier 2, Tiled SH GI, DXIL `4031`, DLSS Perf + FSR 3 FG 2x (0% visual loss) |
-| **Performance (`10.0 pts`)** | `9.3 / 10.0 pts` (`93%`) | **Wave 1+2A (`+34.6%` heavy-driving FPS / `+85.5%` 10% lows, `-30%` copy-back)**, `bcpack-v2` **`-54%` world load (`217s`)**, live **NVIDIA Reflex (`On+Boost`)** + `GPU_RO_SKIP`, `#666`, `QueueMarks`, `TEXSPK=8`, `PASSES_HOT=1` |
-| **Stability (`10.0 pts`)** | `9.5 / 10.0 pts` (`95%`) | `CARD_AWAKE=0` (0 TDRs), `Flight` single-flight shader dedup, `SUBMIT_FRAMES=2`, 16 GB RAM `autotune.ps1`, `65/65` descriptor + `18/18` xmem + `14/14` streamline tests green on RTX 3060 |
-| **Total** | **`86.7%`** | **Stage 15 + Wave 1/2A — Active Development** |
+| **Performance (`10.0 pts`)** | `9.5 / 10.0 pts` (`95%`) | **Waves 1–2B (`+34.6%` W1 + `+14.0%` W2B steady driving FPS → `16.3 avg / 17.1 pk`, `-21.9%` prep)**, `bcpack-v2` **`-55%` world load (`212s`)**, live **NVIDIA Reflex (`On+Boost`)**, `UAV_POOL`, `VICTORY_TEARING`, `GPU_RO_SKIP`, `#666`, `QueueMarks`, `TEXSPK=8`, `PASSES_HOT=1` |
+| **Stability (`10.0 pts`)** | `9.7 / 10.0 pts` (`97%`) | `compilemem`/`memguard`/`fetchmem` OOM guards, `CARD_PRESSURE` + `ROOM_REAL` + `FIRST_UPLOAD_MB=128` + `SHARED_PRESSURE`, staggered `ALLOCATOR_TRIM` on `≤18 GB RAM`, `CARD_AWAKE=0` (0 TDRs), `Flight` dedup, `25/25` W2B + `65/65` descriptor tests green |
+| **Total** | **`87.1%`** | **Stage 15 + Waves 1/2A/2B — Active Development** |
 
 ### Reference Hardware (Primary Test Rig)
 | Component | Specification |

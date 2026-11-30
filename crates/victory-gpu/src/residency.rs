@@ -6,9 +6,11 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_TIGHT: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static PHYSICAL_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn memory_status() -> Option<MEMORYSTATUSEX> {
+pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
     let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
@@ -103,13 +105,60 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+/// Whether the PC's memory shared with the card (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`,
+/// half the PC's RAM) is within 768 MiB of its budget (releases at 1280 MiB below).
+/// `VICTORY_SHARED_PRESSURE=0`: off.
+fn shared_tight(was: bool) -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_PRESSURE").is_none_or(|v| v != "0")) {
+        return false;
+    }
+    let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else {
+        return false;
+    };
+    let margin = if was { 1280 * MIB } else { 768 * MIB };
+    budget > 0 && used.saturating_add(margin) > budget
+}
+
+/// True while non-local (shared GPU/system) memory is tight under `VICTORY_SHARED_PRESSURE`.
+pub(crate) fn shared_pressed() -> bool {
+    SHARED_TIGHT.load(Ordering::Relaxed)
+}
+
+/// Most recently observed available physical RAM (bytes), or `u64::MAX` before first sample.
+pub(crate) fn physical_free() -> u64 {
+    PHYSICAL_FREE.load(Ordering::Relaxed)
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    PHYSICAL_FREE.store(physical, Ordering::Relaxed);
+    let was_shared = SHARED_TIGHT.load(Ordering::Relaxed);
+    let shared = shared_tight(was_shared);
+    if shared != was_shared {
+        SHARED_TIGHT.store(shared, Ordering::Relaxed);
+    }
+    if shared {
+        let (went, bytes) = crate::texture::let_go_staging(500);
+        crate::host::drop_spare_chunks();
+        if !was_shared {
+            let mem = crate::host::host().and_then(|h| h.video_memory());
+            tracing::warn!(
+                shared_used_mib = mem.map_or(0, |m| m[3] >> 20),
+                shared_budget_mib = mem.map_or(0, |m| m[2] >> 20),
+                staging_let_go = went,
+                staging_freed_mib = bytes >> 20,
+                "the PC's memory shared with the card is within 768 MB of its budget: idle staging let go, new textures above their floor wait (VICTORY_SHARED_PRESSURE, on unless =0)"
+            );
+        }
+    } else if was_shared {
+        tracing::info!("shared GPU/system memory pressure cleared");
+    }
     let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
+    let pressure = next_pressure(was, physical, commit) || shared;
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -118,6 +167,7 @@ pub(crate) fn refresh() {
                 frame = crate::frame::current(),
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
+                shared_tight = shared,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,

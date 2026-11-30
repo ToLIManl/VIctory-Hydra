@@ -98,6 +98,12 @@ pub mod queue;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod replay;
 #[cfg(windows)]
+mod compilemem;
+#[cfg(windows)]
+mod fetchmem;
+#[cfg(windows)]
+mod memguard;
+#[cfg(windows)]
 mod residency;
 mod rootsig;
 pub mod resource;

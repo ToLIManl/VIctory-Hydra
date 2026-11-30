@@ -479,11 +479,13 @@ impl HostList {
         Some(between)
     }
 
-    /// A buffer on the card for this recording alone.
+    /// A buffer on the card for this recording alone (returned to `uav_pool`
+    /// after `between_common` transitions it back to `COMMON` at list close).
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
-        let buffer = host.uav_buffer(len.next_multiple_of(1 << 16))?;
+        let size = super::uav_pool::uav_bucket_size(len);
+        let buffer = super::uav_pool::take_uav(host, size)?;
         name(&buffer, || "bytes between copies".into());
-        self.keep(&buffer);
+        self.deferred().between_uavs.push((buffer.clone(), size));
         Some(buffer)
     }
 }

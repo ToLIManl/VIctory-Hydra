@@ -1740,10 +1740,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     // (With the tiles of the copies made level by level, whose own bytes
     // count as none: `crate::tiles`.)
     let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
-        return filled < limit;
-    }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
+    // When shared GPU/system memory is tight (staging lives there), hold new
+    // textures above their floor until pressure clears (`VICTORY_SHARED_PRESSURE`).
+    if crate::residency::shared_pressed() {
+        return filled < floor;
+    }
+    if let Some(limit) = limit {
+        return filled < limit && (filled < floor || !near_real_budget(memory));
+    }
     if filled < floor {
         return true;
     }
@@ -1752,9 +1757,128 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // (`crate::shadow::card_room_kept`) and for the render targets a
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
-        Some([budget, used, ..]) => weighed(budget, used) < budget / 100 * room_percent(),
+        Some([budget, used, ..]) => {
+            let credited = weighed(budget, used) < budget / 100 * room_percent();
+            // Process VRAM usage within 256 MiB of DXGI budget while fragmented
+            // pool free-space made `weighed` look below the line (`VICTORY_ROOM_REAL`,
+            // on unless `=0`). Ported from readmet3xt-lab/foxhound commit 4349ab56
+            // (GPL-3.0-or-later).
+            if real_budget_blocks(credited, budget, used) {
+                let n = ROOM_REAL.fetch_add(1, Relaxed) + 1;
+                let on = room_real_on();
+                if n == 1 || n.is_multiple_of(20_000) {
+                    tracing::info!(
+                        times = n,
+                        in_use_mb = used >> 20,
+                        budget_mb = budget >> 20,
+                        free_in_blocks_mb = crate::pool::texture_room() >> 20,
+                        refused = on,
+                        "room for textures by what lies free in texture blocks alone: the card's memory in use is at its budget (VICTORY_ROOM_REAL, on unless =0, says no room then)"
+                    );
+                }
+                return room_allowed(credited, budget, used, on);
+            }
+            credited
+        }
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn room_real_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ROOM_REAL").is_none_or(|v| v != "0"))
+}
+
+#[cfg(any(windows, test))]
+const REAL_MARGIN: u64 = 256 << 20;
+
+#[cfg(windows)]
+static ROOM_REAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(windows)]
+fn near_real_budget(memory: Option<[u64; 4]>) -> bool {
+    let Some([budget, used, ..]) = memory else { return false };
+    budget != 0 && used.saturating_add(REAL_MARGIN) > budget && room_real_on()
+}
+
+/// Whether `credited` found room only by subtracting fragmented free space in
+/// texture blocks while process VRAM usage is within [`REAL_MARGIN`] of
+/// `budget` (inclusive) or over it.
+///
+/// Ported from `readmet3xt-lab/foxhound` commit `4349ab56` (GPL-3.0-or-later).
+#[cfg(any(windows, test))]
+fn real_budget_blocks(credited: bool, budget: u64, used: u64) -> bool {
+    credited && used >= budget.saturating_sub(REAL_MARGIN)
+}
+
+#[cfg(any(windows, test))]
+fn room_allowed(credited: bool, budget: u64, used: u64, guard_on: bool) -> bool {
+    credited && !(guard_on && real_budget_blocks(credited, budget, used))
+}
+
+/// `VICTORY_TEXTURE_FIRST_UPLOAD_MB` (default 128, 0..=512): bounded allowance
+/// over the texture room line for slots that have never had a host texture yet
+/// (avoiding black faces/props when near budget). `0` keeps the strict line.
+#[cfg(windows)]
+fn first_upload_allowance_mb() -> u64 {
+    static ALLOWANCE_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ALLOWANCE_MB.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_FIRST_UPLOAD_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .clamp(0, 512)
+    })
+}
+
+/// Bounded first-upload room check for bindless slots that have never had a
+/// host texture yet. Never bypasses an explicit `VICTORY_TEXTURE_BUDGET_MB`,
+/// shared-memory pressure, or whole-card DXGI VRAM headroom.
+#[cfg(windows)]
+pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::residency::shared_pressed() {
+        return false;
+    }
+    let allowance_mb = first_upload_allowance_mb();
+    if allowance_mb == 0 {
+        return false;
+    }
+    if std::env::var_os("VICTORY_TEXTURE_BUDGET_MB")
+        .and_then(|v| v.to_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        .is_some()
+    {
+        return false;
+    }
+    let Some([budget, used, ..]) = memory else {
+        return false;
+    };
+    if budget == 0 {
+        return false;
+    }
+    let pct = room_percent();
+    let line = budget / 100 * pct;
+    // Allow up to `allowance_mb` above the room line, capped at 80% on lower
+    // room lines or `pct + 4%` (max 92%) on high-VRAM 88% profiles.
+    let cap_pct = pct.saturating_add(4).clamp(80, 92);
+    let ceiling = line.saturating_add(allowance_mb << 20).min(budget / 100 * cap_pct);
+    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
+    if filled.saturating_add(reserve) >= ceiling {
+        return false;
+    }
+    let free_blocks = crate::pool::texture_room();
+    let new_card_bytes = reserve.saturating_sub(free_blocks);
+    let widest_free = if used >= budget { crate::pool::texture_widest_free() } else { u64::MAX };
+    let needs_new_block = new_card_bytes > 0 || reserve > widest_free;
+    let hard_budget = if std::env::var_os("VICTORY_FRAMEGEN").is_some_and(|v| v == "1") {
+        budget / 100 * 88
+    } else if std::env::var_os("VICTORY_FSR_FRAMEGEN").is_some_and(|v| v == "1") {
+        budget.saturating_sub(512 << 20)
+    } else {
+        budget
+    };
+    !(needs_new_block && used.saturating_add(new_card_bytes) >= hard_budget)
 }
 
 /// One texture pool block (`crate::pool::BLOCK`).
@@ -2290,6 +2414,46 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
 /// it; a thread that asked for it and has not yet recorded its use (which
 /// makes the list or the slot hold it) is protected by that idle time alone.
 /// Every caller uses it at once, within the title's call.
+/// Real DXGI VRAM guard (`VICTORY_CARD_PRESSURE`, on unless `=0`): when total
+/// process VRAM usage (textures + render targets + DLSS + FSR FG + buffers)
+/// comes within 384 MiB of DXGI budget (or within `max(8%, 768 MiB)` while
+/// shared RAM is tight), evicts texture copies idle >= 1.5 s oldest-first until
+/// usage drops 768 MiB below budget.
+#[cfg(windows)]
+fn card_pressure(memory: Option<[u64; 4]>, idle_ms: u64, most: u64) -> (u64, u64) {
+    const NEAR: u64 = 384 << 20;
+    const AIM: u64 = 768 << 20;
+    const IDLE_MS: u64 = 1_500;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TIMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Some([budget, used, ..]) = memory else {
+        return (idle_ms, most);
+    };
+    let shared = crate::residency::shared_pressed();
+    let aim = if shared { (budget / 100 * 8).max(AIM) } else { AIM };
+    if budget == 0 || (used.saturating_add(NEAR) <= budget && !(shared && used.saturating_add(aim) > budget)) {
+        return (idle_ms, most);
+    }
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_PRESSURE").is_none_or(|v| v != "0")) {
+        return (idle_ms, most);
+    }
+    let want = used.saturating_sub(budget.saturating_sub(aim)).max(1);
+    let n = TIMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(500) {
+        tracing::info!(
+            times = n,
+            in_use_mb = used >> 20,
+            budget_mb = budget >> 20,
+            to_free_mb = want >> 20,
+            "the card is within 384 MB of its budget: idle texture copies go, the longest idle first (VICTORY_CARD_PRESSURE, on unless =0)"
+        );
+    }
+    if idle_ms <= IDLE_MS && most == u64::MAX {
+        return (idle_ms, most);
+    }
+    (idle_ms.min(IDLE_MS), if most == u64::MAX { want } else { most.max(want) })
+}
+
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
@@ -2319,6 +2483,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => crate::host::vram_keep(budget, weighed(budget, used)),
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    let (idle_ms, most) = card_pressure(memory, idle_ms, most);
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);

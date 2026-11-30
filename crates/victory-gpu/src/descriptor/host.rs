@@ -2705,6 +2705,15 @@ impl HostHeap {
         self.made.get(index) == Some(key) && self.kept_in(index).is_some()
     }
 
+    /// Whether host slot `index` currently keeps any host texture copy.
+    pub(crate) fn texture_slot_has_copy(&self, index: u32) -> bool {
+        if index >= self.count {
+            return false;
+        }
+        let _made = self.made.lock(index);
+        self.kept_in(index).is_some()
+    }
+
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
     /// placed textures whose first level with memory changed since the
     /// last call ([`levels_changed`]), each from the view it was made
