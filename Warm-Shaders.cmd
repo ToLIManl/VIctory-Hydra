@@ -5,15 +5,17 @@ setlocal EnableExtensions DisableDelayedExpansion
 :: Run after updating your GPU driver or rebuilding the runtime to avoid in-game compile hitches.
 
 if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
+set "VICTORY_ROOT=%~dp0"
 if not defined VICTORY_CACHE_DIR if exist "%~dp0victory.toml" (
-  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "foreach($l in Get-Content '%~dp0victory.toml'){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
+  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "$f=Join-Path $env:VICTORY_ROOT 'victory.toml'; foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*[''""]?([^''""#\r\n]+)[''""]?'){ $Matches[1].Trim(); break } }"`) do set "VICTORY_CACHE_DIR=%%C"
 )
 if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
-if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=6"
-if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=4031"
-if not defined VICTORY_LDS_ANALYZE set "VICTORY_LDS_ANALYZE=1"
-if not defined VICTORY_LDS_WRITE_ONLY_OK set "VICTORY_LDS_WRITE_ONLY_OK=1"
-if not defined VICTORY_LIBRARY_STATIC_SAMPLERS set "VICTORY_LIBRARY_STATIC_SAMPLERS=1"
+if not defined VICTORY_PIPELINE_WORKERS (
+  for /f "usebackq delims=" %%J in (`powershell -NoProfile -Command "$ram=[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB); $cores=[int]$env:NUMBER_OF_PROCESSORS; if($cores -lt 2){$cores=4}; $j=[math]::Max(2,[math]::Min(6,[math]::Floor($cores*2/3))); if($ram -gt 0 -and $ram -le 18){$j=[math]::Min($j,3)}; $j"`) do set "VICTORY_PIPELINE_WORKERS=%%J"
+)
+if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
+:: Share the exact shader-translation & pipeline env defaults with Play-VIctory.cmd so cache keys always match.
+if exist "%~dp0scripts\shader-env.cmd" call "%~dp0scripts\shader-env.cmd"
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
 set "runner="

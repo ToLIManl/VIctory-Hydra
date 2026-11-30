@@ -145,7 +145,9 @@ fn apply_menu_settings() {
                 {
                     std::env::set_var("VICTORY_FSR_FRAMEGEN", "1");
                 }
-                if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none() {
+                if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none()
+                    && std::env::var_os("VICTORY_TEXTURE_ROOM_PERCENT").is_none()
+                {
                     std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", "88");
                 }
             } else {
@@ -158,7 +160,13 @@ fn apply_menu_settings() {
                     }
                 }
                 if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none() {
-                    std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", "80");
+                    // Cap at 80% while FG is on so FG buffers keep VRAM headroom,
+                    // without raising a lower autotune/user cap (e.g. 70% / 78% on 4-8 GB GPUs).
+                    let existing: Option<u32> = std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
+                        .ok()
+                        .and_then(|v| v.trim().parse().ok());
+                    let target = existing.map_or(80, |v| v.min(80));
+                    std::env::set_var("VICTORY_TEXTURE_ROOM_PERCENT", target.to_string());
                 }
             }
         }

@@ -100,9 +100,8 @@ if not defined VICTORY_ENHANCED_BARRIERS set "VICTORY_ENHANCED_BARRIERS=1"
 if not defined VICTORY_VRS set "VICTORY_VRS=soft"
 if not defined VICTORY_CARD_COMPARE_EVERY set "VICTORY_CARD_COMPARE_EVERY=60"
 if not defined VICTORY_CARD_COMPARE_EVERY_AHEAD set "VICTORY_CARD_COMPARE_EVERY_AHEAD=0"
-if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=4031"
-if not defined VICTORY_LDS_ANALYZE set "VICTORY_LDS_ANALYZE=1"
-if not defined VICTORY_LDS_WRITE_ONLY_OK set "VICTORY_LDS_WRITE_ONLY_OK=1"
+:: Shared shader-translation & pipeline-library defaults (kept in lockstep with Warm-Shaders.cmd)
+if exist "%~dp0scripts\shader-env.cmd" call "%~dp0scripts\shader-env.cmd"
 :: Stage 12-15 visually-verified Max-FPS RAGE 9 GPU tuning (also live/restart-toggleable in F1 menu)
 if not defined VICTORY_LOW_SHADOWS set "VICTORY_LOW_SHADOWS=1024"
 if not defined VICTORY_LOW_VOLUMETRIC set "VICTORY_LOW_VOLUMETRIC=1"

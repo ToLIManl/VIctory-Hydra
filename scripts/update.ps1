@@ -56,6 +56,31 @@ try {
         Write-Host "[INFO] No personal override files present yet (victory.toml / victory-settings.txt / victory.user.cmd)."
     }
 
+    # Helper: run git without PowerShell 5.1 turning stderr lines into terminating errors under $ErrorActionPreference='Stop'
+    function Invoke-GitCapture {
+        param([string[]]$GitArgs)
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        try {
+            $out = & git @GitArgs 2>&1
+            $rc = $LASTEXITCODE
+            return [pscustomobject]@{
+                ExitCode = $rc
+                Text     = (($out | ForEach-Object { "$_" }) -join "`n").Trim()
+                Lines    = @($out | ForEach-Object { "$_" })
+            }
+        } finally {
+            $ErrorActionPreference = $prev
+        }
+    }
+
+    function Abort-StaleRebase {
+        if ((Test-Path (Join-Path $root '.git\rebase-merge')) -or (Test-Path (Join-Path $root '.git\rebase-apply'))) {
+            Write-Host "[RECOVER] Aborting interrupted git rebase..." -ForegroundColor Yellow
+            $null = Invoke-GitCapture @('rebase', '--abort')
+        }
+    }
+
     # 2. Pull latest repository changes safely
     $beforeHead = $null
     $afterHead = $null
@@ -66,50 +91,85 @@ try {
             Write-Host "[WARN] Git repository not found (.git missing). If using a portable ZIP, download the latest Release ZIP" -ForegroundColor Yellow
             Write-Host "       and extract over this folder (your victory-settings.txt / victory.toml / cache stay intact)." -ForegroundColor Yellow
         } else {
-            $beforeHead = (& git rev-parse --short HEAD 2>$null).Trim()
+            $wt = Invoke-GitCapture @('rev-parse', '--is-inside-work-tree')
+            if ($wt.ExitCode -ne 0 -or $wt.Text -ne 'true') {
+                if ($wt.Text -match 'dubious ownership') {
+                    Write-Host "[ERROR] Git refused this folder due to Windows drive ownership (dubious ownership)." -ForegroundColor Red
+                    Write-Host "        Run once and re-run Update-VIctory.cmd:" -ForegroundColor Yellow
+                    Write-Host "          git config --global --add safe.directory `"$root`"" -ForegroundColor Cyan
+                } else {
+                    Write-Host "[ERROR] Git check failed: $($wt.Text)" -ForegroundColor Red
+                }
+                throw "Git repository check failed (exit $($wt.ExitCode))."
+            }
+
+            Abort-StaleRebase
+
+            $bh = Invoke-GitCapture @('rev-parse', '--short', 'HEAD')
+            $beforeHead = if ($bh.ExitCode -eq 0) { $bh.Text } else { $null }
             if ([string]::IsNullOrWhiteSpace($Branch)) {
-                $curr = (& git branch --show-current 2>$null).Trim()
+                $br = Invoke-GitCapture @('rev-parse', '--abbrev-ref', 'HEAD')
+                $curr = if ($br.ExitCode -eq 0 -and $br.Text -ne 'HEAD') { $br.Text } else { '' }
                 $Branch = if ([string]::IsNullOrWhiteSpace($curr)) { 'main' } else { $curr }
             }
 
-            $dirtyTracked = & git status --porcelain --untracked-files=no 2>$null
-            if ($dirtyTracked) {
-                $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+            $dirty = Invoke-GitCapture @('status', '--porcelain', '--untracked-files=no')
+            if ($dirty.ExitCode -eq 0 -and -not [string]::IsNullOrWhiteSpace($dirty.Text)) {
                 Write-Host "[SAVE] Stashing local tracked edits before pull..." -ForegroundColor Cyan
-                & git stash push -m "victory-user-backup-$stamp"
-                if ($LASTEXITCODE -eq 0) {
+                $st = Invoke-GitCapture @('stash', 'push', '-m', "victory-user-backup-$stamp")
+                if ($st.ExitCode -eq 0) {
                     $stashed = $true
                 } else {
-                    throw "Could not stash local edits before updating (exit $LASTEXITCODE)."
+                    throw "Could not stash local edits before updating (exit $($st.ExitCode)): $($st.Text)"
                 }
             }
 
-            Write-Host "[PULL] Updating $Remote/$Branch ..."
-            & git pull --ff-only $Remote $Branch
-            if ($LASTEXITCODE -ne 0) {
-                Write-Host "[INFO] Fast-forward skipped (local history diverged); trying git pull --rebase ..." -ForegroundColor Yellow
-                & git pull --rebase $Remote $Branch
-                if ($LASTEXITCODE -ne 0) {
-                    if ($stashed) {
-                        Write-Host "[WARN] Local edits remain safely in git stash (`git stash list`)." -ForegroundColor Yellow
-                    }
-                    throw "git pull failed (exit $LASTEXITCODE). Check your network or branch state."
+            $upstream = "$Remote/$Branch"
+            Write-Host "[PULL] Fetching $upstream ..."
+            $fe = Invoke-GitCapture @('fetch', $Remote, $Branch)
+            if ($fe.ExitCode -ne 0) {
+                if ($stashed) {
+                    Write-Host "[WARN] Local edits remain safely in git stash (see: git stash list)." -ForegroundColor Yellow
+                }
+                throw "git fetch $Remote $Branch failed (exit $($fe.ExitCode)): $($fe.Text)"
+            }
+
+            $anc = Invoke-GitCapture @('merge-base', '--is-ancestor', 'HEAD', $upstream)
+            if ($anc.ExitCode -eq 0) {
+                $mg = Invoke-GitCapture @('merge', '--ff-only', $upstream)
+                if ($mg.ExitCode -ne 0) {
+                    throw "git merge --ff-only $upstream failed (exit $($mg.ExitCode)): $($mg.Text)"
+                }
+            } else {
+                # Upstream history was rewritten (e.g. force-push) or local commits diverged.
+                # Never leave the repo stuck in rebase conflicts; preserve previous HEAD in a backup branch.
+                $bkBranch = "victory-backup-$stamp"
+                $null = Invoke-GitCapture @('branch', $bkBranch, 'HEAD')
+                Write-Host "[INFO] Upstream history diverged or was rewritten; previous HEAD saved in branch '$bkBranch'." -ForegroundColor Yellow
+                Write-Host "[PULL] Resetting working branch cleanly to $upstream ..." -ForegroundColor Cyan
+                $rs = Invoke-GitCapture @('reset', '--hard', $upstream)
+                if ($rs.ExitCode -ne 0) {
+                    throw "git reset --hard $upstream failed (exit $($rs.ExitCode)): $($rs.Text)"
                 }
             }
 
             if ($stashed) {
                 Write-Host "[RESTORE] Re-applying your local tracked edits..."
-                & git stash pop
-                if ($LASTEXITCODE -ne 0) {
+                $pop = Invoke-GitCapture @('stash', 'pop')
+                if ($pop.ExitCode -ne 0) {
+                    $sl = Invoke-GitCapture @('stash', 'list', '-n', '1')
                     Write-Host "[WARN] Could not auto-merge your tracked file edits with the new update." -ForegroundColor Yellow
-                    Write-Host "       Restoring clean updated files while keeping your old edits in git stash (`git stash list`)." -ForegroundColor Yellow
+                    Write-Host "       Restoring clean updated files while keeping your old edits in git stash:" -ForegroundColor Yellow
+                    if ($sl.Text) { Write-Host "       $($sl.Text)" -ForegroundColor Cyan }
                     Write-Host "       Tip: put custom env settings in victory.user.cmd or victory.toml so they never conflict." -ForegroundColor Yellow
-                    & git reset --merge
+                    $null = Invoke-GitCapture @('reset', '--merge')
                 }
             }
 
-            $afterHead = (& git rev-parse --short HEAD 2>$null).Trim()
-            if ($beforeHead -eq $afterHead) {
+            $ah = Invoke-GitCapture @('rev-parse', '--short', 'HEAD')
+            $afterHead = if ($ah.ExitCode -eq 0) { $ah.Text } else { $null }
+            if ($beforeHead -and $beforeHead -eq $afterHead) {
                 Write-Host "[OK]   Already up to date ($afterHead)." -ForegroundColor Green
             } else {
                 Write-Host "[OK]   Updated commits: $beforeHead -> $afterHead" -ForegroundColor Green
@@ -207,5 +267,11 @@ try {
     Write-Host "  Personal config : preserved (victory.toml / victory-settings.txt / victory.user.cmd)"
     Write-Host "  Next            : Run .\Play-VIctory.cmd (and .\Warm-Shaders.cmd after a world run)"
 } finally {
+    if ($hasGit -and ((Test-Path (Join-Path $root '.git\rebase-merge')) -or (Test-Path (Join-Path $root '.git\rebase-apply')))) {
+        $prev = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        & git rebase --abort 2>$null | Out-Null
+        $ErrorActionPreference = $prev
+    }
     Pop-Location
 }

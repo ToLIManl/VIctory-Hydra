@@ -141,7 +141,7 @@ pub(super) fn retire_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
     let wrapped: Vec<(SpareUav, u64)> = buffers.into_iter().map(|(b, s)| (SpareUav(b), s)).collect();
     let started = STARTED.load(Ordering::Acquire) + crate::queue::queued();
     let finished = FINISHED.load(Ordering::Acquire);
-    if started <= finished {
+    if super::bury_lag() == 0 && started <= finished {
         give_uavs_wrapped(wrapped);
         return;
     }
