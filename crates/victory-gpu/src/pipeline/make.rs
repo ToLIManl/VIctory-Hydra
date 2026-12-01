@@ -65,6 +65,10 @@ pub(crate) struct Pending {
     required_initialization: bool,
     /// Why this pipeline is intentionally skipped (e.g. RT resolve without BVH).
     left_out: Option<&'static str>,
+    /// Live-toggleable skip classifications (F1 menu / Hydra Control).
+    is_hair: bool,
+    is_water_light: bool,
+    is_bvh_trace: bool,
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
@@ -81,6 +85,7 @@ fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
         || shaders.iter().any(|s| s.stage == "compute" && s.hash == "61e54e90adccaf6a")
 }
 
+#[cfg(test)]
 fn bvh_only_skin(shaders: &[Arc<Shader>]) -> bool {
     bvh_only_skin_with(super::hair_enabled(), shaders)
 }
@@ -108,41 +113,84 @@ fn bvh_only_trace(shaders: &[Arc<Shader>]) -> bool {
     })
 }
 
-/// Shader hashes whose pipelines are left out in every build
-/// (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`). E.g. `02384a60fda6f2d0`
-/// (`CS_DefragHeap_ComputeRelocations`) and `731a39171b568298` (heat haze).
-fn leave_out() -> &'static [String] {
-    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    HASHES.get_or_init(|| {
-        std::env::var("VICTORY_LEAVE_OUT")
-            .unwrap_or_default()
-            .split(',')
-            .map(|h| h.trim().to_ascii_lowercase())
-            .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-            .collect()
+/// Shader hashes whose pipelines are left out (`VICTORY_LEAVE_OUT=<16 hex digits>[,..]`,
+/// live-editable via [`set_leave_out_live`]).
+static LEAVE_OUT_LOCK: OnceLock< std::sync::RwLock<Vec<String>> > = OnceLock::new();
+
+fn parse_leave_out(spec: &str) -> Vec<String> {
+    spec.split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .collect()
+}
+
+fn leave_out_lock() -> &'static std::sync::RwLock<Vec<String>> {
+    LEAVE_OUT_LOCK.get_or_init(|| {
+        let init = std::env::var("VICTORY_LEAVE_OUT").unwrap_or_default();
+        std::sync::RwLock::new(parse_leave_out(&init))
     })
+}
+
+pub(super) fn set_leave_out_live(value: &str) {
+    let mut g = leave_out_lock().write().unwrap_or_else(|e| e.into_inner());
+    *g = parse_leave_out(value);
+}
+
+fn in_leave_out(shaders: &[Arc<Shader>]) -> bool {
+    let g = leave_out_lock().read().unwrap_or_else(|e| e.into_inner());
+    !g.is_empty() && shaders.iter().any(|s| g.contains(&s.hash))
 }
 
 /// Tiled water volume light (`water_shading:CS_TransmissionVolumetrics_Tiled`
 /// and `_Tiled_LocalLights`): 64-lane wave shaders that on 32-lane NVIDIA hosts
 /// produce dark blocks on open water and burn ~15-25 ms of GPU time/frame.
-/// Left out by default on 32-lane hosts; `VICTORY_WATER_LIGHT=1` re-enables them.
+/// Left out by default on 32-lane hosts; `VICTORY_WATER_LIGHT=1` re-enables them live.
 const WATER_LIGHT: [&str; 2] = ["5dc3b25986622949", "6f225b641c5b0708"];
+static WATER_LIGHT_STATE: AtomicU8 = AtomicU8::new(0);
+static SKIP_RT_TRACE_STATE: AtomicU8 = AtomicU8::new(0);
 
-fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    !*ASKED.get_or_init(|| std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1"))
-        && victory_shader::emit::host_settings()[0] == 32
+fn water_light_enabled() -> bool {
+    match WATER_LIGHT_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_WATER_LIGHT").is_some_and(|v| v == "1");
+            WATER_LIGHT_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+pub(super) fn set_water_light_live(on: bool) {
+    WATER_LIGHT_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn skip_rt_trace_enabled() -> bool {
+    static HAS_BUILDER: OnceLock<bool> = OnceLock::new();
+    if *HAS_BUILDER.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+        return false;
+    }
+    match SKIP_RT_TRACE_STATE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = std::env::var_os("VICTORY_SKIP_RT_TRACE").is_some_and(|v| v == "1");
+            SKIP_RT_TRACE_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+pub(super) fn set_skip_rt_trace_live(on: bool) {
+    SKIP_RT_TRACE_STATE.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+
+fn is_water_light_shader(shaders: &[Arc<Shader>]) -> bool {
+    victory_shader::emit::host_settings()[0] == 32
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
-    if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
-        return Some("named in VICTORY_LEAVE_OUT, left out");
-    }
-    if water_light_left_out(shaders) {
-        return Some("the water's tiled light on a host of 32-lane waves (dark blocks; VICTORY_WATER_LIGHT=1 runs it), left out");
-    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
@@ -176,20 +224,8 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
         // Opt-in only (`VICTORY_SKIP_RT_SKIN=1`): never drop character skinning/hair by default.
         std::env::var_os("VICTORY_SKIP_RT_SKIN").is_some_and(|v| v == "1")
     });
-    if skip_skin && bvh_only_skin(shaders) {
+    if skip_skin && bvh_only_skin_with(true, shaders) {
         return Some("BVH-only skinning skipped by VICTORY_SKIP_RT_SKIN=1");
-    }
-    static SKIP_RT_TRACE: OnceLock<bool> = OnceLock::new();
-    let skip_trace = *SKIP_RT_TRACE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
-            return false;
-        }
-        // Opt-in only (`VICTORY_SKIP_RT_TRACE=1`).
-        std::env::var_os("VICTORY_SKIP_RT_TRACE").is_some_and(|v| v == "1")
-    });
-    if skip_trace && bvh_only_trace(shaders) {
-        return Some("BVH-only ray trace skipped by VICTORY_SKIP_RT_TRACE=1");
     }
     if denied(shaders) {
         return Some("listed in VICTORY_DENY_PIPELINES / VICTORY_DENY_PIPELINES_FILE");
@@ -270,12 +306,19 @@ impl Pending {
             && shaders.iter().all(|s| s.stage != "mesh"))
             || scene_input;
         let left_out = left_out(&shaders);
+        let is_hair = shaders.iter().any(|s| super::is_hair_strand_bytes(&s.container))
+            || named(&shaders, b"CSGenerateHairVB");
+        let is_water_light = is_water_light_shader(&shaders);
+        let is_bvh_trace = bvh_only_trace(&shaders);
         Pending {
             screen,
             early_depth,
             scene_input,
             required_initialization,
             left_out,
+            is_hair,
+            is_water_light,
+            is_bvh_trace,
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
@@ -292,6 +335,13 @@ impl Pending {
 
     pub(super) fn key(&self) -> &str {
         &self.key
+    }
+
+    pub(super) fn live_skipped(&self) -> bool {
+        (self.is_hair && !super::hair_enabled())
+            || (self.is_water_light && !water_light_enabled())
+            || (self.is_bvh_trace && skip_rt_trace_enabled())
+            || in_leave_out(&self.shaders)
     }
 
     fn make(&self) {
@@ -516,7 +566,7 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.live_skipped() {
         return None;
     }
     // A still-pending pipeline was requested by the title too. Prewarm it
@@ -561,7 +611,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// worker without blocking the caller so masked draws fall back to the plain
 /// pipeline meanwhile (and marks it used for next-run library prewarm).
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.live_skipped() {
         return None;
     }
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -579,7 +629,7 @@ pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.live_skipped() {
         return false;
     }
     p.make();
@@ -590,7 +640,7 @@ pub(crate) fn now(p: &Arc<Pending>) -> bool {
 /// run drew with it (during loading, so the world's first frames find it),
 /// or if it is a confirmed opening-scene / bake producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if p.left_out.is_some() {
+    if p.left_out.is_some() || p.live_skipped() {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
@@ -616,6 +666,22 @@ fn shared_budget() -> bool {
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let raster = !screen && p.graphics.is_some();
+    let burst = crate::ui_burst_active();
+    let c_live = if burst {
+        compute_live_budget().max(Duration::from_millis(45))
+    } else {
+        compute_live_budget()
+    };
+    let s_live = if burst {
+        screen_live_budget().max(Duration::from_millis(90))
+    } else {
+        screen_live_budget()
+    };
+    let r_budget = if burst {
+        raster_wait_budget().max(Duration::from_millis(30))
+    } else {
+        raster_wait_budget()
+    };
     let (slot, budget) = effective_wait_slot_and_budget(
         screen,
         raster,
@@ -623,10 +689,10 @@ fn wait(p: &Pending, frame: u64) {
         frame,
         boot_frames(),
         wait_budget(),
-        compute_live_budget(),
+        c_live,
         screen_budget(),
-        screen_live_budget(),
-        raster_wait_budget(),
+        s_live,
+        r_budget,
     );
     if budget.is_zero() {
         return;

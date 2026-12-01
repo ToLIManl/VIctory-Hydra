@@ -191,17 +191,47 @@ fn parse_hair_flag(value: Option<&str>) -> bool {
 }
 
 /// Whether `VICTORY_HAIR` enables the hair-strand shaders (on by default;
-/// `0`/`false`/`no`/`off` skips them).
+/// `0`/`false`/`no`/`off` skips them). Live-mutable via [`set_hair_live`].
 #[cfg(windows)]
-pub(super) fn hair_enabled() -> bool {
-    static RUN: OnceLock<bool> = OnceLock::new();
-    *RUN.get_or_init(|| parse_hair_flag(std::env::var("VICTORY_HAIR").ok().as_deref()))
+static HAIR_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(windows)]
+pub(crate) fn hair_enabled() -> bool {
+    match HAIR_STATE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = parse_hair_flag(std::env::var("VICTORY_HAIR").ok().as_deref());
+            HAIR_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn set_hair_live(on: bool) {
+    HAIR_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+pub(crate) fn set_water_light_live(on: bool) {
+    make::set_water_light_live(on);
+}
+
+#[cfg(windows)]
+pub(crate) fn set_leave_out_live(value: &str) {
+    make::set_leave_out_live(value);
+}
+
+#[cfg(windows)]
+pub(crate) fn set_skip_rt_trace_live(on: bool) {
+    make::set_skip_rt_trace_live(on);
 }
 
 /// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name (`VICTORY_HAIR=0` skips them).
+/// strands, by its name (`VICTORY_HAIR=0` skips them live via `Pending`).
 #[cfg(windows)]
-fn hair_strands(container: &[u8]) -> bool {
+pub(super) fn is_hair_strand_bytes(container: &[u8]) -> bool {
     const NAMES: [&[u8]; 18] = [
         b"InterpolateStrand",
         b"HairStrand",
@@ -222,9 +252,6 @@ fn hair_strands(container: &[u8]) -> bool {
         b"CS_CullMaskPass",
         b"CS_LodBlend",
     ];
-    if hair_enabled() {
-        return false;
-    }
     const END: &[u8] = b"_Wrapped";
     container
         .windows(END.len())
@@ -283,7 +310,7 @@ pub(super) fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> A
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 #[cfg(windows)]
-                hair: hair_strands(&bytes) || idle_without_rays(&bytes),
+                hair: idle_without_rays(&bytes),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
                 #[cfg(windows)]
@@ -852,7 +879,10 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
 
 #[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && pipeline(this).skipped
+    !this.is_null() && {
+        let p = pipeline(this);
+        p.skipped || p.host.live_skipped()
+    }
 }
 
 /// Whether one of the containers of the title pipeline `this` matches `f`

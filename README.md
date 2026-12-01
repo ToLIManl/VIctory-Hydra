@@ -12,14 +12,43 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
-  <img src="https://img.shields.io/badge/Stage-Stage%2015-ff2e7e?style=flat-square" alt="Stage 15">
-  <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
-  <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
+   <img src="https://img.shields.io/badge/Stage-Stage%2016-ff2e7e?style=flat-square" alt="Stage 16">
+   <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
+   <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
 </p>
 
 <p align="center">
   <b>Language:</b> <b>English</b> · <a href="README.ru.md">Русский (README.ru.md)</a>
 </p>
+
+---
+
+> [!IMPORTANT]
+> ### Major Update (Stage 16) — Stutter Elimination, Modern `F1` GUI, GTA 5 PC Controls & Fast Menus
+> - **Traversal Stutters Eliminated:** Fixed mid-gameplay 200–380 ms compute/screen PSO stalls (`VICTORY_COMPUTE_LIVE_WAIT_MS=12`, `VICTORY_SCREEN_LIVE_WAIT_MS=24`, `VICTORY_RASTER_WAIT_MS=4`), cross-thread borderless startup deadlocks (`Hardware: Independent Flip` active from frame 1), 32 GB shared-RAM / pagefile thrash (`-21%` page faults, `-810 MiB` RSS, `-601 MiB` VRAM), NaN/Inf reflection fireflies, FSR 3 proxy overhead when Frame Generation is OFF, and `port 6` lock contention via a lock-free resting bitmap. Walking and running across the open world now run with **zero traversal freezes**.
+> - **Honest Current Framerate (NO Frame Generation):** On our reference rig (**RTX 3060 12 GB + Ryzen 5 5600X + 32 GB RAM + HDD**, `1080p`, DLSS Performance, **Frame Generation OFF**), steady real-world gameplay averages **`~17.5–18.5 FPS`** in dense city streets (`~45.5 ms` submit) and **`~20–22 FPS`** in open views — completely raw native frames without Frame Generation latency or ghosting.
+> - **Redesigned Graphical `F1` Menu + Hardware Auto-Recommend (`★`):** Replaced the old text list with a draggable, mouse-driven GUI featuring checkboxes, sliders, a draggable vertical scrollbar (works without a mouse wheel), `[LIVE]` vs `[RESTART]` badges, `[Apply]` + `[✕]` in the top-right header, and **`[★ Default for your PC]`** auto-tuned for NVIDIA / AMD / Intel GPUs.
+> - **True GTA 5 PC Controls + Auto Mouse-Look + `victory-controls.txt`:** Fixed `Space` = Jump, `Left Shift` = Sprint, `Left Ctrl` = Crouch, `F` = Vehicle, `LMB`/`RMB` = Shoot/Aim, auto-locks mouse camera when clicking inside the game window (`Esc` / `P` / `M` / `F1` auto-unlocks; closing `F1` with `Esc` never triggers Pause), and saves custom click-to-rebind keys in a separate git-ignored `victory-controls.txt`.
+> - **Fast Pause (`Esc`) & World Map Loading:** Added a 3.5s UI shader + texture catchup burst on `Esc` / `P` / `M` / `Tab`, sticky sub-frame button tap latching so short `Esc` presses are never dropped, and elevated shader worker priority on HDD.
+
+### Recommended `F1` Settings (Golden Middle: Visuals + Smooth FPS, FG OFF)
+
+> Tip: Press **`F1`** in-game and click **`★ Default for your PC`**, then **`Apply`** (or **`Apply & Restart`** once for `[RESTART]` engine patches).
+
+| Setting (`F1` Menu) | `< 8 GB VRAM` (Entry) | `8–12 GB VRAM` (RTX 2060–3060 / RX 6600–6700 / Arc) | `16 GB+ VRAM` (RTX 4070+ / RX 7800 XT+) | Mode |
+| :--- | :---: | :---: | :---: | :---: |
+| **Output Resolution** | `1280x720` or `1600x900` | **`1920x1080`** | `1920x1080` or `2560x1440` | `RESTART` |
+| **DLSS Super Res** | `Performance` (`0.50`) | **`Performance` (`0.50`)** | `Balanced` (`0.58`) | `RESTART` |
+| **DLSS Model Preset** | `E (DLSS 3 CNN)` | **`E (DLSS 3 CNN)`** *(fastest on RTX 20/30)* | `K (DLSS 4)` *(RTX 40/50)* | `LIVE` |
+| **Frame Generation** | **`OFF (1X)`** | **`OFF (1X)`** *(best base FPS & 0 artifacts)* | `OFF (1X)` or `DLSS FG 2X` *(RTX 40+)* | `LIVE`/`RESTART` |
+| **NVIDIA Reflex** | `On + Boost` *(NVIDIA)* | **`On + Boost`** *(OFF on AMD/Intel)* | **`On + Boost`** *(NVIDIA)* | `LIVE` |
+| **Variable Rate Shading** | `2x2` or `Soft (Tier2)` | **`Soft (Tier2)`** | `Soft (Tier2)` | `LIVE` |
+| **RAGE9 Shadow Maps** | `Ultra-Low 1024px` (`2`) | **`Low 1280px` (`1`)** | `Opt 1536px` (`1536`) | `RESTART` |
+| **RAGE9 World LOD Scale** | `Low (0.25 / 287m)` | **`Opt (0.35 / 382m)`** | `Opt (0.35)` or `Stock (0.50)` | `RESTART` |
+| **RAGE9 Small-Obj Cull** | `Perf (3.0)` | **`Opt (2.0)`** | `Opt (2.0)` | `RESTART` |
+| **RAGE9 Vehicle LOD Bias** | `Perf (+1.0)` | **`Opt (+0.5)`** | `Stock (0.0)` or `Opt (+0.5)` | `RESTART` |
+| **Ambient Light / Reflect** | `Estimate 0.8` / `0.5 Cap` | **`Estimate 0.8` / `1.0 Cap`** | `Estimate 0.8` / `1.0 Cap` | `LIVE` |
+| **GPU Texture Detile** | `ON` | **`ON`** | **`ON`** | `LIVE` |
 
 ---
 

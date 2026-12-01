@@ -80,39 +80,38 @@ const FALLBACK_BUTTONS: [(u8, u32); 14] = [
     (b'H', RIGHT_STICK),
 ];
 
-/// Opt-in GTA V PC-style keyboard bindings for the stand-in gamepad
-/// (`VICTORY_KBM_GTA=1`). Left stick stays W/A/S/D; right stick is driven by
-/// mouse look (toggled with F2 or `` ` `` / `~`) plus I/J/K/L fallback;
-/// triggers come from LMB (RT) and RMB (LT). `Host::keys()` reports specific
-/// left/right modifiers (`0xA0..=0xA5`) rather than generic `0x10..=0x12`.
-const GTA_BUTTONS: [(u8, u32); 26] = [
-    (0x1B, MENU),           // Esc (also unlocks mouse look)
-    (b'P', MENU),           // Pause / Map
-    (b'V', VIEW),           // Change camera perspective
-    (0xA0, A),              // Left Shift: Sprint
-    (0xA1, A),              // Right Shift: Sprint
-    (0x0D, A),              // Enter: Confirm (menus)
-    (0x20, X),              // Space: Jump / Climb / Vault
-    (b'X', X),              // X fallback
-    (b'R', B),              // Reload / Melee
-    (0x08, B),              // Backspace: Back / Cancel (menus)
-    (b'F', Y),              // Enter / Exit vehicle
-    (0x09, LEFT_SHOULDER),  // Tab: Weapon wheel (LB)
-    (b'Q', RIGHT_SHOULDER), // Q: Take cover / Handbrake (RB)
-    (0xA2, LEFT_STICK),     // Left Ctrl: Crouch / Stealth / Horn (L3)
-    (0xA3, LEFT_STICK),     // Right Ctrl: Crouch / Stealth / Horn (L3)
-    (b'C', RIGHT_STICK),    // C: Look behind / Special (R3)
-    (0x14, RIGHT_STICK),    // Caps Lock: Special (R3)
-    (b'H', RIGHT_STICK),    // H fallback (R3)
-    (b'E', RIGHT),          // E: Interact / Talk (D-pad Right)
-    (0x27, RIGHT),          // Right arrow (D-pad Right)
-    (0x26, UP),             // Up arrow: Phone (D-pad Up)
-    (b'M', UP),             // M: Phone / Menu (D-pad Up)
-    (0x28, DOWN),           // Down arrow: Character wheel / Minimap (D-pad Down)
-    (b'Z', DOWN),           // Z: Expand minimap / Character wheel (D-pad Down)
-    (0x25, LEFT),           // Left arrow (D-pad Left)
-    (b'G', LEFT),           // G: Throw / Context left (D-pad Left)
-];
+/// GTA 5 PC-style keyboard + mouse bindings for GTA 6 (`game_scarlett_master.exe`
+/// build `1.0.2.1`, empirically verified on hardware: title maps Xbox `A` = Jump /
+/// Menu Confirm, `LEFT_STICK` (`L3`) = Sprint, `B` = Crouch / Prone / Menu Back,
+/// `X` = Reload / Secondary, `Y` = Enter/Exit Vehicle, `LB` = Weapon Wheel,
+/// `RB` = Cover / Handbrake). Live user remapping is stored in
+/// `victory_gpu::controls` (`victory-controls.txt`).
+fn action_pad_button(action: victory_gpu::controls::Action) -> Option<u32> {
+    use victory_gpu::controls::Action;
+    Some(match action {
+        Action::Jump | Action::MenuConfirm => A,
+        Action::Sprint => LEFT_STICK,
+        Action::Crouch => B,
+        Action::ReloadMelee => X,
+        Action::EnterVehicle => Y,
+        Action::WeaponWheel => LEFT_SHOULDER,
+        Action::CoverHandbrake => RIGHT_SHOULDER,
+        Action::Interact => RIGHT,
+        Action::PhoneUp => UP,
+        Action::ThrowLeft => LEFT,
+        Action::RadarDown => DOWN,
+        Action::CameraView => VIEW,
+        Action::LookBehind => RIGHT_STICK,
+        Action::PauseMenu | Action::WorldMap => MENU,
+        Action::MoveForward
+        | Action::MoveBack
+        | Action::MoveLeft
+        | Action::MoveRight
+        | Action::ShootGas
+        | Action::AimBrake
+        | Action::MouseLockToggle => return None,
+    })
+}
 
 /// Whether GTA mouse-look lock (`~` / `F2`) is currently active; read by
 /// `lifecycle` on `WM_SETCURSOR` to auto-hide the Windows cursor inside the
@@ -129,6 +128,7 @@ pub(crate) fn cursor_locked() -> bool {
 
 /// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`,
 /// ignoring surrounding whitespace and ASCII case).
+#[cfg(test)]
 fn parse_env_flag(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -137,6 +137,8 @@ fn parse_env_flag(value: &str) -> bool {
 }
 
 /// Parses an on-by-default switch: only `0`, `false`, `no` and `off` turn it off.
+#[cfg(test)]
+#[allow(dead_code)]
 fn parse_env_default_on(value: Option<&str>) -> bool {
     value.is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
 }
@@ -146,24 +148,25 @@ fn parse_env_default_on(value: Option<&str>) -> bool {
 /// poll, so the F1 menu switches it live. Physical controllers keep working
 /// next to it: the stand-in is merged with them.
 fn gta_kbm() -> bool {
-    parse_env_default_on(std::env::var("VICTORY_KBM_GTA").ok().as_deref())
+    victory_gpu::controls::kbm_gta_enabled()
 }
 
-/// Mouse-look sensitivity multiplier for `VICTORY_KBM_GTA=1`
-/// (`VICTORY_MOUSE_SENS`, default `1.0`).
+/// Mouse-look sensitivity multiplier (`VICTORY_MOUSE_SENS`, default `1.0`), live-updated via F1.
 #[cfg(windows)]
 fn mouse_sens() -> f32 {
-    std::env::var("VICTORY_MOUSE_SENS")
-        .ok()
-        .and_then(|s| s.trim().parse::<f32>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(1.0)
+    victory_gpu::controls::mouse_sens()
 }
 
-/// Invert mouse Y axis (`VICTORY_MOUSE_INVERT_Y=1`); read live like the sensitivity.
+/// Invert mouse Y axis (`VICTORY_MOUSE_INVERT_Y=1`), live-updated via F1.
 #[cfg(windows)]
 fn mouse_invert_y() -> bool {
-    std::env::var("VICTORY_MOUSE_INVERT_Y").is_ok_and(|v| parse_env_flag(&v))
+    victory_gpu::controls::mouse_invert_y()
+}
+
+/// Auto-lock mouse camera on LMB/RMB click inside the game window (`VICTORY_MOUSE_AUTOLOCK=1`).
+#[cfg(windows)]
+fn mouse_auto_lock() -> bool {
+    victory_gpu::controls::mouse_auto_lock()
 }
 
 /// Exponentially smoothed mouse-delta to right-stick velocity converter.
@@ -208,30 +211,30 @@ impl MouseLook {
     }
 }
 
-/// Edge-captured state for `[LMB, RMB, MMB]` so holding a button on window
+/// Edge-captured state for `[LMB, RMB, MMB, X1, X2]` so holding a button on window
 /// chrome or in another app and dragging into the client area never fires
 /// triggers or buttons.
 #[cfg(any(windows, test))]
 #[derive(Default)]
 struct MouseButtons {
     seeded: bool,
-    prev: [bool; 3],
-    captured: [bool; 3],
+    prev: [bool; 5],
+    captured: [bool; 5],
 }
 
 #[cfg(any(windows, test))]
 impl MouseButtons {
     fn reset(&mut self) {
         self.seeded = false;
-        self.prev = [false; 3];
-        self.captured = [false; 3];
+        self.prev = [false; 5];
+        self.captured = [false; 5];
     }
 
-    fn update(&mut self, down: [bool; 3], eligible: bool) -> [bool; 3] {
+    fn update(&mut self, down: [bool; 5], eligible: bool) -> [bool; 5] {
         if !self.seeded {
             self.seeded = true;
             self.prev = down;
-            self.captured = [false; 3];
+            self.captured = [false; 5];
             return self.captured;
         }
         for ((&is_down, prev), captured) in down.iter().zip(&mut self.prev).zip(&mut self.captured) {
@@ -285,6 +288,12 @@ trait Source: Send {
     fn mouse_pad(&mut self, _active: bool) -> PadState {
         PadState::default()
     }
+    /// Whether raw `GAMEINPUT_KIND_KEYBOARD` readings should be suppressed so
+    /// the title's internal Xbox dev-kit debug keyboard bindings (e.g. Shift=Jump)
+    /// never conflict with our GTA 5 PC mapper.
+    fn suppress_raw_keyboard(&self) -> bool {
+        false
+    }
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -292,6 +301,11 @@ fn fallback(keys: &[KeyState]) -> PadState {
 }
 
 fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
+    if gta {
+        let vks: Vec<u8> = keys.iter().map(|k| k.virtual_key).collect();
+        let bindings = victory_gpu::controls::snapshot_bindings();
+        return fallback_gta_vks(&vks, &bindings);
+    }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
             1.0
@@ -299,18 +313,71 @@ fn fallback_for(keys: &[KeyState], gta: bool) -> PadState {
             0.0
         }
     };
-    let table: &[(u8, u32)] = if gta { &GTA_BUTTONS } else { &FALLBACK_BUTTONS };
     PadState {
-        buttons: table
+        buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
             .fold(0, |all, (_, bit)| all | bit),
-        left_trigger: if gta { 0.0 } else { on(b'Z') },
-        right_trigger: if gta { 0.0 } else { on(b'C') },
+        left_trigger: on(b'Z'),
+        right_trigger: on(b'C'),
         left_x: on(b'D') - on(b'A'),
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
+    }
+}
+
+fn fallback_gta_vks(vks: &[u8], bindings: &victory_gpu::controls::BindingsTable) -> PadState {
+    use victory_gpu::controls::Action;
+    let has = |vk: u8| vk != 0 && vks.contains(&vk);
+    let act = |a: Action| {
+        let (p1, p2) = bindings[a as usize];
+        has(p1) || has(p2)
+    };
+    let axis = |pos: bool, neg: bool| (if pos { 1.0 } else { 0.0 }) - (if neg { 1.0 } else { 0.0 });
+
+    let mut buttons = 0u32;
+    for a in Action::ALL {
+        if let Some(bit) = action_pad_button(a)
+            && act(a)
+        {
+            // Special case: Backspace (`0x08`) on ReloadMelee acts as Menu Back (`B`),
+            // while `R` (or custom primary key != `0x08`) sends `X` (Reload).
+            if a == Action::ReloadMelee {
+                let (p1, p2) = bindings[a as usize];
+                if (p1 != 0x08 && has(p1)) || (p2 != 0x08 && has(p2)) {
+                    buttons |= X;
+                }
+                if (p1 == 0x08 || p2 == 0x08) && has(0x08) {
+                    buttons |= B;
+                }
+            } else {
+                buttons |= bit;
+            }
+        }
+    }
+    // Always keep Backspace (`0x08`) as Menu Back (`B`) if not already handled.
+    if has(0x08) {
+        buttons |= B;
+    }
+
+    // Keep I/J/K/L right-stick camera fallback active alongside mouse-look so
+    // keyboard-only / scripted camera turns always work.
+    let bound_elsewhere = |vk: u8| {
+        bindings
+            .iter()
+            .any(|&(p1, p2)| p1 == vk || p2 == vk)
+    };
+    let cam_key = |vk: u8| !bound_elsewhere(vk) && has(vk);
+
+    PadState {
+        buttons,
+        left_trigger: if act(Action::AimBrake) { 1.0 } else { 0.0 },
+        right_trigger: if act(Action::ShootGas) { 1.0 } else { 0.0 },
+        left_x: axis(act(Action::MoveRight), act(Action::MoveLeft)),
+        left_y: axis(act(Action::MoveForward), act(Action::MoveBack)),
+        right_x: axis(cam_key(b'L'), cam_key(b'J')),
+        right_y: axis(cam_key(b'I'), cam_key(b'K')),
     }
 }
 
@@ -528,6 +595,13 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Holds short stand-in button taps (e.g. a 30 ms `Esc` press during a
+    /// 120 ms menu transition) until `current_reading` observes them once or
+    /// 180 ms elapses, so 8 ms polls never swallow a tap between game frames.
+    latch_taps: bool,
+    prev_raw_stand_in: u32,
+    latched_stand_in: u32,
+    latch_until_us: [u64; 14],
 }
 
 pub struct Hub {
@@ -575,6 +649,10 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                latch_taps: false,
+                prev_raw_stand_in: 0,
+                latched_stand_in: 0,
+                latch_until_us: [0; 14],
             }),
             returned: Condvar::new(),
         }));
@@ -591,6 +669,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source, one_pad());
+        hub.state().latch_taps = true;
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -607,17 +686,23 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys, mouse) = {
+        let (pads, keys, mouse, suppress_raw_keys) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             let keys = source.keys();
             let stand_in_active = self.one_pad || pads.iter().all(Option::is_none);
             let mouse = source.mouse_pad(stand_in_active);
-            (pads, keys, mouse)
+            let suppress_raw_keys = source.suppress_raw_keyboard();
+            (pads, keys, mouse, suppress_raw_keys)
         };
-        let events = self
-            .state()
-            .poll(&self.devices, self.one_pad, pads, keys, mouse);
+        let events = self.state().poll(
+            &self.devices,
+            self.one_pad,
+            pads,
+            keys,
+            mouse,
+            suppress_raw_keys,
+        );
         self.deliver(events);
     }
 
@@ -657,6 +742,31 @@ impl Hub {
 }
 
 impl State {
+    fn apply_tap_latch(&mut self, raw_buttons: u32, now: u64) -> u32 {
+        let rising = raw_buttons & !self.prev_raw_stand_in;
+        self.prev_raw_stand_in = raw_buttons;
+        if rising & (MENU | VIEW | LEFT_SHOULDER) != 0 {
+            victory_gpu::trigger_ui_burst(3_500);
+        }
+        if !self.latch_taps {
+            return raw_buttons;
+        }
+        if rising != 0 {
+            for bit in 0..14 {
+                if (rising >> bit) & 1 != 0 {
+                    self.latched_stand_in |= 1 << bit;
+                    self.latch_until_us[bit] = now.saturating_add(180_000);
+                }
+            }
+        }
+        for bit in 0..14 {
+            if (self.latched_stand_in >> bit) & 1 != 0 && now >= self.latch_until_us[bit] {
+                self.latched_stand_in &= !(1 << bit);
+            }
+        }
+        raw_buttons | self.latched_stand_in
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -664,14 +774,17 @@ impl State {
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
         mouse: PadState,
+        suppress_raw_keys: bool,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let stand_in = merged(fallback(&keys), mouse);
+        let mut stand_in = merged(fallback(&keys), mouse);
+        stand_in.buttons = self.apply_tap_latch(stand_in.buttons, now);
+        let raw_keys = if suppress_raw_keys { Vec::new() } else { keys };
         if one_pad {
             let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(raw_keys)), now, &mut events);
             return events;
         }
         let any_pad = pads.iter().any(Option::is_some);
@@ -680,7 +793,7 @@ impl State {
         }
         let fallback = (!any_pad).then_some(Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, Some(Value::Keys(raw_keys)), now, &mut events);
         events
     }
 
@@ -813,32 +926,45 @@ extern "system" fn current_reading(
     out: Out,
 ) -> HRESULT {
     let hub = hub(this);
-    let state = hub.state();
-    let newest = |i: usize| {
-        state.slots[i]
-            .history
-            .back()
-            .filter(|r| r.kind() & kind != 0)
+    let mut state = hub.state();
+    let (hr, cleared_buttons) = {
+        let newest = |i: usize| {
+            state.slots[i]
+                .history
+                .back()
+                .filter(|r| r.kind() & kind != 0)
+        };
+        let found = if device.is_null() {
+            (0..DEVICES)
+                .filter(|&i| state.slots[i].connected)
+                .filter_map(newest)
+                .max_by_key(|r| r.timestamp)
+        } else {
+            match hub.index(device) {
+                None => return fail(out, E_INVALIDARG),
+                Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
+                Some(i) => newest(i),
+            }
+        };
+        let cleared = match found {
+            Some(r) if std::ptr::eq(r.device, &hub.devices[FALLBACK]) => match r.value {
+                Value::Pad(ref pad) => pad.buttons,
+                Value::Keys(_) => 0,
+            },
+            _ => 0,
+        };
+        tracing::trace!(
+            kind = format_args!("{kind:#x}"),
+            device = ?hub.index(device),
+            sequence = found.map(|r| r.sequence),
+            "current reading"
+        );
+        (hand(out, found), cleared)
     };
-    let found = if device.is_null() {
-        (0..DEVICES)
-            .filter(|&i| state.slots[i].connected)
-            .filter_map(newest)
-            .max_by_key(|r| r.timestamp)
-    } else {
-        match hub.index(device) {
-            None => return fail(out, E_INVALIDARG),
-            Some(i) if !state.slots[i].connected => return fail(out, DEVICE_DISCONNECTED),
-            Some(i) => newest(i),
-        }
-    };
-    tracing::trace!(
-        kind = format_args!("{kind:#x}"),
-        device = ?hub.index(device),
-        sequence = found.map(|r| r.sequence),
-        "current reading"
-    );
-    hand(out, found)
+    if cleared_buttons != 0 {
+        state.latched_stand_in &= !cleared_buttons;
+    }
+    hr
 }
 
 /// The reading after (`forward`) or before `reference` on its device.
@@ -1366,6 +1492,9 @@ mod host {
         mouse_locked: bool,
         just_locked: bool,
         toggle_was_down: bool,
+        esc_up_streak: u8,
+        unlock_cooldown_until: Option<Instant>,
+        click_was_down: bool,
         anchor: (i32, i32),
         mouse_last_poll: Option<Instant>,
         mouse_look: MouseLook,
@@ -1373,6 +1502,30 @@ mod host {
     }
 
     impl Host {
+        /// Returns true while `Esc` must be suppressed because it was just used
+        /// to close `F1` (or cancel a keybind prompt) and has not been cleanly
+        /// released yet.
+        fn should_suppress_escape(&mut self) -> bool {
+            if !victory_gpu::controls::SUPPRESS_ESCAPE_UNTIL_UP.load(Ordering::Acquire) {
+                self.esc_up_streak = 0;
+                return false;
+            }
+            // SAFETY: plain async key state query.
+            let esc_down = unsafe { GetAsyncKeyState(0x1B) < 0 };
+            if esc_down {
+                self.esc_up_streak = 0;
+                true
+            } else {
+                self.esc_up_streak = self.esc_up_streak.saturating_add(1);
+                if self.esc_up_streak >= 3 {
+                    victory_gpu::controls::SUPPRESS_ESCAPE_UNTIL_UP.store(false, Ordering::Release);
+                    self.esc_up_streak = 0;
+                    false
+                } else {
+                    true
+                }
+            }
+        }
         fn set_mouse_locked(&mut self, locked: bool, hwnd: Option<HWND>) {
             if self.mouse_locked == locked {
                 return;
@@ -1400,6 +1553,7 @@ mod host {
             self.mouse_look.reset();
             self.mouse_last_poll = None;
             self.toggle_was_down = false;
+            self.click_was_down = true;
             self.mouse_buttons.reset();
         }
     }
@@ -1483,6 +1637,7 @@ mod host {
             if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
                 return Vec::new();
             }
+            let suppress_esc = self.should_suppress_escape();
             #[cfg(feature = "diagnostics")]
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
@@ -1492,11 +1647,15 @@ mod host {
                 // mouse buttons (below 0x08).
                 let held: Vec<u8> = (0x08..=0xFE_u8)
                     .filter(|vk| !(0x10..=0x12).contains(vk) && !down.contains(vk))
+                    .filter(|&vk| !(suppress_esc && vk == 0x1B))
                     // SAFETY: plain queries.
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 note_user_input_for_auto_a(!held.is_empty());
                 down.extend(held);
+            }
+            if suppress_esc {
+                down.retain(|&vk| vk != 0x1B);
             }
             // `VICTORY_AUTO_A=<seconds>`: taps Enter (stand-in pad A) and pad 0 A
             // for 250 ms every 2.5 s during boot/menus even without focus, and
@@ -1514,6 +1673,13 @@ mod host {
                     ..Default::default()
                 })
                 .collect()
+        }
+
+        fn suppress_raw_keyboard(&self) -> bool {
+            static ALLOW_RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let allow_raw = *ALLOW_RAW
+                .get_or_init(|| std::env::var_os("VICTORY_RAW_KEYBOARD").is_some_and(|v| v == "1"));
+            !allow_raw && gta_kbm()
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
@@ -1541,28 +1707,46 @@ mod host {
                 return PadState::default();
             };
 
-            let key_down = |vk: i32| {
+            let suppress_esc =
+                victory_gpu::controls::SUPPRESS_ESCAPE_UNTIL_UP.load(Ordering::Acquire);
+            let key_down = |vk: u8| {
+                if vk == 0 || (vk == 0x1B && suppress_esc) {
+                    return false;
+                }
                 // SAFETY: plain async key state query.
-                unsafe { GetAsyncKeyState(vk) < 0 }
+                unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
             };
 
-            // Toggle mouse-look lock with F2 (0x71, layout-independent) or
-            // VK_OEM_3 (0xC0, `` ` `` / `~` on US layouts).
-            let toggle_down = key_down(0x71) || key_down(0xC0);
+            let bindings = victory_gpu::controls::snapshot_bindings();
+            let act_down = |a: victory_gpu::controls::Action| {
+                let (p1, p2) = bindings[a as usize];
+                key_down(p1) || key_down(p2)
+            };
+
+            let now = Instant::now();
+
+            // Manual mouse-look toggle (`F2` / `~` by default, or custom binding).
+            let toggle_down = act_down(victory_gpu::controls::Action::MouseLockToggle);
             if toggle_down && !self.toggle_was_down {
                 let next = !self.mouse_locked;
                 self.set_mouse_locked(next, Some(hwnd));
                 self.just_locked = next;
+                if !next {
+                    self.unlock_cooldown_until = Some(now + Duration::from_millis(350));
+                }
                 self.mouse_look.reset();
                 tracing::info!(locked = next, "mouse look toggled");
             }
             self.toggle_was_down = toggle_down;
 
-            // Esc (0x1B) or P opens the pause menu and frees the mouse so the
-            // user is never trapped in mouse-look mode.
-            if self.mouse_locked && (key_down(0x1B) || key_down(i32::from(b'P'))) {
+            // Pause (`Esc` / `P`) or Map (`M`) unlocks mouse-look immediately so
+            // the user is never trapped.
+            let menu_key_down = act_down(victory_gpu::controls::Action::PauseMenu)
+                || act_down(victory_gpu::controls::Action::WorldMap);
+            if self.mouse_locked && menu_key_down {
                 self.set_mouse_locked(false, Some(hwnd));
                 self.just_locked = false;
+                self.unlock_cooldown_until = Some(now + Duration::from_millis(300));
                 self.mouse_look.reset();
                 tracing::info!("mouse look unlocked (menu key)");
             }
@@ -1578,7 +1762,29 @@ mod host {
                 return PadState::default();
             }
 
-            let now = Instant::now();
+            let in_client =
+                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
+
+            // Auto-lock mouse camera when clicking LMB or RMB inside the game client area!
+            let click_down = key_down(0x01) || key_down(0x02);
+            let cooldown_ok = self
+                .unlock_cooldown_until
+                .is_none_or(|until| now >= until);
+            if !self.mouse_locked
+                && mouse_auto_lock()
+                && in_client
+                && click_down
+                && !self.click_was_down
+                && !menu_key_down
+                && cooldown_ok
+            {
+                self.set_mouse_locked(true, Some(hwnd));
+                self.just_locked = true;
+                self.mouse_look.reset();
+                tracing::info!("mouse look auto-locked on client click");
+            }
+            self.click_was_down = click_down;
+
             let dt = self
                 .mouse_last_poll
                 .replace(now)
@@ -1625,25 +1831,23 @@ mod host {
                 (0.0, 0.0)
             };
 
-            let in_client =
-                (c_left..c_right).contains(&pos.x) && (c_top..c_bottom).contains(&pos.y);
-            let [lmb, rmb, mmb] = self.mouse_buttons.update(
-                [key_down(0x01), key_down(0x02), key_down(0x04)],
+            const MOUSE_VKS: [u8; 5] = [0x01, 0x02, 0x04, 0x05, 0x06];
+            let captured = self.mouse_buttons.update(
+                MOUSE_VKS.map(key_down),
                 self.mouse_locked || in_client,
             );
-            let mut pad = PadState {
-                right_x,
-                right_y,
-                ..Default::default()
-            };
-            if lmb {
-                pad.right_trigger = 1.0; // LMB: Shoot / Attack / Gas (RT)
+            let mut active_mouse_vks = Vec::with_capacity(5);
+            for (vk, is_on) in MOUSE_VKS.into_iter().zip(captured) {
+                if is_on {
+                    active_mouse_vks.push(vk);
+                }
             }
-            if rmb {
-                pad.left_trigger = 1.0; // RMB: Aim / Brake-Reverse (LT)
+            let mut pad = super::fallback_gta_vks(&active_mouse_vks, &bindings);
+            if right_x.abs() > pad.right_x.abs() {
+                pad.right_x = right_x;
             }
-            if mmb {
-                pad.buttons |= RIGHT_STICK; // MMB: Look behind / Special (R3)
+            if right_y.abs() > pad.right_y.abs() {
+                pad.right_y = right_y;
             }
             pad
         }
@@ -2170,15 +2374,25 @@ mod tests {
 
     #[test]
     fn gta_kbm_maps_pc_style_keys_and_smooths_mouse_look() {
+        victory_gpu::controls::reset_gta5_defaults();
+        // Verify hardware-confirmed GTA 6 mappings individually first:
+        assert_eq!(fallback_for(&[key(0x20)], true).buttons, A, "Space -> A (Jump)");
+        assert_eq!(fallback_for(&[key(0xA0)], true).buttons, LEFT_STICK, "LShift -> L3 (Sprint)");
+        assert_eq!(fallback_for(&[key(0xA2)], true).buttons, B, "LCtrl -> B (Crouch)");
+        assert_eq!(fallback_for(&[key(b'R')], true).buttons, X, "R -> X (Reload)");
+        assert_eq!(fallback_for(&[key(0x08)], true).buttons, B, "Backspace -> B (Menu Back)");
+        assert_eq!(fallback_for(&[key(b'F')], true).buttons, Y, "F -> Y (Enter Vehicle)");
+        assert_eq!(fallback_for(&[key(b'M')], true).buttons, MENU, "M -> Menu/Map");
+
         let keys = vec![
             key(b'W'),
-            key(0xA0), // Left Shift -> A (Sprint)
-            key(0x20), // Space -> X (Jump)
-            key(b'R'), // R -> B (Reload)
+            key(0xA0), // Left Shift -> L3 (Sprint)
+            key(0x20), // Space -> A (Jump)
+            key(b'R'), // R -> X (Reload)
             key(b'F'), // F -> Y (Enter/Exit vehicle)
             key(0x09), // Tab -> LB (Weapon wheel)
             key(b'Q'), // Q -> RB (Cover)
-            key(0xA2), // Left Ctrl -> L3 (Crouch)
+            key(0xA2), // Left Ctrl -> B (Crouch)
             key(b'C'), // C -> R3 (Look behind), not RT
             key(b'E'), // E -> D-pad Right (Interact)
             key(b'Z'), // Z -> D-pad Down (Minimap), not LT
@@ -2272,21 +2486,44 @@ mod tests {
         // Dragging a held button from outside (chrome / another app) into the
         // client area must not fire triggers until released and pressed fresh.
         let mut buttons = MouseButtons::default();
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], false), [false; 3]);
-        assert_eq!(buttons.update([true, false, false], true), [false; 3]);
-        assert_eq!(buttons.update([false, false, false], true), [false; 3]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], false), [false; 5]);
+        assert_eq!(buttons.update([true, false, false, false, false], true), [false; 5]);
+        assert_eq!(buttons.update([false, false, false, false, false], true), [false; 5]);
         assert_eq!(
-            buttons.update([true, false, true], true),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], true),
+            [true, false, true, false, true]
         );
         assert_eq!(
-            buttons.update([true, false, true], false),
-            [true, false, true]
+            buttons.update([true, false, true, false, true], false),
+            [true, false, true, false, true]
         );
-        assert_eq!(buttons.update([false, false, false], false), [false; 3]);
+        assert_eq!(buttons.update([false, false, false, false, false], false), [false; 5]);
+    }
+
+    #[test]
+    fn short_escape_tap_between_frames_is_held_until_read_and_triggers_ui_burst() {
+        let (hub, host) = fake_with(true);
+        hub.state().latch_taps = true;
+        // User taps Escape for 1 poll (8 ms) and releases BEFORE the game calls GetCurrentReading!
+        host.lock().unwrap().keys = vec![key(0x1B)];
+        hub.poll();
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        assert!(victory_gpu::ui_burst_active(), "Esc must trigger UI burst");
+
+        // Even though the key is already up, GetCurrentReading still sees MENU=1!
+        let r1 = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r1).buttons, MENU);
+        release(r1);
+
+        // Once observed by GetCurrentReading, the next poll cleanly releases MENU -> 0!
+        hub.poll();
+        let r2 = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+        assert_eq!(pad(r2).buttons, 0);
+        release(r2);
     }
 
     #[test]

@@ -3286,7 +3286,7 @@ impl State {
                 .unwrap_or(120)
         });
         static CATCHUP_START: AtomicU64 = AtomicU64::new(u64::MAX);
-        let in_catchup_window = if catchup_always || catchup_frames == 0 {
+        let in_catchup_window = if catchup_always || catchup_frames == 0 || crate::ui_burst_active() {
             true
         } else if on_time >= 1024 {
             let first = match CATCHUP_START.compare_exchange(

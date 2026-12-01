@@ -27,9 +27,32 @@ mod coalesce;
 mod epoch;
 #[cfg(windows)]
 pub mod external;
+pub mod controls;
 /// True while the F1 settings menu is open so host keyboard input is kept from the title.
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Monotonic millisecond deadline until which Pause/Map UI burst mode boosts
+/// shader compilation wait budgets and texture upload catchup.
+static UI_BURST_UNTIL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn mono_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Triggers a short high-priority PSO + texture catchup window (e.g. on `Esc`, `P`, `M`, `Tab`)
+/// so in-game Pause Menu, World Map, and Scaleform overlays open near-instantly.
+pub fn trigger_ui_burst(duration_ms: u64) {
+    let deadline = mono_ms().saturating_add(duration_ms);
+    UI_BURST_UNTIL_MS.fetch_max(deadline, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns true while a UI transition burst window is active.
+pub fn ui_burst_active() -> bool {
+    let until = UI_BURST_UNTIL_MS.load(std::sync::atomic::Ordering::Relaxed);
+    until != 0 && mono_ms() < until
+}
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

@@ -1,27 +1,34 @@
-//! The F1 settings menu, top-left FPS/FG line, and startup frame-gen notice.
+//! The F1 settings window, top-left FPS/FG line, and startup frame-gen notice.
 //!
-//! Press F1 while the game window has focus to open/close:
-//! - Up/Down pick a setting or action
-//! - Left/Right (or Enter on a setting) cycle its value
-//! - Enter on an action runs it (Save & Restart, Save for Next Start, Reset, Close)
-//! - Esc or F1 closes
+//! Press F1 while the game window has focus to open/close. The window is a
+//! full-colour pixel canvas (`font::Canvas`) with two tabs (Graphics, Controls),
+//! checkboxes, sliders, a draggable scrollbar (the wheel is optional), a draggable
+//! title bar, and click-to-rebind GTA 5 keyboard + mouse controls.
+//! Keyboard: Up/Down pick a row, Left/Right change it, Enter cycles / rebinds,
+//! Tab switches tab, Esc or F1 closes.
 //!
 //! While open, `crate::SETTINGS_MENU_OPEN` suppresses keyboard input to the title.
-//! Live items (Frame Generation 1X/2X..6X, FPS line, F3 stats panel) apply
-//! immediately on the next frame; startup items save to `VICTORY_MENU_FILE`
+//! Live items apply immediately; the rest save to `VICTORY_MENU_FILE`
 //! (default `victory-settings.txt` next to the runner) and apply on restart.
+//! Key bindings save to `victory-controls.txt`.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory1,
+};
+use windows::core::Interface;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_DOWN, VK_ESCAPE, VK_F1, VK_LBUTTON, VK_LEFT, VK_RBUTTON, VK_RETURN, VK_RIGHT,
-    VK_UP,
+    VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowInfo,
@@ -29,17 +36,75 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL,
 };
 
-use super::font::{colours, glyph};
+use super::font::{Canvas, bytes_per_pixel};
 use super::{Host, HostList, transition};
+use crate::controls::{self, Action};
 
-const GLYPH: (u32, u32) = (5, 7);
-const CELL: (u32, u32) = (6, 9);
-const COLUMNS: u32 = 62;
-const ROWS: usize = 18;
-const LINES: u32 = ROWS as u32 + 6;
 const REPO: &str = "GITHUB.COM/TOLIMANL/VICTORY-HYDRA";
-const RIM: u32 = 4;
 const UPLOADS: usize = 4;
+
+// Window layout, in logical pixels (scaled up by a whole number when painted).
+const WIN_W: i32 = 680;
+const WIN_H: i32 = 310;
+const HEADER_H: i32 = 22;
+const TAB_Y: i32 = 27;
+const TAB_H: i32 = 17;
+const LEGEND_Y: i32 = 49;
+const LIST_X: i32 = 8;
+const LIST_Y: i32 = 71;
+const ROW_H: i32 = 15;
+const VISIBLE: usize = 12;
+const LIST_H: i32 = ROW_H * VISIBLE as i32;
+const SB_W: i32 = 14;
+const SB_X: i32 = WIN_W - 8 - SB_W;
+const LIST_R: i32 = SB_X - 4;
+const STATUS_Y: i32 = LIST_Y + LIST_H + 6;
+const FOOT_Y: i32 = STATUS_Y + 12;
+const BTN_H: i32 = 18;
+const REPO_Y: i32 = FOOT_Y + BTN_H + 9;
+
+const LABEL_X: i32 = 18;
+const BADGE_X: i32 = 166;
+const BADGE_W: i32 = 50;
+const BADGE_H: i32 = 11;
+const WIDGET_X: i32 = 224;
+const CHECK: i32 = 11;
+const STEP_W: i32 = 13;
+const TRACK_X: i32 = WIDGET_X + STEP_W + 4;
+const TRACK_W: i32 = 88;
+const THUMB_W: i32 = 5;
+const PLUS_X: i32 = TRACK_X + TRACK_W + 4;
+const VALUE_X: i32 = PLUS_X + STEP_W + 8;
+const REC_X: i32 = 490;
+const PILL_X: [i32; 2] = [224, 332];
+const PILL_W: i32 = 100;
+const PILL_H: i32 = 11;
+
+// Colours (0xRRGGBB).
+const BG: u32 = 0x111622;
+const FRAME: u32 = 0x2D3B55;
+const HEADER_BG: u32 = 0x192236;
+const ROW_HI: u32 = 0x1E2B45;
+const CYAN: u32 = 0x38BDF8;
+const BLUE: u32 = 0x2563EB;
+const BLUE_DIM: u32 = 0x1E3A8A;
+const GREEN: u32 = 0x16A34A;
+const GREEN_TEXT: u32 = 0x4ADE80;
+const AMBER: u32 = 0xD97706;
+const AMBER_TEXT: u32 = 0xFB923C;
+const GOLD: u32 = 0xF59E0B;
+const GOLD_DIM: u32 = 0x92701E;
+const TEXT: u32 = 0xE2E8F0;
+const DIM: u32 = 0x7C8AA5;
+const WHITE: u32 = 0xFFFFFF;
+const DARK: u32 = 0x0B101A;
+const BTN: u32 = 0x24324D;
+const BTN_HOT: u32 = 0x35496E;
+const TRACK: u32 = 0x26324A;
+const SB_BG: u32 = 0x151C2D;
+const RED: u32 = 0x991B1B;
+const RED_HOT: u32 = 0xDC2626;
+const RED_TEXT: u32 = 0xF87171;
 
 struct Item {
     var: &'static str,
@@ -53,329 +118,175 @@ const OFF_ON: &[(&str, &str)] = &[("0", "OFF"), ("1", "ON")];
 
 #[rustfmt::skip]
 const ITEMS: &[Item] = &[
-    Item {
-        var: "VICTORY_KBM_GTA",
-        label: "KEYBOARD + MOUSE PAD",
-        values: ON_OFF,
-        live: true,
-    },
+    Item { var: "VICTORY_KBM_GTA", label: "KEYBOARD + MOUSE PAD", values: ON_OFF, live: true },
+    Item { var: "VICTORY_MOUSE_AUTOLOCK", label: "AUTO-LOCK MOUSE CAMERA", values: ON_OFF, live: true },
     Item {
         var: "VICTORY_MOUSE_SENS",
         label: "MOUSE SENSITIVITY",
         values: &[
-            ("1.0", "1.0 (DEFAULT)"),
-            ("0.5", "0.5"),
-            ("0.75", "0.75"),
-            ("1.5", "1.5"),
-            ("2.0", "2.0"),
-            ("3.0", "3.0"),
+            ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0 (DEFAULT)"), ("1.25", "1.25"),
+            ("1.5", "1.5"), ("2.0", "2.0"), ("2.5", "2.5"), ("3.0", "3.0"),
         ],
         live: true,
     },
-    Item {
-        var: "VICTORY_MOUSE_INVERT_Y",
-        label: "MOUSE INVERT Y",
-        values: OFF_ON,
-        live: true,
-    },
+    Item { var: "VICTORY_MOUSE_INVERT_Y", label: "MOUSE INVERT Y", values: OFF_ON, live: true },
     Item {
         var: "VICTORY_AMBIENT",
         label: "AMBIENT LIGHT",
         values: &[
-            ("0.8", "ESTIMATE 0.8 (GI)"),
-            ("1.0", "ESTIMATE 1.0 (GI)"),
-            ("0.5", "ESTIMATE 0.5 (GI)"),
-            ("constant:0.8", "CONSTANT 0.8"),
-            ("off", "OFF"),
+            ("off", "OFF"), ("0.5", "ESTIMATE 0.5 (GI)"), ("0.8", "ESTIMATE 0.8 (GI)"),
+            ("1.0", "ESTIMATE 1.0 (GI)"), ("constant:0.8", "CONSTANT 0.8"),
         ],
         live: true,
     },
     Item {
         var: "VICTORY_AMBIENT_SPECULAR",
         label: "SPECULAR REFLECTIONS",
-        values: &[
-            ("1", "ON (1.0)"),
-            ("0.6", "ON (0.6)"),
-            ("1,0.2", "ON (1.0 / 0.2 SKY)"),
-            ("0", "OFF"),
-        ],
+        values: &[("0", "OFF"), ("0.6", "ON (0.6)"), ("1", "ON (1.0)"), ("1,0.2", "ON (1.0 / 0.2 SKY)")],
         live: true,
     },
     Item {
         var: "VICTORY_AMBIENT_SPECULAR_ALPHA",
         label: "SPECULAR ALPHA LAYER",
-        values: &[
-            ("0", "OPAQUE ONLY"),
-            ("1", "OPAQUE AND ALPHA"),
-        ],
+        values: &[("0", "OPAQUE ONLY"), ("1", "OPAQUE AND ALPHA")],
         live: true,
     },
     Item {
         var: "VICTORY_AMBIENT_ONCE",
         label: "AMBIENT 1-BOUNCE",
-        values: &[
-            ("0", "OFF (MULTI-BOUNCE)"),
-            ("1", "ON (1 BOUNCE)"),
-        ],
+        values: &[("0", "OFF (MULTI-BOUNCE)"), ("1", "ON (1 BOUNCE)")],
         live: true,
     },
     Item {
         var: "VICTORY_AMBIENT_AIR",
         label: "AMBIENT FOG CAP",
-        values: &[
-            ("0", "OFF"),
-            ("1.5", "1.5X"),
-            ("1.0", "1.0X"),
-            ("2.0", "2.0X"),
-        ],
+        values: &[("0", "OFF"), ("1.0", "1.0X"), ("1.5", "1.5X"), ("2.0", "2.0X")],
         live: true,
     },
     Item {
         var: "VICTORY_AMBIENT_REFLECT",
         label: "GLOSSY REFLECT CAP",
-        values: &[
-            ("0", "OFF (WITH SPECULAR)"),
-            ("0.5", "0.5 CAP"),
-            ("1.0", "1.0 CAP"),
-        ],
+        values: &[("0", "OFF (WITH SPECULAR)"), ("0.5", "0.5 CAP"), ("1.0", "1.0 CAP")],
         live: true,
     },
     Item {
         var: "VICTORY_MENU_FRAMEGEN",
         label: "FRAME GENERATION",
-        values: &[
-            ("0", "OFF (1X)"),
-            ("2", "2X"),
-            ("3", "3X (RTX 40+)"),
-            ("4", "4X (RTX 40+)"),
-        ],
+        values: &[("0", "OFF (1X)"), ("2", "2X"), ("3", "3X (RTX 40+)"), ("4", "4X (RTX 40+)")],
         live: false,
     },
     Item {
         var: "VICTORY_DLSS_PRESET",
         label: "DLSS MODEL PRESET",
         values: &[
-            ("", "DEFAULT"),
-            ("e", "E (DLSS 3 CNN)"),
-            ("k", "K (DLSS 4)"),
-            ("j", "J (DLSS 4)"),
-            ("m", "M"),
-            ("l", "L"),
+            ("", "DEFAULT"), ("e", "E (DLSS 3 CNN)"), ("k", "K (DLSS 4)"),
+            ("j", "J (DLSS 4)"), ("m", "M"), ("l", "L"),
         ],
         live: false,
     },
     Item {
         var: "VICTORY_REFLEX",
         label: "NVIDIA REFLEX",
-        values: &[
-            ("boost", "ON + BOOST"),
-            ("on", "ON (LOW LATENCY)"),
-            ("off", "OFF"),
-        ],
+        values: &[("off", "OFF"), ("on", "ON (LOW LATENCY)"), ("boost", "ON + BOOST")],
         live: false,
     },
     Item {
         var: "VICTORY_MENU_FPS",
         label: "FRAME RATE CAP",
-        values: &[
-            ("0", "NONE (UNLIMITED)"),
-            ("60", "60 FPS"),
-            ("120", "120 FPS"),
-            ("30", "30 FPS"),
-        ],
+        values: &[("30", "30 FPS"), ("60", "60 FPS"), ("120", "120 FPS"), ("0", "NONE (UNLIMITED)")],
         live: true,
     },
-    Item {
-        var: "VICTORY_FPS_LINE",
-        label: "FPS/FG AT TOP-LEFT",
-        values: ON_OFF,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_PANEL",
-        label: "STATS PANEL (F3)",
-        values: OFF_ON,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_WC_NO_BACK",
-        label: "SKIP WC COPY-BACKS",
-        values: ON_OFF,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_ROOT_BIND_CACHE",
-        label: "ROOT BIND CACHE",
-        values: ON_OFF,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_TEXTURE_NO_WAIT",
-        label: "TEXTURE NO WAIT",
-        values: ON_OFF,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_GPU_DETILE",
-        label: "GPU TEXTURE DETILE",
-        values: OFF_ON,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_PIX",
-        label: "PIX/NSIGHT MARKERS",
-        values: OFF_ON,
-        live: true,
-    },
-    Item {
-        var: "VICTORY_PROF",
-        label: "PASS/SHADER PROFILER",
-        values: OFF_ON,
-        live: true,
-    },
+    Item { var: "VICTORY_FPS_LINE", label: "FPS/FG AT TOP-LEFT", values: ON_OFF, live: true },
+    Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: OFF_ON, live: true },
+    Item { var: "VICTORY_WC_NO_BACK", label: "SKIP WC COPY-BACKS", values: ON_OFF, live: true },
+    Item { var: "VICTORY_ROOT_BIND_CACHE", label: "ROOT BIND CACHE", values: ON_OFF, live: true },
+    Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_OFF, live: true },
+    Item { var: "VICTORY_GPU_DETILE", label: "GPU TEXTURE DETILE", values: OFF_ON, live: true },
+    Item { var: "VICTORY_PIX", label: "PIX/NSIGHT MARKERS", values: OFF_ON, live: true },
+    Item { var: "VICTORY_PROF", label: "PASS/SHADER PROFILER", values: OFF_ON, live: true },
     Item {
         var: "VICTORY_VRS",
         label: "VARIABLE RATE SHADING",
-        values: &[
-            ("0", "OFF"),
-            ("soft", "SOFT (TIER2)"),
-            ("1x2", "1X2"),
-            ("2x2", "2X2"),
-        ],
+        values: &[("0", "OFF"), ("soft", "SOFT (TIER2)"), ("1x2", "1X2"), ("2x2", "2X2")],
         live: true,
     },
     Item {
         var: "VICTORY_LOW_SHADOWS",
         label: "RAGE9 SHADOW MAPS",
-        values: &[
-            ("0", "STOCK (CONSOLE)"),
-            ("1536", "OPT 1536PX"),
-            ("1", "LOW 1280PX"),
-            ("2", "ULTRA-LOW 1024PX"),
-        ],
+        values: &[("0", "STOCK (CONSOLE)"), ("1536", "OPT 1536PX"), ("1", "LOW 1280PX"), ("2", "ULTRA-LOW 1024PX")],
         live: false,
     },
     Item {
         var: "VICTORY_LOW_VOLUMETRIC",
         label: "RAGE9 VOLUMETRIC MAP",
-        values: &[
-            ("0", "STOCK (256PX/8M)"),
-            ("1", "LOW (128PX/7M)"),
-        ],
+        values: &[("0", "STOCK (256PX/8M)"), ("1", "LOW (128PX/7M)")],
         live: false,
     },
     Item {
         var: "VICTORY_LOD_SCALE",
         label: "RAGE9 WORLD LOD SCALE",
         values: &[
-            ("0", "STOCK (0.50 / 525M)"),
-            ("0.35", "OPT (0.35 / 382M)"),
-            ("0.25", "LOW (0.25 / 287M)"),
-            ("0.15", "PERF (0.15 / 192M)"),
+            ("0", "STOCK (0.50 / 525M)"), ("0.35", "OPT (0.35 / 382M)"),
+            ("0.25", "LOW (0.25 / 287M)"), ("0.15", "PERF (0.15 / 192M)"),
         ],
         live: false,
     },
     Item {
         var: "VICTORY_SMALL_CULL",
         label: "RAGE9 SMALL-OBJ CULL",
-        values: &[
-            ("0", "STOCK (1.0)"),
-            ("2.0", "OPT (2.0)"),
-            ("3.0", "PERF (3.0)"),
-            ("4.5", "MAX (4.5)"),
-        ],
+        values: &[("0", "STOCK (1.0)"), ("2.0", "OPT (2.0)"), ("3.0", "PERF (3.0)"), ("4.5", "MAX (4.5)")],
         live: false,
     },
     Item {
         var: "VICTORY_VEHICLE_LOD_BIAS",
         label: "RAGE9 VEHICLE LOD BIAS",
-        values: &[
-            ("0", "STOCK (0.0)"),
-            ("0.5", "OPT (+0.5)"),
-            ("1.0", "PERF (+1.0)"),
-        ],
+        values: &[("0", "STOCK (0.0)"), ("0.5", "OPT (+0.5)"), ("1.0", "PERF (+1.0)")],
         live: false,
     },
     Item {
         var: "VICTORY_MENU_DLSS",
         label: "DLSS SUPER RES",
         values: &[
-            ("performance", "PERFORMANCE (0.50)"),
-            ("balanced", "BALANCED (0.58)"),
-            ("quality", "QUALITY (0.67)"),
-            ("ultraperformance", "ULTRA PERF (0.33)"),
-            ("dlaa", "DLAA (NATIVE)"),
-            ("off", "OFF"),
+            ("off", "OFF"), ("ultraperformance", "ULTRA PERF (0.33)"), ("performance", "PERFORMANCE (0.50)"),
+            ("balanced", "BALANCED (0.58)"), ("quality", "QUALITY (0.67)"), ("dlaa", "DLAA (NATIVE)"),
         ],
         live: false,
     },
     Item {
         var: "VICTORY_MENU_FG_TYPE",
         label: "FRAME GEN ENGINE",
-        values: &[
-            ("auto", "AUTO"),
-            ("fsr", "AMD FSR 3 (RTX 20/30)"),
-            ("dlss", "NVIDIA DLSS (RTX 40+)"),
-        ],
+        values: &[("auto", "AUTO"), ("fsr", "AMD FSR 3 (RTX 20/30)"), ("dlss", "NVIDIA DLSS (RTX 40+)")],
         live: false,
     },
     Item {
         var: "VICTORY_MENU_OUTPUT",
         label: "OUTPUT RESOLUTION",
         values: &[
-            ("1280x720", "1280X720 (FAST)"),
-            ("1600x900", "1600X900"),
-            ("1920x1080", "1920X1080 (FHD)"),
-            ("2560x1440", "2560X1440 (QHD)"),
+            ("1280x720", "1280X720 (FAST)"), ("1600x900", "1600X900"),
+            ("1920x1080", "1920X1080 (FHD)"), ("2560x1440", "2560X1440 (QHD)"),
         ],
         live: false,
     },
     Item {
         var: "VICTORY_WATER_LIGHT",
         label: "WATER LIGHT",
-        values: &[
-            ("0", "OFF (FAST)"),
-            ("1", "ON (WAVE32 FIXED)"),
-        ],
-        live: false,
+        values: &[("0", "OFF (FAST)"), ("1", "ON (WAVE32 FIXED)")],
+        live: true,
     },
     Item {
         var: "VICTORY_HAIR",
         label: "HAIR STRANDS",
-        values: &[
-            ("1", "ON (DEFAULT)"),
-            ("0", "OFF (FAST)"),
-        ],
-        live: false,
+        values: &[("1", "ON (DEFAULT)"), ("0", "OFF (FAST)")],
+        live: true,
     },
     Item {
         var: "VICTORY_LEAVE_OUT",
         label: "HEAT HAZE / DEFRAG",
-        values: &[
-            ("02384a60fda6f2d0,731a39171b568298", "SKIP (FAST)"),
-            ("", "RUN ALL (SLOWER)"),
-        ],
-        live: false,
+        values: &[("02384a60fda6f2d0,731a39171b568298", "SKIP (FAST)"), ("", "RUN ALL (SLOWER)")],
+        live: true,
     },
-    Item {
-        var: "VICTORY_SKIP_RT_TRACE",
-        label: "SKIP DEAD RT TRACE",
-        values: ON_OFF,
-        live: false,
-    },
-    Item {
-        var: "VICTORY_EARLY_DEPTH",
-        label: "EARLY DEPTH TEST",
-        values: ON_OFF,
-        live: false,
-    },
-];
-
-const ACTIONS: [&str; 4] = [
-    "SAVE AND RESTART NOW",
-    "SAVE FOR NEXT START",
-    "RESET ALL TO DEFAULTS",
-    "CLOSE MENU",
+    Item { var: "VICTORY_SKIP_RT_TRACE", label: "SKIP DEAD RT TRACE", values: ON_OFF, live: true },
+    Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_OFF, live: false },
 ];
 
 fn get(var: &str) -> String {
@@ -482,21 +393,49 @@ fn shown_value(item: &Item, value: &str) -> String {
     if tag.is_empty() { base } else { format!("{base}{tag}") }
 }
 
+fn clip(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
+}
+
+/// A value's label without its parenthesised detail, for the recommendation tag.
+fn short_label(label: &str) -> String {
+    clip(label.split(" (").next().unwrap_or(label), 16)
+}
+
+/// Settings of the Controls tab (the rest are on Graphics).
+fn on_controls_tab(item: &Item) -> bool {
+    matches!(
+        item.var,
+        "VICTORY_KBM_GTA" | "VICTORY_MOUSE_AUTOLOCK" | "VICTORY_MOUSE_SENS" | "VICTORY_MOUSE_INVERT_Y"
+    )
+}
+
+/// Two-valued settings are checkboxes, the rest sliders.
+fn is_bool(item: &Item) -> bool {
+    item.values.len() == 2
+}
+
+/// Which of a checkbox's two values is the ticked one.
+fn checked_idx(item: &Item) -> usize {
+    item.values
+        .iter()
+        .position(|v| v.0 == "1")
+        .or_else(|| item.values.iter().position(|v| !v.0.is_empty() && v.0 != "0"))
+        .unwrap_or(1)
+}
+
 fn keys() -> &'static Mutex<Vec<u16>> {
     static KEYS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
     KEYS.get_or_init(|| {
         let _ = std::thread::Builder::new()
             .name("settings menu keys".into())
             .spawn(|| {
-                const WATCHED: [u16; 7] =
-                    [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE];
+                const WATCHED: [u16; 8] =
+                    [VK_F1, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN, VK_ESCAPE, VK_TAB];
                 let mut was = [false; WATCHED.len()];
                 loop {
                     std::thread::sleep(Duration::from_millis(10));
-                    let mut process = 0;
-                    // SAFETY: plain queries; room for the answer.
-                    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                    let ours = process == std::process::id();
+                    let ours = ours_foreground();
                     for (i, &vk) in WATCHED.iter().enumerate() {
                         // SAFETY: a plain query.
                         let down = ours && unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
@@ -511,11 +450,19 @@ fn keys() -> &'static Mutex<Vec<u16>> {
     })
 }
 
+fn ours_foreground() -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
 /// What the mouse did over the game window while the menu is open; positions are in client pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Click {
     Move,
     Left,
+    LeftUp,
     Right,
     /// Wheel travel, 120 per notch, positive away from the user (scroll up).
     Wheel(i32),
@@ -561,12 +508,15 @@ fn mouse() -> &'static Mutex<Vec<Mouse>> {
         let _ = std::thread::Builder::new().name("settings menu mouse".into()).spawn(|| {
             let mut was = [false; 2];
             let mut last = (i32::MIN, i32::MIN);
+            // A left press went to the menu: moves and the release follow it even outside the window.
+            let mut engaged = false;
             loop {
                 std::thread::sleep(Duration::from_millis(10));
                 let wheel = WHEEL.swap(0, Ordering::Relaxed);
-                let mut process = 0;
-                // SAFETY: plain queries; room for the answer.
+                // SAFETY: plain query.
                 let hwnd = unsafe { GetForegroundWindow() };
+                let mut process = 0;
+                // SAFETY: room for the answer.
                 unsafe { GetWindowThreadProcessId(hwnd, &mut process) };
                 let down = [VK_LBUTTON, VK_RBUTTON]
                     // SAFETY: a plain query.
@@ -581,10 +531,11 @@ fn mouse() -> &'static Mutex<Vec<Mouse>> {
                 let rc = info.rcClient;
                 let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
                 let inside = known && w > 0 && h > 0 && at.x >= rc.left && at.x < rc.right && at.y >= rc.top && at.y < rc.bottom;
-                if !open || process != std::process::id() || !inside {
+                if !open || process != std::process::id() || !(inside || (engaged && known)) {
                     // A button already held when the cursor arrives is not a click.
                     was = down;
                     last = (i32::MIN, i32::MIN);
+                    engaged = false;
                     continue;
                 }
                 let (x, y) = (at.x - rc.left, at.y - rc.top);
@@ -596,12 +547,17 @@ fn mouse() -> &'static Mutex<Vec<Mouse>> {
                     last = (x, y);
                     queue.push(Mouse { what: Click::Move, x, y, w, h });
                 }
-                for (i, what) in [Click::Left, Click::Right].into_iter().enumerate() {
-                    if down[i] && !was[i] {
-                        queue.push(Mouse { what, x, y, w, h });
-                    }
-                    was[i] = down[i];
+                if down[0] && !was[0] && inside {
+                    queue.push(Mouse { what: Click::Left, x, y, w, h });
+                    engaged = true;
+                } else if !down[0] && was[0] && engaged {
+                    queue.push(Mouse { what: Click::LeftUp, x, y, w, h });
+                    engaged = false;
                 }
+                if down[1] && !was[1] && inside {
+                    queue.push(Mouse { what: Click::Right, x, y, w, h });
+                }
+                was = down;
                 if wheel != 0 {
                     queue.push(Mouse { what: Click::Wheel(wheel), x, y, w, h });
                 }
@@ -611,7 +567,7 @@ fn mouse() -> &'static Mutex<Vec<Mouse>> {
     })
 }
 
-/// Where the open menu box sits on the back buffer.
+/// Where the open menu window sits on the back buffer (device pixels).
 #[derive(Clone, Copy, Debug)]
 struct Geom {
     at: (u32, u32),
@@ -619,76 +575,447 @@ struct Geom {
     back: (u32, u32),
 }
 
-/// The menu row and text column under a client-pixel position, if any.
-/// `top` is the first visible row, `total` the number of rows (settings and actions).
-fn hit(geom: Geom, top: usize, total: usize, m: &Mouse) -> Option<(usize, u32)> {
-    if m.w <= 0 || m.h <= 0 {
-        return None;
+impl Geom {
+    fn to_back(self, m: &Mouse) -> Option<(i64, i64)> {
+        if m.w <= 0 || m.h <= 0 {
+            return None;
+        }
+        Some((
+            i64::from(m.x) * i64::from(self.back.0) / i64::from(m.w),
+            i64::from(m.y) * i64::from(self.back.1) / i64::from(m.h),
+        ))
     }
-    let bx = i64::from(m.x) * i64::from(geom.back.0) / i64::from(m.w);
-    let by = i64::from(m.y) * i64::from(geom.back.1) / i64::from(m.h);
-    let scale = i64::from(geom.scale.max(1));
-    let cell_x = (bx - i64::from(geom.at.0)) / scale - i64::from(RIM);
-    let cell_y = (by - i64::from(geom.at.1)) / scale - i64::from(RIM);
-    if bx < i64::from(geom.at.0) || by < i64::from(geom.at.1) || cell_x < 0 || cell_y < 0 {
-        return None;
+
+    /// Logical window coordinates of a client-pixel position (may lie outside the window).
+    fn to_logical(self, m: &Mouse) -> Option<(i32, i32)> {
+        let (bx, by) = self.to_back(m)?;
+        let s = i64::from(self.scale.max(1));
+        Some((
+            (bx - i64::from(self.at.0)).div_euclid(s) as i32,
+            (by - i64::from(self.at.1)).div_euclid(s) as i32,
+        ))
     }
-    let col = (cell_x / i64::from(CELL.0)) as u32;
-    let line = (cell_y / i64::from(CELL.1)) as usize;
-    if col >= COLUMNS || !(3..3 + ROWS).contains(&line) {
-        return None;
+
+    /// The largest `at` that keeps the whole window on the back buffer.
+    fn max_at(self) -> (u32, u32) {
+        let s = self.scale.max(1);
+        (
+            self.back.0.saturating_sub(WIN_W as u32 * s),
+            self.back.1.saturating_sub(WIN_H as u32 * s),
+        )
     }
-    let row = top + (line - 3);
-    (row < total).then_some((row, col))
 }
 
-const fn box_size(columns: u32, lines: u32, scale: u32) -> (u32, u32) {
-    ((columns * CELL.0 + 2 * RIM) * scale, (lines * CELL.1 + 2 * RIM) * scale)
+fn ui_scale(width: u32, height: u32) -> u32 {
+    let mut scale = (height / 540).clamp(1, 3);
+    while scale > 1 && (WIN_W as u32 * scale > width || WIN_H as u32 * scale > height) {
+        scale -= 1;
+    }
+    scale
 }
 
-const fn size(scale: u32) -> (u32, u32) {
-    box_size(COLUMNS, LINES, scale)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct R {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
 }
 
-fn lit(lines: &[String], columns: u32, x: u32, y: u32) -> bool {
-    let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
-        return false;
+impl R {
+    const fn new(x: i32, y: i32, w: i32, h: i32) -> R {
+        R { x, y, w, h }
+    }
+
+    fn has(self, x: i32, y: i32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Graphics,
+    Controls,
+}
+
+const TABS: [(Tab, &str); 2] = [(Tab::Graphics, "GRAPHICS & PERFORMANCE"), (Tab::Controls, "CONTROLS / GTA 5 KBM")];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Foot {
+    Default,
+    ResetKeys,
+    Apply,
+    Restart,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Item(usize),
+    Action(usize),
+}
+
+fn rows(tab: Tab) -> Vec<Row> {
+    let items = ITEMS
+        .iter()
+        .enumerate()
+        .filter(move |(_, it)| on_controls_tab(it) == (tab == Tab::Controls))
+        .map(|(i, _)| Row::Item(i));
+    match tab {
+        Tab::Graphics => items.collect(),
+        Tab::Controls => items.chain((0..Action::COUNT).map(Row::Action)).collect(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Target {
+    Title,
+    Close,
+    ApplyTop,
+    Tab(Tab),
+    Check(usize),
+    Minus(usize),
+    Plus(usize),
+    /// An item and the value index under the cursor.
+    Track(usize, usize),
+    /// An action index and binding slot.
+    Pill(usize, usize),
+    Up,
+    Down,
+    Thumb,
+    Page(i8),
+    Foot(Foot),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drag {
+    None,
+    Window { dx: i64, dy: i64 },
+    Thumb { grab: i32 },
+    Slider(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Capture {
+    action: usize,
+    slot: usize,
+    wait_release: bool,
+    held: [bool; 256],
+}
+
+fn btn_w(label: &str) -> i32 {
+    Canvas::text_width(label) + 12
+}
+
+fn close_rect() -> R {
+    let w = btn_w("[ X ]");
+    R::new(WIN_W - 6 - w, 4, w, 14)
+}
+
+fn apply_top_rect() -> R {
+    let w = btn_w("[ APPLY ]");
+    R::new(close_rect().x - 6 - w, 4, w, 14)
+}
+
+fn tab_rect(tab: Tab) -> R {
+    let mut x = LIST_X;
+    for (t, label) in TABS {
+        let w = Canvas::text_width(label) + 18;
+        if t == tab {
+            return R::new(x, TAB_Y, w, TAB_H);
+        }
+        x += w + 4;
+    }
+    R::new(0, 0, 0, 0)
+}
+
+fn foot_buttons(tab: Tab) -> Vec<(Foot, &'static str, R)> {
+    let labels: &[(Foot, &str)] = match tab {
+        Tab::Graphics => &[
+            (Foot::Default, "[ * DEFAULT FOR YOUR PC ]"),
+            (Foot::Apply, "[ APPLY ]"),
+            (Foot::Restart, "[ APPLY & RESTART ]"),
+        ],
+        Tab::Controls => &[
+            (Foot::ResetKeys, "[ * GTA 5 DEFAULTS ]"),
+            (Foot::Apply, "[ APPLY ]"),
+            (Foot::Restart, "[ APPLY & RESTART ]"),
+        ],
     };
-    if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= columns {
-        return false;
-    }
-    let Some(&c) = lines
-        .get((y / CELL.1) as usize)
-        .and_then(|l| l.as_bytes().get((x / CELL.0) as usize))
-    else {
-        return false;
-    };
-    (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
+    let mut x = LIST_X;
+    labels
+        .iter()
+        .map(|&(f, l)| {
+            let w = btn_w(l);
+            let r = R::new(x, FOOT_Y, w, BTN_H);
+            x += w + 6;
+            (f, l, r)
+        })
+        .collect()
 }
 
-fn painted(lines: &[String], columns: u32, rows: u32, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
-    let (width, height) = box_size(columns, rows, scale);
-    let bytes = colours[0].len();
-    let mut out = vec![0; pitch * height as usize];
-    for y in 0..height / scale {
-        let top = pitch * (y * scale) as usize;
-        for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, columns, x, y))];
-            for i in 0..scale {
-                let at = top + (x * scale + i) as usize * bytes;
-                out[at..at + bytes].copy_from_slice(colour);
+fn pill_rect(ry: i32, slot: usize) -> R {
+    R::new(PILL_X[slot], ry + 2, PILL_W, PILL_H)
+}
+
+/// The scrollbar thumb's top and height.
+fn thumb(total: usize, top: usize) -> (i32, i32) {
+    let y0 = LIST_Y + SB_W;
+    let track = LIST_H - 2 * SB_W;
+    if total <= VISIBLE {
+        return (y0, track);
+    }
+    let h = (track * VISIBLE as i32 / total as i32).clamp(18, track);
+    let max_top = (total - VISIBLE) as i32;
+    (y0 + (track - h) * top.min(max_top as usize) as i32 / max_top, h)
+}
+
+fn slider_index(n: usize, lx: i32) -> usize {
+    let f = (lx - (TRACK_X + THUMB_W / 2)) as f32 / (TRACK_W - THUMB_W) as f32;
+    (f.clamp(0.0, 1.0) * (n.max(1) - 1) as f32).round() as usize
+}
+
+// ---- hardware -------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Vendor {
+    Nvidia,
+    Amd,
+    Intel,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tier {
+    Low,
+    Mid,
+    High,
+}
+
+/// The PC the game runs on, found once.
+#[derive(Clone, Debug)]
+pub(super) struct HwProfile {
+    pub(super) name: String,
+    pub(super) vendor: Vendor,
+    pub(super) vram_mb: u64,
+    pub(super) threads: u32,
+    pub(super) ram_gb: u32,
+}
+
+type Rec = Vec<(&'static str, &'static str)>;
+
+fn clean(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() || " .-/()+".contains(c) { c.to_ascii_uppercase() } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+impl HwProfile {
+    pub(super) fn new(name: &str, vendor: Vendor, vram_mb: u64, threads: u32, ram_gb: u32) -> HwProfile {
+        HwProfile { name: clean(name), vendor, vram_mb, threads, ram_gb }
+    }
+
+    fn has(&self, needles: &[&str]) -> bool {
+        needles.iter().any(|n| self.name.contains(n))
+    }
+
+    /// 20, 30, 40 or 50 for a GeForce RTX of that series.
+    pub(super) fn rtx_series(&self) -> Option<u32> {
+        if self.vendor != Vendor::Nvidia {
+            return None;
+        }
+        [("RTX 50", 50), ("RTX 40", 40), ("RTX 30", 30), ("RTX 20", 20)]
+            .into_iter()
+            .find(|(n, _)| self.name.contains(n))
+            .map(|(_, s)| s)
+    }
+
+    pub(super) fn tier(&self) -> Tier {
+        let big_name = self.has(&[
+            "RTX 4070", "RTX 4080", "RTX 4090", "RTX 5070", "RTX 5080", "RTX 5090", "RX 7800", "RX 7900", "RX 9070",
+        ]);
+        if self.vram_mb >= 15_000 || big_name {
+            Tier::High
+        } else if self.vram_mb < 7_500 {
+            Tier::Low
+        } else {
+            Tier::Mid
+        }
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let name = clip(&self.name, 40);
+        if self.vram_mb == 0 { name } else { format!("{name} {}GB", (self.vram_mb + 512) / 1024) }
+    }
+
+    /// The golden-middle value of each setting for this PC.
+    pub(super) fn recommended(&self) -> Rec {
+        fn put(r: &mut Rec, var: &'static str, val: &'static str) {
+            match r.iter_mut().find(|e| e.0 == var) {
+                Some(e) => e.1 = val,
+                None => r.push((var, val)),
             }
         }
-        for i in 1..scale as usize {
-            out.copy_within(top..top + pitch, top + i * pitch);
+        let mut r = Rec::new();
+        let tier = self.tier();
+        let rtx = self.rtx_series();
+        match tier {
+            Tier::Low => {
+                put(&mut r, "VICTORY_MENU_OUTPUT", if self.vram_mb < 6_000 { "1280x720" } else { "1920x1080" });
+                put(&mut r, "VICTORY_LOW_SHADOWS", "2");
+                put(&mut r, "VICTORY_LOW_VOLUMETRIC", "1");
+                put(&mut r, "VICTORY_LOD_SCALE", "0.25");
+                put(&mut r, "VICTORY_SMALL_CULL", "3.0");
+                put(&mut r, "VICTORY_VEHICLE_LOD_BIAS", "1.0");
+                put(&mut r, "VICTORY_HAIR", "0");
+                put(&mut r, "VICTORY_VRS", "soft");
+            }
+            Tier::Mid => {
+                put(&mut r, "VICTORY_MENU_OUTPUT", "1920x1080");
+                put(&mut r, "VICTORY_LOW_SHADOWS", "1");
+                put(&mut r, "VICTORY_LOW_VOLUMETRIC", "1");
+                put(&mut r, "VICTORY_LOD_SCALE", "0.35");
+                put(&mut r, "VICTORY_SMALL_CULL", "2.0");
+                put(&mut r, "VICTORY_VEHICLE_LOD_BIAS", "0.5");
+                put(&mut r, "VICTORY_VRS", "soft");
+                put(&mut r, "VICTORY_AMBIENT", "0.8");
+                put(&mut r, "VICTORY_AMBIENT_REFLECT", "1.0");
+                put(&mut r, "VICTORY_GPU_DETILE", "1");
+            }
+            Tier::High => {
+                let qhd = self.vram_mb >= 15_000 && self.threads >= 16;
+                put(&mut r, "VICTORY_MENU_OUTPUT", if qhd { "2560x1440" } else { "1920x1080" });
+                put(&mut r, "VICTORY_LOW_SHADOWS", "1536");
+                put(&mut r, "VICTORY_LOW_VOLUMETRIC", "0");
+                put(&mut r, "VICTORY_LOD_SCALE", "0.35");
+                put(&mut r, "VICTORY_SMALL_CULL", "2.0");
+                put(&mut r, "VICTORY_VEHICLE_LOD_BIAS", "0");
+                put(&mut r, "VICTORY_GPU_DETILE", "1");
+            }
         }
+        if rtx.is_some() {
+            put(&mut r, "VICTORY_MENU_DLSS", if tier == Tier::High { "balanced" } else { "performance" });
+        }
+        match (self.vendor, rtx) {
+            (Vendor::Nvidia, Some(40 | 50)) => {
+                put(&mut r, "VICTORY_DLSS_PRESET", "k");
+                put(&mut r, "VICTORY_MENU_FG_TYPE", "dlss");
+                put(&mut r, "VICTORY_REFLEX", "boost");
+                put(&mut r, "VICTORY_MENU_FRAMEGEN", "2");
+            }
+            (Vendor::Nvidia, Some(_)) => {
+                put(&mut r, "VICTORY_DLSS_PRESET", "e");
+                put(&mut r, "VICTORY_MENU_FRAMEGEN", "0");
+                put(&mut r, "VICTORY_REFLEX", "boost");
+                put(&mut r, "VICTORY_VRS", "soft");
+                put(&mut r, "VICTORY_AMBIENT", "0.8");
+                put(&mut r, "VICTORY_AMBIENT_REFLECT", "1.0");
+                put(&mut r, "VICTORY_GPU_DETILE", "1");
+            }
+            (Vendor::Nvidia, None) => {
+                put(&mut r, "VICTORY_REFLEX", "on");
+                put(&mut r, "VICTORY_MENU_FRAMEGEN", "0");
+            }
+            (Vendor::Amd | Vendor::Intel, _) => {
+                put(&mut r, "VICTORY_REFLEX", "off");
+                put(&mut r, "VICTORY_MENU_FG_TYPE", "fsr");
+                put(&mut r, "VICTORY_MENU_FRAMEGEN", "0");
+                put(&mut r, "VICTORY_VRS", "soft");
+            }
+            (Vendor::Unknown, _) => {}
+        }
+        r
     }
-    out
 }
 
+fn vendor_of(id: u32, name: &str) -> Vendor {
+    match id {
+        0x10DE => return Vendor::Nvidia,
+        0x1002 | 0x1022 => return Vendor::Amd,
+        0x8086 => return Vendor::Intel,
+        _ => {}
+    }
+    let n = name.to_ascii_uppercase();
+    if ["NVIDIA", "GEFORCE", "RTX", "GTX"].iter().any(|k| n.contains(k)) {
+        Vendor::Nvidia
+    } else if ["AMD", "RADEON"].iter().any(|k| n.contains(k)) {
+        Vendor::Amd
+    } else if ["INTEL", "ARC"].iter().any(|k| n.contains(k)) {
+        Vendor::Intel
+    } else {
+        match get("VICTORY_GPU_VENDOR").to_ascii_uppercase().as_str() {
+            "NVIDIA" => Vendor::Nvidia,
+            "AMD" => Vendor::Amd,
+            "INTEL" => Vendor::Intel,
+            _ => Vendor::Unknown,
+        }
+    }
+}
+
+/// Name, vendor id and dedicated memory in MB of a hardware adapter.
+fn adapter_facts(adapter: &IDXGIAdapter1) -> Option<(String, u32, u64)> {
+    // SAFETY: a plain DXGI query.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    let upper = name.to_ascii_uppercase();
+    if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+        || desc.VendorId == 0x1414
+        || upper.contains("MICROSOFT BASIC")
+    {
+        return None;
+    }
+    Some((name, desc.VendorId, desc.DedicatedVideoMemory as u64 / (1024 * 1024)))
+}
+
+fn total_ram_gb() -> u32 {
+    // SAFETY: zeroed plain-data struct whose length field is set before the call.
+    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a valid out pointer.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 {
+        ((status.ullTotalPhys + (1 << 29)) >> 30) as u32
+    } else {
+        0
+    }
+}
+
+fn detect_hw(device: Option<&IDXGIAdapter1>) -> HwProfile {
+    let mut best = device.and_then(adapter_facts);
+    if best.is_none()
+        // SAFETY: plain DXGI factory and adapter enumeration.
+        && let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }
+    {
+        let mut i = 0;
+        // SAFETY: as above.
+        while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
+            i += 1;
+            if let Some(facts) = adapter_facts(&adapter)
+                && best.as_ref().is_none_or(|b| facts.2 > b.2)
+            {
+                best = Some(facts);
+            }
+        }
+    }
+    let (name, id, vram) = best.unwrap_or_else(|| ("UNKNOWN GPU".to_owned(), 0, 0));
+    let threads = std::thread::available_parallelism().map_or(0, |n| n.get() as u32);
+    HwProfile::new(&name, vendor_of(id, &name), vram, threads, total_ram_gb())
+}
+
+fn hw(host: &Host) -> &'static HwProfile {
+    static HW: OnceLock<HwProfile> = OnceLock::new();
+    HW.get_or_init(|| {
+        let device = host.adapter.as_ref().and_then(|a| a.cast::<IDXGIAdapter1>().ok());
+        detect_hw(device.as_ref())
+    })
+}
+
+// ---- pixels on the card -----------------------------------------------------------------------
+
 struct Buffers {
-    columns: u32,
-    rows: u32,
+    size: (u32, u32),
     format: DXGI_FORMAT,
     scale: u32,
     pitch: u32,
@@ -697,16 +1024,16 @@ struct Buffers {
     turn: usize,
     fresh: bool,
     used: bool,
+    scratch: Vec<u8>,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, columns: u32, rows: u32, format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
-        let (width, height) = box_size(columns, rows, scale);
-        let pitch = (width * colours(format)?[0].len() as u32).next_multiple_of(256);
-        let bytes = u64::from(pitch) * u64::from(height);
+    fn new(host: &Host, size: (u32, u32), format: DXGI_FORMAT, scale: u32) -> Option<Buffers> {
+        let pitch = (size.0 * scale * bytes_per_pixel(format)? as u32).next_multiple_of(256);
+        let bytes = u64::from(pitch) * u64::from(size.1 * scale);
         let uploads = (0..UPLOADS)
             .map(|_| host.upload_buffer(bytes))
             .collect::<Option<Vec<_>>>()?;
@@ -739,8 +1066,7 @@ impl Buffers {
                 .ok()?;
         }
         Some(Buffers {
-            columns,
-            rows,
+            size,
             format,
             scale,
             pitch,
@@ -749,18 +1075,23 @@ impl Buffers {
             turn: 0,
             fresh: false,
             used: false,
+            scratch: Vec::new(),
         })
     }
 
-    fn write(&mut self, lines: &[String]) {
-        let Some(colours) = colours(self.format) else {
+    /// Uploads a picture no larger than the buffers' size, at their top-left.
+    fn write(&mut self, canvas: &Canvas) {
+        if canvas.w > self.size.0 || canvas.h > self.size.1 {
             return;
-        };
-        let picture = painted(lines, self.columns, self.rows, self.scale, colours, self.pitch as usize);
+        }
+        let used = canvas.render(self.format, self.scale, self.pitch as usize, &mut self.scratch);
+        if used == 0 {
+            return;
+        }
         self.turn = (self.turn + 1) % UPLOADS;
-        // SAFETY: a mapped upload buffer of the picture's size.
+        // SAFETY: a mapped upload buffer at least as large as the picture.
         unsafe {
-            std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len());
+            std::ptr::copy_nonoverlapping(self.scratch.as_ptr(), self.uploads[self.turn].1, used);
         }
         self.fresh = true;
     }
@@ -778,7 +1109,7 @@ impl Buffers {
         }
         let w = clip.0.min(width - at.0);
         let h = clip.1.min(height - at.1);
-        let full = box_size(self.columns, self.rows, self.scale);
+        let full = (self.size.0 * self.scale, self.size.1 * self.scale);
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
             if std::mem::take(&mut self.fresh) {
@@ -830,18 +1161,43 @@ impl Buffers {
     }
 }
 
+fn line_canvas(text: &str) -> Canvas {
+    let mut c = Canvas::new((Canvas::text_width(text) + 10) as u32, 13);
+    c.clear(BG);
+    c.frame(0, 0, c.w as i32, c.h as i32, FRAME);
+    c.text(5, 3, text, CYAN);
+    c
+}
+
+// ---- the menu -----------------------------------------------------------------------------------
+
 pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
+    tab: Tab,
+    /// The selected row of the tab.
     at: usize,
-    /// First visible row: moves only when the selection leaves the window, so hovering never scrolls.
+    /// First visible row: moves with the scrollbar, wheel, and the selection leaving the window.
     top: usize,
     geom: Option<Geom>,
+    /// Window origin on the back buffer once dragged; centred until then.
+    pos: Option<(u32, u32)>,
     note: String,
     changed: bool,
     painted: Option<String>,
+    hover: Option<Target>,
+    hover_row: Option<usize>,
+    drag: Drag,
+    capture: Option<Capture>,
+    /// Input right after a rebind is ignored: the key or click that bound would act on the menu too.
+    quiet_until: Option<Instant>,
+    hw: Option<&'static HwProfile>,
+    rec: Rec,
+    canvas: Canvas,
     buffers: Option<Buffers>,
     failed: bool,
+    /// Where tests keep the saved files.
+    dir: Option<PathBuf>,
 }
 
 impl Menu {
@@ -851,18 +1207,33 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
+        Menu::blank()
+    }
+
+    fn blank() -> Menu {
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
         Menu {
             started: values.clone(),
             values,
+            tab: Tab::Graphics,
             at: 0,
             top: 0,
             geom: None,
+            pos: None,
             note: String::new(),
             changed: true,
             painted: None,
+            hover: None,
+            hover_row: None,
+            drag: Drag::None,
+            capture: None,
+            quiet_until: None,
+            hw: None,
+            rec: Rec::new(),
+            canvas: Canvas::default(),
             buffers: None,
             failed: false,
+            dir: None,
         }
     }
 
@@ -870,64 +1241,76 @@ impl Menu {
         crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed)
     }
 
-    fn lines(&self) -> Vec<String> {
-        let total = ITEMS.len() + ACTIONS.len();
-        let first = self.top.min(total.saturating_sub(ROWS));
-        let mut out = vec![
-            "VICTORY-HYDRA SETTINGS              F1 / ESC CLOSES".to_owned(),
-            "ARROWS+ENTER OR MOUSE: CLICK/R-CLICK/WHEEL".to_owned(),
-            String::new(),
-        ];
-        for row in first..(first + ROWS).min(total) {
-            let cursor = if row == self.at { '>' } else { ' ' };
-            let line = if let Some(item) = ITEMS.get(row) {
-                let value = &self.values[row];
-                let shown = shown_value(item, value);
-                let mark = if *value != self.started[row] {
-                    if live(item) { " *LIVE" } else { " *" }
-                } else if live(item) {
-                    " LIVE"
-                } else {
-                    ""
-                };
-                format!("{cursor} {:<22} < {shown} >{mark}", item.label)
-            } else {
-                format!("{cursor} {}", ACTIONS[row - ITEMS.len()])
-            };
-            out.push(line.chars().take(COLUMNS as usize).collect());
-        }
-        while out.len() < 3 + ROWS {
-            out.push(String::new());
-        }
-        out.push(String::new());
-        out.push(if self.note.is_empty() {
-            "* = CHANGED (NEEDS RESTART UNLESS MARKED LIVE)".to_owned()
-        } else {
-            self.note.clone()
-        });
-        out.push(REPO.to_owned());
-        out
+    fn set_hw(&mut self, hw: &'static HwProfile) {
+        self.hw = Some(hw);
+        self.rec = hw.recommended();
+        self.changed = true;
     }
 
-    fn change(&mut self, i: usize, step: isize) {
+    fn rec_for(&self, var: &str) -> Option<&'static str> {
+        self.rec.iter().find(|(v, _)| *v == var).map(|(_, val)| *val)
+    }
+
+    fn close_menu(&mut self) {
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        self.drag = Drag::None;
+        self.capture = None;
+        self.note.clear();
+        self.changed = true;
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.at = 0;
+        self.top = 0;
+        self.drag = Drag::None;
+        self.capture = None;
+    }
+
+    // -- values
+
+    fn set_index(&mut self, i: usize, idx: usize) {
         let item = &ITEMS[i];
-        let n = item.values.len() as isize;
-        let now = index_of(item, &self.values[i]).map_or(-1, |x| x as isize);
-        let next = if now < 0 {
-            if step > 0 { 0 } else { n - 1 }
-        } else {
-            (now + step).rem_euclid(n)
-        };
-        self.values[i] = item.values[next as usize].0.to_owned();
+        let idx = idx.min(item.values.len() - 1);
+        if index_of(item, &self.values[i]) == Some(idx) {
+            return;
+        }
+        self.values[i] = item.values[idx].0.to_owned();
         if live(item) {
             self.apply_live(i);
-            self.note = "APPLIED LIVE (SAVE FOR NEXT START TO KEEP)".to_owned();
+            self.note = "APPLIED LIVE (APPLY SAVES FOR NEXT START)".to_owned();
         } else {
             self.note.clear();
         }
     }
 
+    /// Checkboxes toggle; sliders step and stop at their ends.
+    fn change(&mut self, i: usize, step: isize) {
+        let item = &ITEMS[i];
+        let now = index_of(item, &self.values[i]);
+        let next = if is_bool(item) {
+            let on = checked_idx(item);
+            if now == Some(on) { 1 - on } else { on }
+        } else {
+            match now {
+                None => if step > 0 { 0 } else { item.values.len() - 1 },
+                Some(x) => (x as isize + step).clamp(0, item.values.len() as isize - 1) as usize,
+            }
+        };
+        self.set_index(i, next);
+    }
+
+    /// Steps forward and wraps round (Enter).
+    fn cycle(&mut self, i: usize) {
+        let n = ITEMS[i].values.len();
+        let next = index_of(&ITEMS[i], &self.values[i]).map_or(0, |x| (x + 1) % n);
+        self.set_index(i, next);
+    }
+
     fn apply_live(&mut self, i: usize) {
+        if cfg!(test) {
+            return;
+        }
         let var = ITEMS[i].var;
         let effective = if var == "VICTORY_REFLEX" {
             let eff = crate::streamline::set_reflex_live(&self.values[i]);
@@ -952,17 +1335,40 @@ impl Menu {
         }
     }
 
-    fn settings_path() -> Option<std::path::PathBuf> {
+    fn apply_recommended(&mut self) {
+        for (var, value) in self.rec.clone() {
+            if let Some(i) = ITEMS.iter().position(|it| it.var == var)
+                && let Some(idx) = index_of(&ITEMS[i], value)
+            {
+                self.set_index(i, idx);
+            }
+        }
+        self.note = "APPLIED RECOMMENDED PROFILE FOR YOUR PC - CLICK APPLY TO SAVE".to_owned();
+    }
+
+    // -- files
+
+    fn settings_file(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.dir {
+            return Some(dir.join("victory-settings.txt"));
+        }
         if let Some(p) = std::env::var_os("VICTORY_MENU_FILE") {
-            return Some(std::path::PathBuf::from(p));
+            return Some(PathBuf::from(p));
         }
         std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.join("victory-settings.txt")))
     }
 
+    fn save_controls(&self) -> Result<(), String> {
+        match &self.dir {
+            Some(dir) => controls::save_controls_to(&dir.join("victory-controls.txt")),
+            None => controls::save_controls_file().map(|_| ()),
+        }
+    }
+
     fn save(&mut self) -> bool {
-        let Some(path) = Self::settings_path() else {
+        let Some(path) = self.settings_file() else {
             self.note = "NO SETTINGS FILE PATH".to_owned();
             return false;
         };
@@ -1024,6 +1430,36 @@ impl Menu {
         }
     }
 
+    /// Applies the live changes and saves settings and controls without restarting.
+    fn apply(&mut self) -> bool {
+        let restart_needed = ITEMS
+            .iter()
+            .enumerate()
+            .any(|(i, it)| self.values[i] != self.started[i] && !live(it));
+        for i in 0..ITEMS.len() {
+            if self.values[i] != self.started[i] && live(&ITEMS[i]) {
+                self.apply_live(i);
+            }
+        }
+        let settings = self.save();
+        let controls = self.save_controls();
+        if !settings {
+            return false;
+        }
+        if let Err(e) = controls {
+            tracing::warn!(error = %e, "settings menu: controls not saved");
+            self.note = "COULD NOT SAVE CONTROLS FILE".to_owned();
+            return false;
+        }
+        self.note = if restart_needed {
+            "SAVED (RESTART NEEDED FOR RAGE9/DLSS)"
+        } else {
+            "SAVED SETTINGS + CONTROLS"
+        }
+        .to_owned();
+        true
+    }
+
     fn restart(&mut self) {
         let cmdline = if let Some(play) = std::env::var_os("VICTORY_MENU_PLAY") {
             let play = play.to_string_lossy();
@@ -1073,61 +1509,254 @@ impl Menu {
         }
     }
 
-    fn reset(&mut self) {
-        if let Some(path) = Self::settings_path() {
-            let _ = std::fs::remove_file(path);
-        }
-        self.note = "RESET. LAUNCHER DEFAULTS ON NEXT START".to_owned();
+    // -- controls
+
+    fn start_capture(&mut self, action: usize, slot: usize) {
+        self.capture = Some(Capture { action, slot, wait_release: true, held: [true; 256] });
+        self.note.clear();
+        self.changed = true;
     }
 
-    /// Keeps the selected row inside the visible window of rows.
-    fn follow(&mut self) {
-        let total = ITEMS.len() + ACTIONS.len();
-        if self.at < self.top {
-            self.top = self.at;
-        } else if self.at >= self.top + ROWS {
-            self.top = self.at + 1 - ROWS;
-        }
-        self.top = self.top.min(total.saturating_sub(ROWS));
+    fn cancel_capture(&mut self) {
+        self.capture = None;
+        controls::SUPPRESS_ESCAPE_UNTIL_UP.store(true, Ordering::Release);
+        self.note = "REBIND CANCELLED".to_owned();
+        self.changed = true;
     }
 
-    fn run_action(&mut self, action: usize) {
-        match action {
-            0 => {
-                if self.save() {
+    fn set_key(&mut self, action: usize, slot: usize, vk: u8) {
+        controls::set_binding_slot(Action::ALL[action], slot, vk);
+        self.note = match self.save_controls() {
+            Ok(()) => format!("{} = {} (SAVED)", Action::ALL[action].label(), controls::vk_name(vk)),
+            Err(_) => "COULD NOT SAVE CONTROLS FILE".to_owned(),
+        };
+        self.changed = true;
+    }
+
+    /// Looks for a newly pressed key or mouse button for the action being rebound.
+    fn poll_capture(&mut self, down: &dyn Fn(u8) -> bool) {
+        let Some(mut cap) = self.capture else { return };
+        if cap.wait_release {
+            for vk in 1..=0xFEu8 {
+                cap.held[usize::from(vk)] = down(vk);
+            }
+            cap.wait_release = down(0x01);
+            self.capture = Some(cap);
+            return;
+        }
+        for vk in 1..=0xFEu8 {
+            let now = down(vk);
+            let was = std::mem::replace(&mut cap.held[usize::from(vk)], now);
+            if now && !was && bindable(vk) {
+                self.capture = None;
+                self.quiet_until = Some(Instant::now() + Duration::from_millis(250));
+                self.set_key(cap.action, cap.slot, vk);
+                return;
+            }
+        }
+        self.capture = Some(cap);
+    }
+
+    fn reset_keys(&mut self) {
+        controls::reset_gta5_defaults();
+        self.note = match self.save_controls() {
+            Ok(()) => "GTA 5 DEFAULT CONTROLS RESTORED (SAVED)".to_owned(),
+            Err(_) => "COULD NOT SAVE CONTROLS FILE".to_owned(),
+        };
+    }
+
+    // -- mouse
+
+    fn scroll(&mut self, delta: isize) {
+        let max = rows(self.tab).len().saturating_sub(VISIBLE);
+        self.top = (self.top as isize + delta).clamp(0, max as isize) as usize;
+    }
+
+    fn row_at(&self, lx: i32, ly: i32) -> Option<usize> {
+        if lx < LIST_X || lx >= LIST_R || ly < LIST_Y || ly >= LIST_Y + LIST_H {
+            return None;
+        }
+        let row = self.top + ((ly - LIST_Y) / ROW_H) as usize;
+        (row < rows(self.tab).len()).then_some(row)
+    }
+
+    fn target_at(&self, lx: i32, ly: i32) -> Option<Target> {
+        if lx < 0 || ly < 0 || lx >= WIN_W || ly >= WIN_H {
+            return None;
+        }
+        if close_rect().has(lx, ly) {
+            return Some(Target::Close);
+        }
+        if apply_top_rect().has(lx, ly) {
+            return Some(Target::ApplyTop);
+        }
+        if ly < HEADER_H {
+            return Some(Target::Title);
+        }
+        for (t, _) in TABS {
+            if tab_rect(t).has(lx, ly) {
+                return Some(Target::Tab(t));
+            }
+        }
+        for (f, _, r) in foot_buttons(self.tab) {
+            if r.has(lx, ly) {
+                return Some(Target::Foot(f));
+            }
+        }
+        let all = rows(self.tab);
+        if lx >= SB_X && lx < SB_X + SB_W && ly >= LIST_Y && ly < LIST_Y + LIST_H {
+            if ly < LIST_Y + SB_W {
+                return Some(Target::Up);
+            }
+            if ly >= LIST_Y + LIST_H - SB_W {
+                return Some(Target::Down);
+            }
+            if all.len() <= VISIBLE {
+                return None;
+            }
+            let (ty, th) = thumb(all.len(), self.top);
+            return Some(if ly < ty {
+                Target::Page(-1)
+            } else if ly >= ty + th {
+                Target::Page(1)
+            } else {
+                Target::Thumb
+            });
+        }
+        let row = self.row_at(lx, ly)?;
+        let ry = LIST_Y + (row - self.top) as i32 * ROW_H;
+        match all[row] {
+            Row::Item(i) => {
+                let item = &ITEMS[i];
+                if is_bool(item) {
+                    return (lx >= LABEL_X && lx < REC_X - 4).then_some(Target::Check(i));
+                }
+                if R::new(WIDGET_X, ry + 2, STEP_W, CHECK).has(lx, ly) {
+                    Some(Target::Minus(i))
+                } else if R::new(PLUS_X, ry + 2, STEP_W, CHECK).has(lx, ly) {
+                    Some(Target::Plus(i))
+                } else if lx >= TRACK_X - 2 && lx < TRACK_X + TRACK_W + 2 {
+                    Some(Target::Track(i, slider_index(item.values.len(), lx)))
+                } else {
+                    None
+                }
+            }
+            Row::Action(a) => (0..2)
+                .find(|&slot| pill_rect(ry, slot).has(lx, ly))
+                .map(|slot| Target::Pill(a, slot)),
+        }
+    }
+
+    fn press(&mut self, m: &Mouse) {
+        let Some(geom) = self.geom else { return };
+        let Some((lx, ly)) = geom.to_logical(m) else { return };
+        if let Some(row) = self.row_at(lx, ly) {
+            self.at = row;
+        }
+        let Some(target) = self.target_at(lx, ly) else { return };
+        let total = rows(self.tab).len();
+        match target {
+            Target::Title => {
+                if let Some((bx, by)) = geom.to_back(m) {
+                    self.drag = Drag::Window { dx: bx - i64::from(geom.at.0), dy: by - i64::from(geom.at.1) };
+                }
+            }
+            Target::Close => self.close_menu(),
+            Target::ApplyTop | Target::Foot(Foot::Apply) => {
+                self.apply();
+            }
+            Target::Foot(Foot::Restart) => {
+                if self.apply() {
                     self.restart();
                 }
             }
-            1 => {
-                self.save();
+            Target::Foot(Foot::Default) => self.apply_recommended(),
+            Target::Foot(Foot::ResetKeys) => self.reset_keys(),
+            Target::Tab(t) => self.switch_tab(t),
+            Target::Check(i) | Target::Plus(i) => self.change(i, 1),
+            Target::Minus(i) => self.change(i, -1),
+            Target::Track(i, idx) => {
+                self.set_index(i, idx);
+                self.drag = Drag::Slider(i);
             }
-            2 => self.reset(),
-            _ => crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed),
+            Target::Pill(a, slot) => self.start_capture(a, slot),
+            Target::Up => self.scroll(-1),
+            Target::Down => self.scroll(1),
+            Target::Page(d) => self.scroll(isize::from(d) * VISIBLE as isize),
+            Target::Thumb => {
+                let (ty, _) = thumb(total, self.top);
+                self.drag = Drag::Thumb { grab: ly - ty };
+            }
+        }
+    }
+
+    fn drag_to(&mut self, m: &Mouse) {
+        let Some(geom) = self.geom else { return };
+        match self.drag {
+            Drag::None => {}
+            Drag::Window { dx, dy } => {
+                let Some((bx, by)) = geom.to_back(m) else { return };
+                let max = geom.max_at();
+                let at = (
+                    (bx - dx).clamp(0, i64::from(max.0)) as u32,
+                    (by - dy).clamp(0, i64::from(max.1)) as u32,
+                );
+                self.pos = Some(at);
+                if let Some(g) = &mut self.geom {
+                    g.at = at;
+                }
+            }
+            Drag::Thumb { grab } => {
+                let Some((_, ly)) = geom.to_logical(m) else { return };
+                let total = rows(self.tab).len();
+                let max_top = total.saturating_sub(VISIBLE) as i32;
+                let (_, th) = thumb(total, 0);
+                let span = LIST_H - 2 * SB_W - th;
+                if span > 0 && max_top > 0 {
+                    let off = (ly - grab - (LIST_Y + SB_W)).clamp(0, span);
+                    self.top = ((off * max_top + span / 2) / span) as usize;
+                }
+            }
+            Drag::Slider(i) => {
+                let Some((lx, _)) = geom.to_logical(m) else { return };
+                self.set_index(i, slider_index(ITEMS[i].values.len(), lx));
+            }
         }
     }
 
     fn mouse_event(&mut self, m: Mouse) {
-        let total = ITEMS.len() + ACTIONS.len();
         match m.what {
             Click::Wheel(travel) => {
                 let steps = (travel / 120).clamp(-3, 3);
                 let steps = if steps == 0 { travel.signum() } else { steps };
-                // Wheel up moves the selection up, as in any list.
-                self.at = (self.at as isize - steps as isize).clamp(0, total as isize - 1) as usize;
-                self.top = (self.top as isize - steps as isize)
-                    .clamp(0, total.saturating_sub(ROWS) as isize) as usize;
+                self.scroll(-steps as isize);
             }
-            click => {
-                let Some(geom) = self.geom else { return };
-                let Some((row, col)) = hit(geom, self.top, total, &m) else { return };
-                self.at = row;
-                match click {
-                    Click::Left if row < ITEMS.len() => {
-                        // The "<" and its padding step back, anywhere else steps forward.
-                        self.change(row, if (24..=26).contains(&col) { -1 } else { 1 });
+            Click::Move => {
+                self.drag_to(&m);
+                let (target, row) = match self.geom.and_then(|g| g.to_logical(&m)) {
+                    Some((lx, ly)) if self.drag == Drag::None => (self.target_at(lx, ly), self.row_at(lx, ly)),
+                    _ => (None, None),
+                };
+                if self.drag == Drag::None && (target, row) != (self.hover, self.hover_row) {
+                    self.hover = target;
+                    self.hover_row = row;
+                    self.changed = true;
+                }
+                if self.drag != Drag::None {
+                    self.changed = true;
+                }
+                return;
+            }
+            Click::LeftUp => self.drag = Drag::None,
+            _ if self.capture.is_some() => return,
+            Click::Left => self.press(&m),
+            Click::Right => {
+                let Some((lx, ly)) = self.geom.and_then(|g| g.to_logical(&m)) else { return };
+                match self.target_at(lx, ly) {
+                    Some(Target::Pill(a, slot)) => self.set_key(a, slot, 0),
+                    Some(Target::Check(i) | Target::Minus(i) | Target::Track(i, _) | Target::Plus(i)) => {
+                        self.change(i, -1);
                     }
-                    Click::Left => self.run_action(row - ITEMS.len()),
-                    Click::Right if row < ITEMS.len() => self.change(row, -1),
                     _ => {}
                 }
             }
@@ -1135,17 +1764,53 @@ impl Menu {
         self.changed = true;
     }
 
+    // -- keys
+
+    fn key(&mut self, vk: u16) {
+        let all = rows(self.tab);
+        let total = all.len();
+        match vk {
+            VK_UP => self.at = (self.at + total - 1) % total,
+            VK_DOWN => self.at = (self.at + 1) % total,
+            VK_LEFT | VK_RIGHT => {
+                if let Some(&Row::Item(i)) = all.get(self.at) {
+                    self.change(i, if vk == VK_LEFT { -1 } else { 1 });
+                }
+            }
+            VK_RETURN => match all.get(self.at) {
+                Some(&Row::Item(i)) => self.cycle(i),
+                Some(&Row::Action(a)) => self.start_capture(a, 0),
+                None => {}
+            },
+            VK_TAB => self.switch_tab(if self.tab == Tab::Graphics { Tab::Controls } else { Tab::Graphics }),
+            _ => {}
+        }
+        self.follow(total);
+    }
+
+    /// Keeps the selected row inside the visible window of rows.
+    fn follow(&mut self, total: usize) {
+        if self.at < self.top {
+            self.top = self.at;
+        } else if self.at >= self.top + VISIBLE {
+            self.top = self.at + 1 - VISIBLE;
+        }
+        self.top = self.top.min(total.saturating_sub(VISIBLE));
+    }
+
     pub(super) fn frame(&mut self) {
         let pressed = std::mem::take(&mut *keys().lock().unwrap_or_else(|e| e.into_inner()));
         let clicks = std::mem::take(&mut *mouse().lock().unwrap_or_else(|e| e.into_inner()));
-        if pressed.is_empty() && clicks.is_empty() {
+        if pressed.is_empty() && clicks.is_empty() && self.capture.is_none() {
             return;
         }
-        let total = ITEMS.len() + ACTIONS.len();
+        let quiet = self.quiet_until.is_some_and(|t| Instant::now() < t);
         for vk in pressed {
             let open = Self::open();
-            if vk == VK_F1 || (open && vk == VK_ESCAPE) {
-                crate::SETTINGS_MENU_OPEN.store(!open && vk == VK_F1, Ordering::Relaxed);
+            if vk == VK_F1 {
+                crate::SETTINGS_MENU_OPEN.store(!open, Ordering::Relaxed);
+                self.drag = Drag::None;
+                self.capture = None;
                 self.note.clear();
                 self.changed = true;
                 continue;
@@ -1153,23 +1818,253 @@ impl Menu {
             if !open {
                 continue;
             }
-            match vk {
-                VK_UP => self.at = (self.at + total - 1) % total,
-                VK_DOWN => self.at = (self.at + 1) % total,
-                VK_LEFT if self.at < ITEMS.len() => self.change(self.at, -1),
-                VK_RIGHT if self.at < ITEMS.len() => self.change(self.at, 1),
-                VK_RETURN if self.at < ITEMS.len() => self.change(self.at, 1),
-                VK_RETURN => self.run_action(self.at - ITEMS.len()),
-                _ => {}
+            if vk == VK_ESCAPE {
+                if self.capture.is_some() {
+                    self.cancel_capture();
+                } else {
+                    self.close_menu();
+                    controls::SUPPRESS_ESCAPE_UNTIL_UP.store(true, Ordering::Release);
+                }
+                continue;
             }
+            if quiet || self.capture.is_some() {
+                continue;
+            }
+            self.key(vk);
             self.changed = true;
         }
-        if Self::open() {
-            for m in clicks {
-                self.mouse_event(m);
+        if !Self::open() {
+            self.drag = Drag::None;
+            return;
+        }
+        for m in clicks {
+            if quiet && matches!(m.what, Click::Left | Click::Right) {
+                continue;
+            }
+            self.mouse_event(m);
+        }
+        if self.capture.is_some() && ours_foreground() {
+            // SAFETY: a plain query.
+            self.poll_capture(&|vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
+            self.changed = true;
+        }
+    }
+
+    // -- painting
+
+    fn status(&self) -> (String, u32) {
+        if let Some(cap) = &self.capture {
+            let which = if cap.slot == 0 { "PRIMARY" } else { "SECONDARY" };
+            return (
+                format!("PRESS KEY OR MOUSE... (ESC CANCEL)  {which}: {}", Action::ALL[cap.action].label()),
+                GOLD,
+            );
+        }
+        if self.note.is_empty() {
+            return ("CYAN DOT = CHANGED  -  APPLY SAVES  -  RESTART-TAGGED NEEDS A RESTART".to_owned(), DIM);
+        }
+        let colour = if self.note.starts_with("COULD NOT") {
+            RED_TEXT
+        } else if self.note.starts_with("SAVED") {
+            GREEN_TEXT
+        } else {
+            CYAN
+        };
+        (self.note.clone(), colour)
+    }
+
+    fn button(&self, c: &mut Canvas, r: R, label: &str, target: Target, base: u32, hot: u32, ink: u32) {
+        let bg = if self.hover == Some(target) { hot } else { base };
+        c.pill(r.x, r.y, r.w, r.h, bg);
+        c.text_centred(r.x, r.w, r.y + (r.h - 7) / 2, label, ink);
+    }
+
+    fn paint(&self, c: &mut Canvas) {
+        c.clear(BG);
+        c.frame(0, 0, WIN_W, WIN_H, FRAME);
+        c.fill(1, 1, WIN_W - 2, HEADER_H - 1, HEADER_BG);
+        c.fill(1, HEADER_H, WIN_W - 2, 1, BLUE_DIM);
+        let x = c.text(10, 8, "VICTORY-HYDRA SETTINGS", CYAN);
+        c.text(x + 12, 8, "F1 / ESC CLOSES", DIM);
+        self.button(c, close_rect(), "[ X ]", Target::Close, RED, RED_HOT, WHITE);
+        self.button(c, apply_top_rect(), "[ APPLY ]", Target::ApplyTop, BLUE, 0x3B82F6, WHITE);
+
+        for (t, label) in TABS {
+            let r = tab_rect(t);
+            let active = t == self.tab;
+            let bg = if active { ROW_HI } else if self.hover == Some(Target::Tab(t)) { BTN } else { HEADER_BG };
+            c.pill(r.x, r.y, r.w, r.h, bg);
+            if active {
+                c.fill(r.x + 1, r.y + r.h - 2, r.w - 2, 2, CYAN);
+            }
+            c.text_centred(r.x, r.w, r.y + 5, label, if active { CYAN } else { DIM });
+        }
+
+        let line1 = match self.hw {
+            Some(hw) => format!("PC: {} | {}T CPU | {}GB RAM", hw.summary(), hw.threads, hw.ram_gb),
+            None => "PC: DETECTING...".to_owned(),
+        };
+        c.text(10, LEGEND_Y, &line1, TEXT);
+        let y2 = LEGEND_Y + 10;
+        match self.tab {
+            Tab::Graphics => {
+                let mut x = c.text(10, y2, "* = RECOMMENDED GOLDEN MIDDLE", GOLD);
+                x = c.text(x, y2, "   ", DIM);
+                x = c.text(x, y2, "[LIVE]", GREEN_TEXT);
+                x = c.text(x, y2, " = INSTANT   ", DIM);
+                x = c.text(x, y2, "[RESTART]", AMBER_TEXT);
+                c.text(x, y2, " = NEXT LAUNCH", DIM);
+            }
+            Tab::Controls => {
+                c.text(10, y2, "CLICK A KEY TO REBIND   RIGHT-CLICK = CLEAR   ESC = CANCEL   CHANGES SAVE AT ONCE", DIM);
             }
         }
-        self.follow();
+
+        let all = rows(self.tab);
+        for vis in 0..VISIBLE {
+            let row = self.top + vis;
+            let Some(&kind) = all.get(row) else { break };
+            let ry = LIST_Y + vis as i32 * ROW_H;
+            let selected = row == self.at;
+            if selected || self.hover_row == Some(row) {
+                c.fill(LIST_X, ry, LIST_R - LIST_X, ROW_H, ROW_HI);
+            }
+            if selected {
+                c.fill(LIST_X, ry, 2, ROW_H, CYAN);
+            }
+            match kind {
+                Row::Item(i) => self.paint_item(c, i, ry),
+                Row::Action(a) => self.paint_action(c, a, ry),
+            }
+        }
+        self.paint_scrollbar(c, all.len());
+
+        let (note, colour) = self.status();
+        c.text(LIST_X, STATUS_Y, &clip(&note, ((WIN_W - 2 * LIST_X) / 6) as usize), colour);
+        for (f, label, r) in foot_buttons(self.tab) {
+            let (base, hot, ink) = match f {
+                Foot::Default | Foot::ResetKeys => (GOLD, 0xFBBF24, DARK),
+                Foot::Apply => (BLUE, 0x3B82F6, WHITE),
+                Foot::Restart => (AMBER, 0xF59E0B, WHITE),
+            };
+            self.button(c, r, label, Target::Foot(f), base, hot, ink);
+        }
+        c.text_centred(0, WIN_W, REPO_Y, REPO, DIM);
+    }
+
+    fn paint_item(&self, c: &mut Canvas, i: usize, ry: i32) {
+        let item = &ITEMS[i];
+        let value = &self.values[i];
+        if *value != self.started[i] {
+            c.fill(LIST_X + 6, ry + 6, 3, 3, CYAN);
+        }
+        c.text(LABEL_X, ry + 4, item.label, TEXT);
+        let (badge, name) = if live(item) { (GREEN, "LIVE") } else { (AMBER, "RESTART") };
+        c.pill(BADGE_X, ry + 2, BADGE_W, BADGE_H, badge);
+        c.text_centred(BADGE_X, BADGE_W, ry + 4, name, WHITE);
+
+        let idx = index_of(item, value);
+        let shown = clip(&shown_value(item, value), 22);
+        let rec_idx = self.rec_for(item.var).and_then(|rv| index_of(item, rv));
+        if is_bool(item) {
+            let on = idx == Some(checked_idx(item));
+            let hot = self.hover == Some(Target::Check(i));
+            let (edge, fill) = if on { (CYAN, BLUE) } else if hot { (CYAN, DARK) } else { (0x4B5B7A, DARK) };
+            c.fill(WIDGET_X, ry + 2, CHECK, CHECK, edge);
+            c.fill(WIDGET_X + 1, ry + 3, CHECK - 2, CHECK - 2, fill);
+            if on {
+                for (dx, dy) in [
+                    (2, 5), (2, 6), (3, 6), (3, 7), (4, 7), (4, 8), (5, 7), (5, 6),
+                    (6, 6), (6, 5), (7, 5), (7, 4), (8, 4), (8, 3),
+                ] {
+                    c.dot(WIDGET_X + dx, ry + 2 + dy, WHITE);
+                }
+            }
+            c.text(WIDGET_X + CHECK + 5, ry + 4, &shown, if on { TEXT } else { DIM });
+        } else {
+            for (x, label, target) in [
+                (WIDGET_X, "-", Target::Minus(i)),
+                (PLUS_X, "+", Target::Plus(i)),
+            ] {
+                let bg = if self.hover == Some(target) { BTN_HOT } else { BTN };
+                c.pill(x, ry + 2, STEP_W, CHECK, bg);
+                c.text_centred(x, STEP_W, ry + 4, label, TEXT);
+            }
+            let n = item.values.len();
+            let span = TRACK_W - THUMB_W;
+            let pos = |k: usize| TRACK_X + span * k as i32 / (n - 1) as i32;
+            c.fill(TRACK_X, ry + 5, TRACK_W, 5, TRACK);
+            if let Some(k) = idx {
+                c.fill(TRACK_X, ry + 6, pos(k) - TRACK_X + 1, 3, BLUE);
+            }
+            if let Some(k) = rec_idx {
+                c.fill(pos(k) + THUMB_W / 2, ry + 11, 1, 3, GOLD);
+            }
+            let active = matches!(self.drag, Drag::Slider(d) if d == i);
+            let ink = if idx.is_none() { DIM } else if active { WHITE } else { CYAN };
+            c.fill(pos(idx.unwrap_or(0)), ry + 2, THUMB_W, CHECK, ink);
+            c.text(VALUE_X, ry + 4, &shown, TEXT);
+        }
+        if let (Some(k), Some(_)) = (rec_idx, self.rec_for(item.var)) {
+            let tag = format!("* REC: {}", short_label(item.values[k].1));
+            if idx == Some(k) {
+                c.pill(REC_X - 3, ry + 2, Canvas::text_width(&tag) + 7, BADGE_H, GOLD);
+                c.text(REC_X, ry + 4, &tag, DARK);
+            } else {
+                c.text(REC_X, ry + 4, &tag, GOLD_DIM);
+            }
+        }
+    }
+
+    fn paint_action(&self, c: &mut Canvas, a: usize, ry: i32) {
+        let action = Action::ALL[a];
+        c.text(LABEL_X, ry + 4, action.label(), TEXT);
+        let (first, second) = controls::get_binding(action);
+        for (slot, vk) in [first, second].into_iter().enumerate() {
+            let r = pill_rect(ry, slot);
+            let capturing = self.capture.is_some_and(|k| k.action == a && k.slot == slot);
+            let bg = if capturing {
+                0x4A3510
+            } else if self.hover == Some(Target::Pill(a, slot)) {
+                BTN_HOT
+            } else {
+                BTN
+            };
+            c.pill(r.x, r.y, r.w, r.h, bg);
+            if capturing {
+                c.frame(r.x, r.y, r.w, r.h, GOLD);
+                c.text_centred(r.x, r.w, r.y + 2, "PRESS KEY...", GOLD);
+            } else {
+                let label = format!("[ {} ]", controls::vk_name(vk));
+                c.text_centred(r.x, r.w, r.y + 2, &label, if vk == 0 { DIM } else if slot == 0 { CYAN } else { TEXT });
+            }
+        }
+    }
+
+    fn paint_scrollbar(&self, c: &mut Canvas, total: usize) {
+        c.fill(SB_X, LIST_Y, SB_W, LIST_H, SB_BG);
+        for (y, target, down) in [
+            (LIST_Y, Target::Up, false),
+            (LIST_Y + LIST_H - SB_W, Target::Down, true),
+        ] {
+            let bg = if self.hover == Some(target) { BTN_HOT } else { BTN };
+            c.fill(SB_X + 1, y + 1, SB_W - 2, SB_W - 2, bg);
+            let (cx, cy) = (SB_X + SB_W / 2, y + SB_W / 2);
+            for k in 0..4 {
+                let ty = if down { cy + 2 - k } else { cy - 2 + k };
+                c.fill(cx - k, ty, 2 * k + 1, 1, TEXT);
+            }
+        }
+        let (ty, th) = thumb(total, self.top);
+        if total > VISIBLE {
+            let active = self.hover == Some(Target::Thumb) || matches!(self.drag, Drag::Thumb { .. });
+            c.pill(SB_X + 2, ty, SB_W - 4, th, if active { CYAN } else { BLUE });
+            for k in -1..=1 {
+                c.fill(SB_X + 4, ty + th / 2 + k * 3, SB_W - 8, 1, WHITE);
+            }
+        } else {
+            c.pill(SB_X + 2, ty, SB_W - 4, th, TRACK);
+        }
     }
 
     pub(super) fn draw(
@@ -1190,59 +2085,77 @@ impl Menu {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
+        let scale = ui_scale(width, height);
         if self
             .buffers
             .as_ref()
             .is_none_or(|b| (b.format, b.scale) != (format, scale))
         {
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, COLUMNS, LINES, format, scale);
+            self.buffers = Buffers::new(host, (WIN_W as u32, WIN_H as u32), format, scale);
             self.failed = self.buffers.is_none();
             self.changed = true;
+        }
+        if open && self.hw.is_none() {
+            self.set_hw(hw(host));
         }
         if self.painted != line {
             self.painted = line.clone();
             self.changed = true;
         }
-        let lines = if self.changed {
-            Some(line.as_ref().map_or_else(|| self.lines(), |l| vec![l.clone()]))
-        } else {
-            None
-        };
+        let mut fresh = None;
+        if self.changed {
+            self.changed = false;
+            fresh = Some(match &line {
+                Some(l) => line_canvas(l),
+                None => {
+                    let mut canvas = std::mem::take(&mut self.canvas);
+                    if canvas.w == 0 {
+                        canvas = Canvas::new(WIN_W as u32, WIN_H as u32);
+                    }
+                    self.paint(&mut canvas);
+                    canvas
+                }
+            });
+        }
         let Some(buffers) = &mut self.buffers else {
             return;
         };
-        if let Some(lines) = lines {
-            self.changed = false;
-            buffers.write(&lines);
+        if let Some(canvas) = fresh {
+            buffers.write(&canvas);
+            if line.is_none() {
+                self.canvas = canvas;
+            }
         }
         let (w, h) = match &line {
-            Some(l) => (
-                (l.len() as u32 * CELL.0 + 2 * RIM) * scale,
-                (CELL.1 + 2 * RIM) * scale,
-            ),
-            None => size(scale),
+            Some(l) => ((Canvas::text_width(l) as u32 + 10) * scale, 13 * scale),
+            None => (WIN_W as u32 * scale, WIN_H as u32 * scale),
         };
         let (w, h) = (w.min(width), h.min(height));
         let at = if line.is_some() {
             (0, 0)
         } else {
-            ((width - w) / 2, (height - h) / 2)
+            let max = Geom { at: (0, 0), scale, back: (width, height) }.max_at();
+            let p = self.pos.unwrap_or((max.0 / 2, max.1 / 2));
+            (p.0.min(max.0), p.1.min(max.1))
         };
         self.geom = line.is_none().then_some(Geom { at, scale, back: (width, height) });
         buffers.copy(&list.list, back, at, (w, h), (width, height));
     }
 }
 
+/// Whether a virtual key can be bound: the generic modifiers (the left/right ones are
+/// polled instead), Esc (cancels) and F1 (the menu) cannot.
+fn bindable(vk: u8) -> bool {
+    !matches!(vk, 0x10..=0x12 | 0x15..=0x1B | 0x70 | 0xE5)
+}
+
 const NOTICE_FOR: Duration = Duration::from_secs(20);
-const NOTICE_COLUMNS: u32 = 54;
+const NOTICE_COLUMNS: usize = 54;
 
 /// Top-center startup notice showing active GPU / Frame Generation engine for 20s.
 pub(super) struct Notice {
-    lines: Vec<String>,
-    columns: u32,
-    rows: u32,
+    canvas: Canvas,
     since: Option<Instant>,
     buffers: Option<Buffers>,
     written: bool,
@@ -1253,20 +2166,21 @@ impl Notice {
     pub(super) fn new() -> Notice {
         let lines: Vec<String> = crate::streamline::notice()
             .into_iter()
-            .map(|l| l.to_ascii_uppercase())
+            .map(|l| clip(&l.to_ascii_uppercase(), NOTICE_COLUMNS))
             .collect();
-        let columns = lines
-            .iter()
-            .map(|l| l.len() as u32)
-            .max()
-            .unwrap_or(0)
-            .min(NOTICE_COLUMNS);
-        let rows = lines.len() as u32;
+        let columns = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as u32;
+        let mut canvas = Canvas::new(columns * 6 + 14, lines.len() as u32 * 10 + 8);
+        if !lines.is_empty() {
+            canvas.clear(BG);
+            canvas.frame(0, 0, canvas.w as i32, canvas.h as i32, FRAME);
+            canvas.fill(1, 1, 2, canvas.h as i32 - 2, BLUE);
+            for (i, l) in lines.iter().enumerate() {
+                canvas.text(8, 4 + i as i32 * 10, l, if i == 0 { CYAN } else { TEXT });
+            }
+        }
         Notice {
             done: lines.is_empty(),
-            lines,
-            columns,
-            rows,
+            canvas,
             since: None,
             buffers: None,
             written: false,
@@ -1292,14 +2206,14 @@ impl Notice {
         }
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
-        let scale = (height / 540).max(1);
+        let scale = ui_scale(width, height);
         if self
             .buffers
             .as_ref()
             .is_none_or(|b| (b.format, b.scale) != (format, scale))
         {
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, self.columns, self.rows, format, scale);
+            self.buffers = Buffers::new(host, (self.canvas.w, self.canvas.h), format, scale);
             self.written = false;
             if self.buffers.is_none() {
                 self.done = true;
@@ -1310,18 +2224,14 @@ impl Notice {
             return;
         };
         if !std::mem::replace(&mut self.written, true) {
-            buffers.write(&self.lines);
+            buffers.write(&self.canvas);
         }
-        let (w, h) = box_size(self.columns, self.rows, scale);
+        let (w, h) = (self.canvas.w * scale, self.canvas.h * scale);
         let at = (width.saturating_sub(w) / 2, 24 * scale);
         buffers.copy(&list.list, back, at, (w, h), (width, height));
     }
 }
 
-/// Applies one live-editable setting without calling `std::env::set_var`
-/// (safe for both the F1 menu and the Hydra Control pipe thread).
-/// Returns `Err("restart-only")` for startup-only `OnceLock` knobs and
-/// `Err("unknown-var")` for unrecognized variables.
 /// Atomically writes `data` to `path` via a sibling `.tmp` file + `MoveFileExW`
 /// so a crash or kill mid-save can never truncate `victory-settings.txt`.
 fn write_settings_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
@@ -1357,6 +2267,10 @@ fn write_settings_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result
     }
 }
 
+/// Applies one live-editable setting without calling `std::env::set_var`
+/// (safe for both the F1 menu and the Hydra Control pipe thread).
+/// Returns `Err("restart-only")` for startup-only `OnceLock` knobs and
+/// `Err("unknown-var")` for unrecognized variables.
 pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str> {
     match var {
         "VICTORY_AMBIENT" => crate::ambient::set_live(value),
@@ -1410,8 +2324,14 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
         "VICTORY_VRS" => {
             crate::vrs::set_live(value);
         }
-        // Read from the environment on every pad poll by the input module.
-        "VICTORY_KBM_GTA" | "VICTORY_MOUSE_SENS" | "VICTORY_MOUSE_INVERT_Y" => {}
+        "VICTORY_KBM_GTA" => controls::set_kbm_gta_live(value != "0"),
+        "VICTORY_MOUSE_AUTOLOCK" => controls::set_mouse_auto_lock_live(value != "0"),
+        "VICTORY_MOUSE_SENS" => controls::set_mouse_sens_live(value),
+        "VICTORY_MOUSE_INVERT_Y" => controls::set_mouse_invert_y_live(value == "1"),
+        "VICTORY_HAIR" => crate::pipeline::set_hair_live(value != "0"),
+        "VICTORY_WATER_LIGHT" => crate::pipeline::set_water_light_live(value == "1"),
+        "VICTORY_LEAVE_OUT" => crate::pipeline::set_leave_out_live(value),
+        "VICTORY_SKIP_RT_TRACE" => crate::pipeline::set_skip_rt_trace_live(value == "1"),
         other => {
             if ITEMS.iter().any(|item| item.var == other)
                 || matches!(
@@ -1440,145 +2360,378 @@ pub(crate) fn list_vars() -> Vec<(&'static str, bool)> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::font::known;
     use super::*;
 
+    const BACK: (u32, u32) = (1920, 1080);
+
+    fn menu() -> Menu {
+        let mut m = Menu::blank();
+        m.geom = Some(Geom { at: (280, 230), scale: 2, back: BACK });
+        m.pos = Some((280, 230));
+        m
+    }
+
+    fn profile(name: &str, vendor: Vendor, vram_mb: u64, threads: u32) -> &'static HwProfile {
+        Box::leak(Box::new(HwProfile::new(name, vendor, vram_mb, threads, 32)))
+    }
+
+    fn at(m: &Menu, lx: i32, ly: i32, what: Click) -> Mouse {
+        let g = m.geom.unwrap();
+        Mouse {
+            what,
+            x: (g.at.0 as i32) + lx * g.scale as i32 + 1,
+            y: (g.at.1 as i32) + ly * g.scale as i32 + 1,
+            w: BACK.0 as i32,
+            h: BACK.1 as i32,
+        }
+    }
+
+    fn click(m: &mut Menu, lx: i32, ly: i32) {
+        let down = at(m, lx, ly, Click::Left);
+        m.mouse_event(down);
+        m.mouse_event(Mouse { what: Click::LeftUp, ..down });
+    }
+
+    fn row_y(vis: usize) -> i32 {
+        LIST_Y + vis as i32 * ROW_H + 5
+    }
+
+    fn rect_centre(r: R) -> (i32, i32) {
+        (r.x + r.w / 2, r.y + r.h / 2)
+    }
+
+    fn value_of(m: &Menu, var: &str) -> String {
+        m.values[ITEMS.iter().position(|i| i.var == var).unwrap()].clone()
+    }
+
     #[test]
-    fn every_line_fits_and_every_character_has_a_picture() {
-        let mut menu = Menu {
-            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
-            started: Vec::new(),
-            at: 0,
-            top: 0,
-            geom: None,
-            note: String::new(),
-            changed: false,
-            painted: None,
-            buffers: None,
-            failed: false,
-        };
-        menu.started = menu.values.clone();
-        for at in 0..ITEMS.len() + ACTIONS.len() {
-            menu.at = at;
-            for line in menu.lines() {
-                assert!(line.len() <= COLUMNS as usize, "{line}");
-                for c in line.bytes() {
-                    assert_ne!(
-                        glyph(c.to_ascii_uppercase()),
-                        glyph(b'#'),
-                        "{line}: {}",
-                        c as char
-                    );
-                }
+    fn every_label_and_glyph_has_a_picture() {
+        let mut m = menu();
+        m.set_hw(profile("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12288, 12));
+        m.note = "APPLIED RECOMMENDED PROFILE FOR YOUR PC - CLICK APPLY TO SAVE".to_owned();
+        for tab in [Tab::Graphics, Tab::Controls] {
+            m.switch_tab(tab);
+            let total = rows(tab).len();
+            for top in 0..=total.saturating_sub(VISIBLE) {
+                m.top = top;
+                m.at = top;
+                m.start_capture(0, 1);
+                let mut canvas = Canvas::new(WIN_W as u32, WIN_H as u32);
+                m.paint(&mut canvas);
+                assert_eq!(canvas.missing, 0, "{tab:?} top {top}");
+                m.capture = None;
+            }
+        }
+        for item in ITEMS {
+            for s in std::iter::once(item.label).chain(item.values.iter().map(|v| v.1)) {
+                assert!(s.bytes().all(|c| c == b' ' || known(c)), "{s}");
+            }
+        }
+        for action in Action::ALL {
+            assert!(action.label().bytes().all(|c| c == b' ' || known(c)), "{}", action.label());
+        }
+        for vk in 0..=255u8 {
+            assert!(controls::vk_name(vk).bytes().all(known), "{vk:#x}");
+        }
+        for (_, l) in TABS {
+            assert!(l.bytes().all(|c| c == b' ' || known(c)));
+        }
+        assert!(controls::vk_name(0).bytes().all(known));
+    }
+
+    #[test]
+    fn window_drag_moves_and_clamps() {
+        let mut m = menu();
+        let g = m.geom.unwrap();
+        let press = at(&m, 300, 8, Click::Left);
+        m.mouse_event(press);
+        assert!(matches!(m.drag, Drag::Window { .. }));
+        m.mouse_event(Mouse { x: press.x + 100, y: press.y + 50, what: Click::Move, ..press });
+        assert_eq!(m.geom.unwrap().at, (380, 280));
+        assert_eq!(m.pos, Some((380, 280)));
+        let max = g.max_at();
+        m.mouse_event(Mouse { x: 5000, y: 5000, what: Click::Move, ..press });
+        assert_eq!(m.geom.unwrap().at, max);
+        m.mouse_event(Mouse { x: -3000, y: -3000, what: Click::Move, ..press });
+        assert_eq!(m.geom.unwrap().at, (0, 0));
+        m.mouse_event(Mouse { what: Click::LeftUp, ..press });
+        assert_eq!(m.drag, Drag::None);
+    }
+
+    #[test]
+    fn clicks_follow_the_client_scaling() {
+        let m = menu();
+        let full = at(&m, 40, row_y(2), Click::Left);
+        let half = Mouse { x: full.x / 2, y: full.y / 2, w: 960, h: 540, ..full };
+        let g = m.geom.unwrap();
+        let (a, b) = (g.to_logical(&full).unwrap(), g.to_logical(&half).unwrap());
+        assert!((a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1);
+    }
+
+    #[test]
+    fn scrollbar_works_without_a_wheel() {
+        let mut m = menu();
+        let total = rows(Tab::Graphics).len();
+        assert!(total > VISIBLE);
+        let max_top = total - VISIBLE;
+        // Arrows.
+        click(&mut m, SB_X + 5, LIST_Y + LIST_H - 4);
+        assert_eq!(m.top, 1);
+        click(&mut m, SB_X + 5, LIST_Y + 4);
+        assert_eq!(m.top, 0);
+        click(&mut m, SB_X + 5, LIST_Y + 4);
+        assert_eq!(m.top, 0);
+        // The empty track pages.
+        click(&mut m, SB_X + 5, LIST_Y + LIST_H - SB_W - 2);
+        assert_eq!(m.top, VISIBLE.min(max_top));
+        click(&mut m, SB_X + 5, LIST_Y + SB_W + 1);
+        assert_eq!(m.top, 0);
+        // Dragging the thumb.
+        let (ty, th) = thumb(total, 0);
+        let press = at(&m, SB_X + 6, ty + 3, Click::Left);
+        m.mouse_event(press);
+        assert!(matches!(m.drag, Drag::Thumb { .. }));
+        m.mouse_event(Mouse { y: press.y + 2000, what: Click::Move, ..press });
+        assert_eq!(m.top, max_top);
+        m.mouse_event(Mouse { y: press.y + 2 * (LIST_H - 2 * SB_W - th) / 2, what: Click::Move, ..press });
+        assert!(m.top > 0 && m.top < max_top, "{}", m.top);
+        m.mouse_event(Mouse { y: 0, what: Click::Move, ..press });
+        assert_eq!(m.top, 0);
+        m.mouse_event(Mouse { what: Click::LeftUp, ..press });
+        assert_eq!(m.drag, Drag::None);
+        // The wheel still scrolls.
+        m.mouse_event(Mouse { what: Click::Wheel(-120), ..press });
+        assert_eq!(m.top, 1);
+    }
+
+    #[test]
+    fn checkboxes_toggle_on_click() {
+        let mut m = menu();
+        let (vis, i) = rows(Tab::Graphics)
+            .iter()
+            .take(VISIBLE)
+            .enumerate()
+            .find_map(|(v, r)| match r {
+                Row::Item(i) if is_bool(&ITEMS[*i]) => Some((v, *i)),
+                _ => None,
+            })
+            .expect("a visible checkbox");
+        let before = m.values[i].clone();
+        click(&mut m, WIDGET_X + 4, row_y(vis));
+        assert_ne!(m.values[i], before);
+        assert_eq!(index_of(&ITEMS[i], &m.values[i]), Some(checked_idx(&ITEMS[i])));
+        click(&mut m, WIDGET_X + 20, row_y(vis));
+        assert_eq!(index_of(&ITEMS[i], &m.values[i]), Some(1 - checked_idx(&ITEMS[i])));
+        m.mouse_event(at(&m, WIDGET_X + 4, row_y(vis), Click::Right));
+        assert_eq!(index_of(&ITEMS[i], &m.values[i]), Some(checked_idx(&ITEMS[i])));
+    }
+
+    #[test]
+    fn sliders_step_and_jump() {
+        let mut m = menu();
+        let (vis, i) = rows(Tab::Graphics)
+            .iter()
+            .take(VISIBLE)
+            .enumerate()
+            .find_map(|(v, r)| match r {
+                Row::Item(i) if !is_bool(&ITEMS[*i]) => Some((v, *i)),
+                _ => None,
+            })
+            .expect("a visible slider");
+        let n = ITEMS[i].values.len();
+        m.values[i] = ITEMS[i].values[0].0.to_owned();
+        let idx = |m: &Menu| index_of(&ITEMS[i], &m.values[i]).unwrap();
+        click(&mut m, PLUS_X + 5, row_y(vis));
+        assert_eq!(idx(&m), 1);
+        click(&mut m, WIDGET_X + 5, row_y(vis));
+        assert_eq!(idx(&m), 0);
+        click(&mut m, WIDGET_X + 5, row_y(vis));
+        assert_eq!(idx(&m), 0, "stops at the start");
+        click(&mut m, TRACK_X + TRACK_W - 1, row_y(vis));
+        assert_eq!(idx(&m), n - 1, "the end of the track");
+        click(&mut m, PLUS_X + 5, row_y(vis));
+        assert_eq!(idx(&m), n - 1, "stops at the end");
+        // Dragging along the track.
+        let press = at(&m, TRACK_X, row_y(vis), Click::Left);
+        m.mouse_event(press);
+        assert_eq!(idx(&m), 0);
+        m.mouse_event(Mouse { x: press.x + 2 * (TRACK_W + 20), what: Click::Move, ..press });
+        assert_eq!(idx(&m), n - 1);
+        m.mouse_event(Mouse { what: Click::LeftUp, ..press });
+        assert_eq!(m.drag, Drag::None);
+    }
+
+    #[test]
+    fn buttons_tabs_and_defaults_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.set_hw(profile("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12288, 12));
+
+        let (_, label, r) = foot_buttons(Tab::Graphics)[0];
+        assert!(label.contains("DEFAULT FOR YOUR PC"));
+        let (x, y) = rect_centre(r);
+        click(&mut m, x, y);
+        assert!(m.note.starts_with("APPLIED RECOMMENDED"));
+        assert_eq!(value_of(&m, "VICTORY_MENU_DLSS"), "performance");
+        assert_eq!(value_of(&m, "VICTORY_LOW_SHADOWS"), "1");
+
+        let (x, y) = rect_centre(apply_top_rect());
+        click(&mut m, x, y);
+        assert_eq!(m.note, "SAVED (RESTART NEEDED FOR RAGE9/DLSS)");
+        let saved = std::fs::read_to_string(dir.path().join("victory-settings.txt")).unwrap();
+        assert!(saved.contains("VICTORY_LOW_SHADOWS=1"), "{saved}");
+        assert!(dir.path().join("victory-controls.txt").exists());
+        click(&mut m, x, y);
+        assert_eq!(m.note, "SAVED SETTINGS + CONTROLS");
+
+        let (x, y) = rect_centre(tab_rect(Tab::Controls));
+        click(&mut m, x, y);
+        assert_eq!(m.tab, Tab::Controls);
+        assert_eq!(rows(Tab::Controls).len(), 4 + Action::COUNT);
+        assert!(foot_buttons(Tab::Controls)[0].1.contains("GTA 5 DEFAULTS"));
+        let (x, y) = rect_centre(tab_rect(Tab::Graphics));
+        click(&mut m, x, y);
+        assert_eq!(m.tab, Tab::Graphics);
+
+        crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+        let (x, y) = rect_centre(close_rect());
+        click(&mut m, x, y);
+        assert!(!Menu::open());
+    }
+
+    #[test]
+    fn rebinding_captures_clears_and_cancels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.switch_tab(Tab::Controls);
+        let jump = Action::Jump as usize;
+        // Row of the action on the Controls tab, scrolled into view.
+        let row = rows(Tab::Controls).iter().position(|r| *r == Row::Action(jump)).unwrap();
+        m.top = row.min(rows(Tab::Controls).len() - VISIBLE);
+        let ry = LIST_Y + (row - m.top) as i32 * ROW_H;
+        let (x, y) = rect_centre(pill_rect(ry, 1));
+        click(&mut m, x, y);
+        let cap = m.capture.expect("capture started");
+        assert_eq!((cap.action, cap.slot), (jump, 1));
+
+        // The click's own LMB is still down: nothing binds until it is released.
+        m.poll_capture(&|vk| vk == 0x01);
+        m.poll_capture(&|vk| vk == 0x01);
+        assert!(m.capture.is_some());
+        m.poll_capture(&|_| false);
+        m.poll_capture(&|vk| vk == 0x10 || vk == 0x70 || vk == 0x1B);
+        assert!(m.capture.is_some(), "generic shift, F1 and Esc never bind");
+        m.poll_capture(&|_| false);
+        m.poll_capture(&|vk| vk == 0x05);
+        assert!(m.capture.is_none());
+        assert_eq!(controls::get_binding(Action::Jump).1, 0x05, "mouse 4 bound");
+        assert!(dir.path().join("victory-controls.txt").exists());
+
+        // Right-click clears.
+        m.mouse_event(at(&m, x, y, Click::Right));
+        assert_eq!(controls::get_binding(Action::Jump).1, 0);
+
+        // Cancelling keeps the binding and asks the game to swallow Esc.
+        let (px, py) = rect_centre(pill_rect(ry, 0));
+        click(&mut m, px, py);
+        controls::SUPPRESS_ESCAPE_UNTIL_UP.store(false, Ordering::Release);
+        m.cancel_capture();
+        assert!(m.capture.is_none());
+        assert!(controls::SUPPRESS_ESCAPE_UNTIL_UP.load(Ordering::Acquire));
+        assert_eq!(controls::get_binding(Action::Jump).0, 0x20);
+        controls::SUPPRESS_ESCAPE_UNTIL_UP.store(false, Ordering::Release);
+
+        controls::reset_gta5_defaults();
+        assert_eq!(controls::get_binding(Action::Jump), (0x20, 0));
+    }
+
+    #[test]
+    fn recommendations_are_sensible_and_valid() {
+        let rec = |p: &HwProfile, var: &str| p.recommended().into_iter().find(|e| e.0 == var).map(|e| e.1);
+        let rtx3060 = HwProfile::new("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12288, 12, 32);
+        assert_eq!(rtx3060.tier(), Tier::Mid);
+        for (var, want) in [
+            ("VICTORY_MENU_DLSS", "performance"),
+            ("VICTORY_DLSS_PRESET", "e"),
+            ("VICTORY_MENU_FRAMEGEN", "0"),
+            ("VICTORY_REFLEX", "boost"),
+            ("VICTORY_VRS", "soft"),
+            ("VICTORY_LOW_SHADOWS", "1"),
+            ("VICTORY_LOW_VOLUMETRIC", "1"),
+            ("VICTORY_LOD_SCALE", "0.35"),
+            ("VICTORY_SMALL_CULL", "2.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
+            ("VICTORY_AMBIENT", "0.8"),
+            ("VICTORY_AMBIENT_REFLECT", "1.0"),
+            ("VICTORY_GPU_DETILE", "1"),
+        ] {
+            assert_eq!(rec(&rtx3060, var), Some(want), "{var}");
+        }
+
+        let rtx4080 = HwProfile::new("NVIDIA GeForce RTX 4080", Vendor::Nvidia, 16376, 24, 64);
+        assert_eq!(rtx4080.tier(), Tier::High);
+        assert_eq!(rec(&rtx4080, "VICTORY_DLSS_PRESET"), Some("k"));
+        assert_eq!(rec(&rtx4080, "VICTORY_MENU_FG_TYPE"), Some("dlss"));
+        assert_eq!(rec(&rtx4080, "VICTORY_REFLEX"), Some("boost"));
+        assert_eq!(rec(&rtx4080, "VICTORY_MENU_DLSS"), Some("balanced"));
+        assert_eq!(rec(&rtx4080, "VICTORY_LOW_SHADOWS"), Some("1536"));
+        assert_eq!(rec(&rtx4080, "VICTORY_MENU_OUTPUT"), Some("2560x1440"));
+
+        let amd = HwProfile::new("AMD Radeon RX 6600", Vendor::Amd, 8176, 12, 16);
+        assert_eq!(amd.tier(), Tier::Mid);
+        assert_eq!(rec(&amd, "VICTORY_REFLEX"), Some("off"));
+        assert_eq!(rec(&amd, "VICTORY_MENU_FG_TYPE"), Some("fsr"));
+        assert_eq!(rec(&amd, "VICTORY_MENU_FRAMEGEN"), Some("0"));
+        assert_eq!(rec(&amd, "VICTORY_VRS"), Some("soft"));
+        assert_eq!(rec(&amd, "VICTORY_LOW_SHADOWS"), Some("1"));
+        assert_eq!(rec(&amd, "VICTORY_MENU_DLSS"), None, "no DLSS advice off NVIDIA");
+
+        let low = HwProfile::new("NVIDIA GeForce RTX 2060", Vendor::Nvidia, 6144, 8, 16);
+        assert_eq!(low.tier(), Tier::Low);
+        assert_eq!(rec(&low, "VICTORY_LOW_SHADOWS"), Some("2"));
+        assert_eq!(rec(&low, "VICTORY_LOD_SCALE"), Some("0.25"));
+        assert_eq!(rec(&low, "VICTORY_SMALL_CULL"), Some("3.0"));
+        assert_eq!(rec(&low, "VICTORY_HAIR"), Some("0"));
+        assert_eq!(rec(&low, "VICTORY_MENU_DLSS"), Some("performance"));
+        assert!(matches!(rec(&low, "VICTORY_MENU_OUTPUT"), Some("1280x720" | "1920x1080")));
+
+        let intel = HwProfile::new("Intel Arc A770", Vendor::Intel, 16256, 16, 32);
+        assert_eq!(rec(&intel, "VICTORY_REFLEX"), Some("off"));
+
+        // Every recommended value is one the menu can show.
+        for p in [&rtx3060, &rtx4080, &amd, &low, &intel] {
+            for (var, value) in p.recommended() {
+                let item = ITEMS.iter().find(|i| i.var == var).unwrap_or_else(|| panic!("{var}"));
+                assert!(index_of(item, value).is_some(), "{var}={value}");
             }
         }
     }
 
     #[test]
-    fn values_cycle_both_ways() {
-        let mut menu = Menu {
-            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
-            started: Vec::new(),
-            at: 0,
-            top: 0,
-            geom: None,
-            note: String::new(),
-            changed: false,
-            painted: None,
-            buffers: None,
-            failed: false,
-        };
-        menu.started = menu.values.clone();
-        let n = ITEMS[0].values.len();
-        for _ in 0..n {
-            menu.change(0, 1);
+    fn every_item_var_is_listed_and_live_vars_are_wired() {
+        let vars = list_vars();
+        for item in ITEMS {
+            assert!(vars.iter().any(|(v, _)| *v == item.var));
         }
-        assert_eq!(menu.values[0], ITEMS[0].values[0].0);
-        menu.change(0, -1);
-        assert_eq!(menu.values[0], ITEMS[0].values[n - 1].0);
-    }
-
-    fn geom() -> Geom {
-        // A 1080p back buffer shown 1:1 with the box centred, scale 2.
-        let (w, h) = size(2);
-        Geom { at: ((1920 - w) / 2, (1080 - h) / 2), scale: 2, back: (1920, 1080) }
-    }
-
-    fn at_cell(g: Geom, col: u32, line: u32) -> Mouse {
-        Mouse {
-            what: Click::Left,
-            x: (g.at.0 + (RIM + col * CELL.0 + 1) * g.scale) as i32,
-            y: (g.at.1 + (RIM + line * CELL.1 + 1) * g.scale) as i32,
-            w: 1920,
-            h: 1080,
+        for var in [
+            "VICTORY_KBM_GTA",
+            "VICTORY_MOUSE_AUTOLOCK",
+            "VICTORY_MOUSE_SENS",
+            "VICTORY_MOUSE_INVERT_Y",
+            "VICTORY_HAIR",
+            "VICTORY_WATER_LIGHT",
+            "VICTORY_LEAVE_OUT",
+            "VICTORY_SKIP_RT_TRACE",
+        ] {
+            assert!(vars.iter().any(|(v, live)| *v == var && *live), "{var}");
         }
-    }
-
-    #[test]
-    fn mouse_hits_the_row_under_the_cursor() {
-        let g = geom();
-        let total = ITEMS.len() + ACTIONS.len();
-        // Line 3 is the first row; with the window scrolled by 5 it is row 5.
-        assert_eq!(hit(g, 5, total, &at_cell(g, 25, 3)), Some((5, 25)));
-        assert_eq!(hit(g, 0, total, &at_cell(g, 30, 4)), Some((1, 30)));
-        // Header lines, the footer and cells right of the box hit nothing.
-        assert_eq!(hit(g, 0, total, &at_cell(g, 5, 1)), None);
-        assert_eq!(hit(g, 0, total, &at_cell(g, 5, 3 + ROWS as u32)), None);
-        assert_eq!(hit(g, 0, total, &at_cell(g, COLUMNS, 3)), None);
-        // Left of / above the box.
-        let outside = Mouse { what: Click::Move, x: 3, y: 3, w: 1920, h: 1080 };
-        assert_eq!(hit(g, 0, total, &outside), None);
-    }
-
-    #[test]
-    fn mouse_hits_follow_the_window_scaling() {
-        let g = geom();
-        let total = ITEMS.len() + ACTIONS.len();
-        // The window's client area is half the back buffer: positions are halved.
-        let full = at_cell(g, 10, 5);
-        let half = Mouse { x: full.x / 2, y: full.y / 2, w: 960, h: 540, ..full };
-        assert_eq!(hit(g, 0, total, &half), hit(g, 0, total, &full));
-        assert!(hit(g, 0, total, &half).is_some());
-    }
-
-    #[test]
-    fn clicks_change_values_and_run_actions_and_the_wheel_moves() {
-        let g = geom();
-        let total = ITEMS.len() + ACTIONS.len();
-        let mut menu = Menu {
-            values: ITEMS.iter().map(|i| i.values[0].0.to_owned()).collect(),
-            started: Vec::new(),
-            at: 0,
-            top: 0,
-            geom: Some(g),
-            note: String::new(),
-            changed: false,
-            painted: None,
-            buffers: None,
-            failed: false,
-        };
-        menu.started = menu.values.clone();
-        // A non-live row so the test touches no environment variable.
-        let row = ITEMS.iter().position(|i| !live(i) && i.values.len() > 2).expect("a non-live setting");
-        menu.top = row.min(total.saturating_sub(ROWS));
-        let line = 3 + (row - menu.top) as u32;
-        menu.mouse_event(at_cell(g, 40, line));
-        assert_eq!(menu.at, row);
-        assert_eq!(menu.values[row], ITEMS[row].values[1].0, "left click, away from the arrow, steps forward");
-        menu.mouse_event(at_cell(g, 25, line));
-        assert_eq!(menu.values[row], ITEMS[row].values[0].0, "left click on the < steps back");
-        menu.mouse_event(Mouse { what: Click::Right, ..at_cell(g, 40, line) });
-        assert_eq!(menu.values[row], ITEMS[row].values[ITEMS[row].values.len() - 1].0, "right click steps back");
-        // The wheel moves the selection by one row per notch and never past the ends.
-        menu.at = 3;
-        menu.mouse_event(Mouse { what: Click::Wheel(-120), ..at_cell(g, 40, line) });
-        assert_eq!(menu.at, 4);
-        menu.mouse_event(Mouse { what: Click::Wheel(120), ..at_cell(g, 40, line) });
-        assert_eq!(menu.at, 3);
-        menu.at = 0;
-        menu.mouse_event(Mouse { what: Click::Wheel(120), ..at_cell(g, 40, line) });
-        assert_eq!(menu.at, 0);
-        menu.at = total - 1;
-        menu.mouse_event(Mouse { what: Click::Wheel(-120), ..at_cell(g, 40, line) });
-        assert_eq!(menu.at, total - 1);
+        let sens = ITEMS.iter().find(|i| i.var == "VICTORY_MOUSE_SENS").unwrap();
+        assert_eq!(
+            sens.values.iter().map(|v| v.0).collect::<Vec<_>>(),
+            ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"]
+        );
     }
 }

@@ -12,7 +12,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
-  <img src="https://img.shields.io/badge/Stage-Stage%2015-ff2e7e?style=flat-square" alt="Stage 15">
+  <img src="https://img.shields.io/badge/Stage-Stage%2016-ff2e7e?style=flat-square" alt="Stage 16">
   <img src="https://img.shields.io/badge/Language-Rust%20(MSVC)-orange?style=flat-square" alt="Rust">
   <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
 </p>
@@ -20,6 +20,35 @@
 <p align="center">
   <b>Язык:</b> <a href="README.md">English (README.md)</a> · <b>Русский</b>
 </p>
+
+---
+
+> [!IMPORTANT]
+> ### Важное обновление (Stage 16) — Полное устранение статтеров, новый GUI меню `F1`, управление как в GTA 5 и быстрые меню
+> - **Убраны пролаги и статтеры при ходьбе/беге:** Устранены фризы компиляции PSO по 200–380 мс в геймплее (`VICTORY_COMPUTE_LIVE_WAIT_MS=12`, `VICTORY_SCREEN_LIVE_WAIT_MS=24`, `VICTORY_RASTER_WAIT_MS=4`), межпоточный дедлок borderless-окна на старте (`Hardware: Independent Flip` работает с 1-го кадра), переполнение Shared RAM / файла подкачки на 32 ГБ ПК (`-21%` page faults, `-810 МиБ` ОЗУ, `-601 МиБ` VRAM), цветные NaN/Inf-вспышки отражений, лишний прокси FSR 3 при выключенном Frame Gen и блокировки `port 6` (lock-free resting bitmap). Передвижение по миру теперь идёт плавно **без единого жёсткого статтера**.
+> - **Честный текущий FPS (БЕЗ Frame Generation):** На эталонном ПК (**RTX 3060 12 GB + Ryzen 5 5600X + 32 GB RAM + HDD**, `1080p`, DLSS Performance, **Frame Generation ВЫКЛ**) реальный средний базовый фреймрейт составляет **`~17.5–18.5 FPS`** в плотных городских кварталах (`~45.5 мс` submit) и **`~20–22 FPS`** на открытых видах — честные нативные кадры без задержки ввода и артефактов генератора кадров.
+> - **Полностью новое графическое меню `F1` + автоподбор под ПК (`★`):** Вместо старого текстового списка в стиле BIOS — перетаскиваемое мышкой современное окно с чекбоксами, ползунками, вертикальным скроллбаром (полностью работает без колёсика мыши), метками `[LIVE]` и `[RESTART]`, кнопками `[Apply]` и `[✕]` в правом верхнем углу и кнопкой **`[★ Default for your PC]`** (автоопределение NVIDIA / AMD / Intel, VRAM, ядер CPU и ОЗУ).
+> - **Управление клавиатура + мышь как в GTA 5 + автозахват камеры + `victory-controls.txt`:** Исправлены бинды (`Space` = Прыжок, `Left Shift` = Бег, `Left Ctrl` = Присед/Стелс, `F` = Транспорт, `ЛКМ`/`ПКМ` = Стрельба/Прицел), камера мыши блокируется автоматически по клику в окне игры (`Esc` / `P` / `M` / `F1` освобождают курсор; закрытие `F1` на `Esc` больше не вызывает паузу игры), а переназначение любых клавиш и кнопок мыши сохраняется отдельно в git-ignored файл `victory-controls.txt`.
+> - **Быстрое открытие Паузы (`Esc`) и Карты (`M`):** Добавлено 3.5-секундное ускорение подгрузки UI-шейдеров и текстур при нажатии `Esc` / `P` / `M` / `Tab`, фиксация коротких нажатий `Esc` между кадрами (ни одно нажатие больше не теряется) и нормальный приоритет потоков компиляции на HDD.
+
+### Рекомендуемые настройки в меню `F1` («золотая середина» качества и FPS без Frame Gen)
+
+> Совет: нажмите **`F1`** в игре, кликните **`★ Default for your PC`**, затем **`Apply`** (или один раз **`Apply & Restart`** для применения параметров `[RESTART]`).
+
+| Настройка в `F1` | `< 8 ГБ VRAM` (Младшие ПК) | `8–12 ГБ VRAM` (RTX 2060–3060 / RX 6600–6700 / Arc) | `16 ГБ+ VRAM` (RTX 4070+ / RX 7800 XT+) | Режим |
+| :--- | :---: | :---: | :---: | :---: |
+| **Output Resolution** | `1280x720` или `1600x900` | **`1920x1080`** | `1920x1080` или `2560x1440` | `RESTART` |
+| **DLSS Super Res** | `Performance` (`0.50`) | **`Performance` (`0.50`)** | `Balanced` (`0.58`) | `RESTART` |
+| **DLSS Model Preset** | `E (DLSS 3 CNN)` | **`E (DLSS 3 CNN)`** *(быстрее на RTX 20/30)* | `K (DLSS 4)` *(RTX 40/50)* | `LIVE` |
+| **Frame Generation** | **`OFF (1X)`** | **`OFF (1X)`** *(выше базовый FPS и 0 артефактов)* | `OFF (1X)` или `DLSS FG 2X` *(RTX 40+)* | `LIVE`/`RESTART` |
+| **NVIDIA Reflex** | `On + Boost` *(NVIDIA)* | **`On + Boost`** *(OFF на AMD/Intel)* | **`On + Boost`** *(NVIDIA)* | `LIVE` |
+| **Variable Rate Shading** | `2x2` или `Soft (Tier2)` | **`Soft (Tier2)`** | `Soft (Tier2)` | `LIVE` |
+| **RAGE9 Shadow Maps** | `Ultra-Low 1024px` (`2`) | **`Low 1280px` (`1`)** | `Opt 1536px` (`1536`) | `RESTART` |
+| **RAGE9 World LOD Scale** | `Low (0.25 / 287m)` | **`Opt (0.35 / 382m)`** | `Opt (0.35)` или `Stock (0.50)` | `RESTART` |
+| **RAGE9 Small-Obj Cull** | `Perf (3.0)` | **`Opt (2.0)`** | `Opt (2.0)` | `RESTART` |
+| **RAGE9 Vehicle LOD Bias** | `Perf (+1.0)` | **`Opt (+0.5)`** | `Stock (0.0)` или `Opt (+0.5)` | `RESTART` |
+| **Ambient Light / Reflect** | `Estimate 0.8` / `0.5 Cap` | **`Estimate 0.8` / `1.0 Cap`** | `Estimate 0.8` / `1.0 Cap` | `LIVE` |
+| **GPU Texture Detile** | `ON` | **`ON`** | **`ON`** | `LIVE` |
 
 ---
 
