@@ -162,6 +162,7 @@ pub(crate) fn refresh() {
     if shared {
         let (went, bytes) = crate::texture::let_go_staging(500);
         crate::host::drop_spare_chunks();
+        crate::ahead::trim_shared_pool(true, true);
         if !was_shared {
             let mem = crate::host::host().and_then(|h| h.video_memory());
             tracing::warn!(

@@ -457,6 +457,10 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     uav_pool::sweep_uav_spare();
+    crate::ahead::trim_shared_pool(
+        crate::residency::pressured() || crate::residency::shared_pressed(),
+        crate::residency::critical_commit(),
+    );
     if crate::residency::pressured() {
         trim_spare_chunks();
         send::trim_spare();
@@ -12954,6 +12958,9 @@ impl Host {
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
+        if let Some(made) = crate::ahead::alloc_pooled_shared(self, size) {
+            return Some(made);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_CUSTOM,
             CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
