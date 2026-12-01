@@ -369,6 +369,34 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
+    #[cfg(windows)]
+    {
+        use std::sync::Mutex;
+        if crate::pipeline::pieces::asked() && SLOT != 0x218 {
+            // Slot 0x218 (compute cache lookup) has a built-in title fallback to 0x1f0
+            // with full stock shader containers; intercepting 0x218 with loose pieces
+            // drops untranslated compute/indirect dispatches (~1,500/frame) instead of
+            // letting 0x1f0 compile the stock container. Only deserialize graphics slot
+            // 0x1c8 which has no fallback (opt-in `VICTORY_PIPELINE_PIECES_COMPUTE=1`
+            // re-enables 0x218 for experiments).
+            let made = crate::pipeline::pieces::graphics(desc, _iid, out);
+            match made {
+                Ok(answer) => return answer,
+                Err(why) => {
+                    static REFUSED: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+                    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+                    if !refused.contains(&why) {
+                        refused.push(why);
+                        tracing::warn!(
+                            slot = format_args!("{:#x}", SLOT),
+                            calls,
+                            "a pipeline is not made from its pieces: {why} (logged once for this reason)"
+                        );
+                    }
+                }
+            }
+        }
+    }
     if calls <= 4 || calls.is_power_of_two() {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.

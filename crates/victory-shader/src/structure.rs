@@ -448,6 +448,9 @@ pub struct Structured {
     /// SCC values a mask operation sets when some lane's bit of its result is set, with that
     /// lane bit: as data such an SCC is "some lane of the wave has it".
     pub scc_some: HashMap<Value, Bool>,
+    /// Masks that hold all lanes or none, set from a scalar condition
+    /// (`s_cselect_b64 vcc, -1, 0`), by their dwords.
+    uniform_masks: Map<Key, Bool>,
 }
 
 impl Structured {
@@ -457,6 +460,10 @@ impl Structured {
             None => self.masks.get(&low),
         }
         .copied()
+    }
+
+    pub(crate) fn uniform_bits(&self, low: Value, high: Value) -> Option<Bool> {
+        self.uniform_masks.get(&(low, high)).copied()
     }
 }
 
@@ -871,7 +878,20 @@ impl<'a> Lanes<'a> {
         }
         self.masks.retain(|k, _| !split.contains(&k.0));
         self.active.retain(|lo| !split.contains(lo));
+        let uniform_masks = self
+            .other
+            .iter()
+            .filter(|(k, _)| !split.contains(&k.0))
+            .filter(|&(_, &m)| {
+                self.b
+                    .support(m)
+                    .iter()
+                    .all(|a| matches!(a, Atom::Uniform(_)))
+            })
+            .map(|(&k, &m)| (k, m))
+            .collect();
         Ok(Structured {
+            uniform_masks,
             masks: self.masks.iter().map(|(&(lo, _), &m)| (lo, m)).collect(),
             highs: self
                 .masks

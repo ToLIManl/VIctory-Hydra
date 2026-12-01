@@ -169,6 +169,86 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
     at
 }
 
+const PREFIX: usize = 64 << 10;
+
+pub(super) const NAMES: [&[u8]; 2] = [b"CS_RaytracingResolve", b"CS_ScreenProbes_ActivateRays"];
+
+#[derive(Default)]
+struct Known {
+    stock: Vec<String>,
+    named: u8,
+}
+
+fn index(dir: &Path) -> (HashMap<victory_shader::pieces::ProgramHash, Known>, usize) {
+    use std::os::windows::fs::FileExt;
+    let mut places = Vec::new();
+    walk_shaders(dir, |_, hash, at, len| places.push((hash, at, len)));
+    let mut map: HashMap<victory_shader::pieces::ProgramHash, Known> = HashMap::new();
+    let mut skipped = 0;
+    let Ok(file) = std::fs::File::open(dir.join(SHADERS)) else { return (map, skipped) };
+    let mut buf = vec![0u8; PREFIX];
+    for (hash, at, len) in places {
+        let want = (len as usize).min(PREFIX);
+        let Ok(n) = file.seek_read(&mut buf[..want], at) else { continue };
+        let Some(program) = victory_shader::pieces::program_of_stock(&buf[..n]) else {
+            skipped += 1;
+            continue;
+        };
+        let known = map.entry(program).or_default();
+        known.stock.push(blake3::Hash::from_bytes(hash).to_hex()[..16].to_owned());
+        for (bit, name) in NAMES.iter().enumerate() {
+            if buf[..n].windows(name.len()).any(|w| w == *name) {
+                known.named |= 1 << bit;
+            }
+        }
+    }
+    (map, skipped)
+}
+
+fn programs() -> &'static HashMap<victory_shader::pieces::ProgramHash, Known> {
+    static PROGRAMS: OnceLock<HashMap<victory_shader::pieces::ProgramHash, Known>> = OnceLock::new();
+    PROGRAMS.get_or_init(|| {
+        let began = std::time::Instant::now();
+        let (map, skipped) = super::library::folder().map(|dir| index(&dir)).unwrap_or_default();
+        let shared = map.values().filter(|k| k.stock.len() > 1).count();
+        tracing::info!(
+            programs = map.len(),
+            shared,
+            skipped,
+            ms = began.elapsed().as_secs_f64() * 1e3,
+            "programs of the title's containers known from earlier runs (VICTORY_PIPELINE_PIECES=1)"
+        );
+        map
+    })
+}
+
+pub(super) fn prime() {
+    let _ = std::thread::Builder::new().name("victory-programs".into()).spawn(|| {
+        programs();
+    });
+}
+
+fn programs_waited() -> &'static HashMap<victory_shader::pieces::ProgramHash, Known> {
+    let began = std::time::Instant::now();
+    let map = programs();
+    let waited = began.elapsed();
+    if waited.as_millis() >= 5 {
+        tracing::info!(ms = waited.as_secs_f64() * 1e3, "a pipeline from pieces waited for the index of the book");
+    }
+    map
+}
+
+#[allow(dead_code)]
+pub(super) fn stock_hashes(program: &victory_shader::pieces::ProgramHash) -> Vec<String> {
+    programs_waited().get(program).map(|k| k.stock.clone()).unwrap_or_default()
+}
+
+#[allow(dead_code)]
+pub(super) fn program_named(program: &victory_shader::pieces::ProgramHash, name: &[u8]) -> bool {
+    let Some(bit) = NAMES.iter().position(|n| *n == name) else { return false };
+    programs_waited().get(program).is_some_and(|k| k.named >> bit & 1 != 0)
+}
+
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
 fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {

@@ -110,8 +110,9 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        shape_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (shaped on the owning thread).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -136,8 +137,9 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    let (ex_style, style, x, y, width, height) =
+        shape_window(parent, ex_style, style, x, y, width, height);
+    // SAFETY: the title's own arguments, forwarded (shaped on the owning thread).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -145,6 +147,78 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorderlessMode {
+    Off,
+    Auto,
+    Force,
+}
+
+fn borderless_mode() -> BorderlessMode {
+    match std::env::var("VICTORY_BORDERLESS").ok().as_deref().map(str::trim) {
+        Some("0") => BorderlessMode::Off,
+        Some("force") | Some("1") => BorderlessMode::Force,
+        _ => BorderlessMode::Auto,
+    }
+}
+
+/// Shapes a top-level title window on its owning thread before creation:
+/// applies borderless `WS_POPUP` covering the primary monitor when enabled
+/// (`VICTORY_BORDERLESS=1` / `force`, or `auto` when matching/exceeding the
+/// monitor size) so DWM promotes to Hardware Independent Flip without any
+/// cross-thread `SetWindowLongW`/`SetWindowPos` calls (which deadlock when
+/// `victory-submit` runs while `title-main` is blocked on GPU init).
+fn shape_window(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (u32, u32, i32, i32, i32, i32) {
+    let mode = borderless_mode();
+    if mode != BorderlessMode::Off
+        && parent.is_null()
+        && (style & wm::WS_CHILD) == 0
+        && width >= 320
+        && height >= 240
+        && window_limit().is_none()
+    {
+        // SAFETY: plain primary-monitor dimension queries on the owning thread.
+        let (mon_w, mon_h) = unsafe {
+            (
+                wm::GetSystemMetrics(wm::SM_CXSCREEN),
+                wm::GetSystemMetrics(wm::SM_CYSCREEN),
+            )
+        };
+        if mon_w > 0
+            && mon_h > 0
+            && (mode == BorderlessMode::Force || width >= mon_w || height >= mon_h)
+        {
+            let chrome = wm::WS_CAPTION
+                | wm::WS_THICKFRAME
+                | wm::WS_MINIMIZEBOX
+                | wm::WS_MAXIMIZEBOX
+                | wm::WS_SYSMENU;
+            let ex_chrome =
+                wm::WS_EX_DLGMODALFRAME | wm::WS_EX_CLIENTEDGE | wm::WS_EX_STATICEDGE;
+            let new_style = (style & !chrome) | wm::WS_POPUP;
+            let new_ex_style = ex_style & !ex_chrome;
+            tracing::info!(
+                mon_w,
+                mon_h,
+                req_w = width,
+                req_h = height,
+                "title window created as borderless WS_POPUP for Hardware Independent Flip (VICTORY_BORDERLESS=0: framed window)"
+            );
+            return (new_ex_style, new_style, 0, 0, mon_w, mon_h);
+        }
+    }
+    let (x, y, width, height) = fit(parent, x, y, width, height);
+    (ex_style, style, x, y, width, height)
 }
 
 /// A console title sizes its window to its render target (

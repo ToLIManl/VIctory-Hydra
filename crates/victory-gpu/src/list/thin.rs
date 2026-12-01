@@ -281,6 +281,25 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Recordings paused while dynamic descriptor slots are low (`VICTORY_THIN_GATE`).
+static PARKED: Mutex<Vec<Arc<Recording>>> = Mutex::new(Vec::new());
+static PARKED_N: AtomicU64 = AtomicU64::new(0);
+static PENDING: AtomicU64 = AtomicU64::new(0);
+static HELD_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+const HELD_BACK_MOST_US: u64 = 250_000;
+
+fn gate() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_GATE").is_none_or(|v| v != "0"))
+}
+
+fn gated(first: bool, free: u32, all: u32, pending: bool) -> bool {
+    if first || all == 0 {
+        return false;
+    }
+    free < all / 4 || (pending && free < all / 8 * 5)
+}
+
 /// One recording of a title list: what was written of it and not translated
 /// yet, and the list of ours it goes to.
 pub(crate) struct Recording {
@@ -290,6 +309,10 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    submitted: AtomicBool,
+    frame: AtomicU64,
+    wanted: AtomicBool,
+    parked: AtomicU64,
 }
 
 #[derive(Default)]
@@ -303,6 +326,8 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    /// Counted in [`PENDING`] while submitted and not yet closed.
+    pending: bool,
     /// Streams handed over, and streams translated: a call is in effect on
     /// the list of ours once its stream is translated ([`Recording::flush_to`]).
     handed: u64,
@@ -317,7 +342,45 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            submitted: AtomicBool::new(false),
+            frame: AtomicU64::new(0),
+            wanted: AtomicBool::new(false),
+            parked: AtomicU64::new(0),
         }
+    }
+
+    fn submit(&self) {
+        let mut inner = held(&self.inner);
+        self.frame.store(crate::queue::presents().0, Release);
+        self.submitted.store(true, Release);
+        if !self.done() && !inner.pending {
+            inner.pending = true;
+            PENDING.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn held_back(&self) -> bool {
+        if cfg!(test) || !gate() || self.abandoned.load(Acquire) || self.wanted.load(Acquire) {
+            return false;
+        }
+        let submitted = self.submitted.load(Acquire);
+        let first = submitted && crate::queue::presents().1 >= self.frame.load(Acquire);
+        let (free, all) = crate::descriptor::host::dynamic_room();
+        if !gated(first, free, all, PENDING.load(Relaxed) > 0) {
+            return false;
+        }
+        let since = self.parked.load(Relaxed);
+        !(submitted && since != 0 && crate::host::now_us().saturating_sub(since) > HELD_BACK_MOST_US)
+    }
+
+    fn park(self: &Arc<Self>) {
+        if self.parked.load(Relaxed) == 0 {
+            self.parked.store(crate::host::now_us().max(1), Relaxed);
+            HELD_BACK[0].fetch_add(1, Relaxed);
+        }
+        let mut parked = held(&PARKED);
+        parked.push(self.clone());
+        PARKED_N.store(parked.len() as u64, Relaxed);
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -326,6 +389,8 @@ impl Recording {
 
     /// Waits until it is translated.
     pub(crate) fn wait(&self) {
+        self.wanted.store(true, Release);
+        moved();
         let mut inner = held(&self.inner);
         while !self.done() {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -334,6 +399,8 @@ impl Recording {
 
     /// Waits until stream `upto` has been translated.
     fn flush_to(&self, upto: u64) {
+        self.wanted.store(true, Release);
+        moved();
         let mut inner = held(&self.inner);
         while inner.translated < upto {
             inner = self.moved.wait(inner).unwrap_or_else(|e| e.into_inner());
@@ -346,14 +413,23 @@ impl Recording {
     }
 
     /// Translates what there is.
-    fn run(&self) {
+    fn run(self: &Arc<Self>) {
         loop {
             let (chunk, back) = {
                 let mut inner = held(&self.inner);
+                if !inner.chunks.is_empty() && self.held_back() {
+                    drop(inner);
+                    self.park();
+                    return;
+                }
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     return;
                 };
+                let since = self.parked.swap(0, Relaxed);
+                if since != 0 {
+                    HELD_BACK[1].fetch_add(crate::host::now_us().saturating_sub(since), Relaxed);
+                }
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                 }
@@ -366,6 +442,8 @@ impl Recording {
 
     /// Waits until all chunks handed over so far have been translated.
     fn caught_up(&self) {
+        self.wanted.store(true, Release);
+        moved();
         let mut inner = held(&self.inner);
         let target = inner.handed;
         while inner.translated < target {
@@ -408,6 +486,9 @@ impl Recording {
         }
         if closed {
             inner.closed = true;
+            if std::mem::take(&mut inner.pending) {
+                PENDING.fetch_sub(1, Relaxed);
+            }
             let kept = std::mem::take(&mut inner.kept);
             self.done.store(true, Release);
             self.moved.notify_all();
@@ -425,6 +506,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut inner.pending) {
+            PENDING.fetch_sub(1, Relaxed);
+        }
         give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
@@ -489,13 +573,21 @@ fn start() {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
             loop {
-                let recording = {
+                let recording = loop {
+                    if let Some(r) = unparked() {
+                        break r;
+                    }
                     let mut ready = held(&READY);
-                    loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
-                        }
+                    if let Some(r) = ready.pop_front() {
+                        break r;
+                    }
+                    if PARKED_N.load(Relaxed) > 0 {
+                        drop(
+                            WORK.wait_timeout(ready, std::time::Duration::from_millis(1))
+                                .unwrap_or_else(|e| e.into_inner()),
+                        );
+                    } else {
+                        drop(WORK.wait(ready).unwrap_or_else(|e| e.into_inner()));
                     }
                 };
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
@@ -510,10 +602,27 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+fn unparked() -> Option<Arc<Recording>> {
+    if PARKED_N.load(Relaxed) == 0 {
+        return None;
+    }
+    let mut parked = held(&PARKED);
+    let at = parked.iter().position(|r| !r.held_back())?;
+    let recording = parked.remove(at);
+    PARKED_N.store(parked.len() as u64, Relaxed);
+    Some(recording)
+}
+
+pub(crate) fn moved() {
+    if PARKED_N.load(Relaxed) > 0 {
+        WORK.notify_all();
+    }
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
-    lists
+    let recordings: Arc<[Arc<Recording>]> = lists
         .iter()
         .filter(|l| !l.is_null())
         .filter_map(|&l| {
@@ -521,9 +630,13 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
-            front.recording.clone()
+            let recording = front.recording.clone()?;
+            recording.submit();
+            Some(recording)
         })
-        .collect()
+        .collect();
+    moved();
+    recordings
 }
 
 /// For the frame-rate line.
@@ -782,8 +895,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     }
     let mut words = [0u64; 33];
     let len = if action.global_uav {
-        words[0] = 1;
-        1
+        if action.has_global_scope && action.scoped_len == 0 && action.scoped_buf_len == 0 {
+            words[0] = 3;
+            words[1] = u64::from(action.sync_before) | (u64::from(action.sync_after) << 32);
+            words[2] = u64::from(action.access_before) | (u64::from(action.access_after) << 32);
+            3
+        } else {
+            words[0] = 1;
+            1
+        }
     } else {
         words[0] = ((action.scoped_len as u64) << 1) | ((action.scoped_buf_len as u64) << 6);
         for (i, &r) in action.scoped_textures[..action.scoped_len].iter().enumerate() {
@@ -1183,6 +1303,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 let mut action = super::EnhancedAction::empty();
                 if n & 1 != 0 {
                     action.global_uav = true;
+                    if n & 2 != 0 && w.len() >= 3 {
+                        action.has_global_scope = true;
+                        action.sync_before = w[1] as u32;
+                        action.sync_after = (w[1] >> 32) as u32;
+                        action.access_before = w[2] as u32;
+                        action.access_after = (w[2] >> 32) as u32;
+                    }
                 } else {
                     let avail = w.len().saturating_sub(1);
                     let scoped = ((n >> 1) & 0x1f).min(16).min(avail);

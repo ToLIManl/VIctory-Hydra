@@ -912,6 +912,10 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<usize> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_with(p, deep, false)
+}
+
+pub(crate) fn without_skips_with(p: &Program, deep: bool, loops_kept: bool) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1012,6 +1016,41 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // skipped arrive from the region instead, with the same scalars.
         if !deep && join.preds.iter().any(|&q| q != b && !inside[q]) {
             return None;
+        }
+        // A loop inside the skipped region that goes round on a scalar test is
+        // kept for the wave to take rather than unrolled across inactive lanes.
+        if loops_kept {
+            for x in (0..n).filter(|&x| inside[x]) {
+                let Some(last) = p.blocks[x].insts.last() else {
+                    continue;
+                };
+                if !matches!(last.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+                    continue;
+                }
+                let scalar = last.read(Reg::Scc).is_none_or(|scc| {
+                    p.blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .find(|i| i.writes.iter().any(|w| w.1 == scc))
+                        .is_none_or(|i| i.name().starts_with("s_cmp_") || i.name().starts_with("s_bitcmp"))
+                });
+                let mut seen = vec![false; n];
+                let mut stack = p.blocks[x].exit.successors();
+                let mut round = false;
+                while let Some(y) = stack.pop() {
+                    if y == x {
+                        round = true;
+                        break;
+                    }
+                    if y >= n || !inside[y] || std::mem::replace(&mut seen[y], true) {
+                        continue;
+                    }
+                    stack.extend(p.blocks[y].exit.successors());
+                }
+                if scalar && round {
+                    return None;
+                }
+            }
         }
         Some(inside)
     };

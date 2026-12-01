@@ -166,6 +166,16 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// Key for a container made from pieces that did not translate, bound to the
+/// current translator identity (`build()`).
+#[cfg(windows)]
+pub(crate) fn untranslated_key(container: &[u8]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build());
+    hash.update(blake3::hash(container).as_bytes());
+    *hash.finalize().as_bytes()
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card

@@ -397,6 +397,25 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// Waiting allowed per title frame for ordinary raster/mesh pipelines
+/// (`p.graphics.is_some() && !p.screen`), so new world meshes encountered on a
+/// camera turn compile asynchronously in the background (1-2 frames of pop-in)
+/// instead of stalling the frame for 500 ms. Compute and screen passes keep the
+/// full `wait_budget()` / `screen_budget()` so persistent GPU state is never
+/// corrupted (`VICTORY_RASTER_WAIT_MS`, default 4 ms).
+fn raster_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_RASTER_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(4);
+        let budget = Duration::from_millis(millis).min(wait_budget());
+        tracing::info!(millis = budget.as_millis() as u64, "host raster pipeline wait budget per frame");
+        budget
+    })
+}
+
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
 /// 10 s; 0: like the others). Below the title's 30 s watchdog.
 fn screen_budget() -> Duration {
@@ -405,6 +424,80 @@ fn screen_budget() -> Duration {
         let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
         Duration::from_millis(millis)
     })
+}
+
+/// Number of initial world frames that keep the full boot wait budgets for
+/// compute (`500 ms`) and screen (`10 s`) pipelines before switching to the
+/// steady-state live caps (`VICTORY_PIPELINE_BOOT_FRAMES`, default `180`;
+/// `0` disables steady-state capping).
+fn boot_frames() -> u64 {
+    static FRAMES: OnceLock<u64> = OnceLock::new();
+    *FRAMES.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_BOOT_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(180)
+    })
+}
+
+/// Steady-state compute pipeline wait budget after [`boot_frames`] for
+/// non-initialization, non-`scene_input` compute passes so new mid-gameplay
+/// effect shaders (ragdoll, headlights, decals) compile asynchronously instead
+/// of stalling `victory-submit` for 200-500 ms (`VICTORY_COMPUTE_LIVE_WAIT_MS`,
+/// default `12 ms`; `0` keeps the full [`wait_budget`]).
+fn compute_live_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_COMPUTE_LIVE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(12);
+        if millis == 0 {
+            wait_budget()
+        } else {
+            Duration::from_millis(millis).min(wait_budget())
+        }
+    })
+}
+
+/// Steady-state screen-pass wait budget after [`boot_frames`] for non-`scene_input`
+/// screen passes (`VICTORY_SCREEN_LIVE_WAIT_MS`, default `24 ms`; `0` keeps full
+/// [`screen_budget`]).
+fn screen_live_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_SCREEN_LIVE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(24);
+        if millis == 0 {
+            screen_budget()
+        } else {
+            Duration::from_millis(millis).min(screen_budget())
+        }
+    })
+}
+
+fn effective_wait_slot_and_budget(
+    screen: bool,
+    raster: bool,
+    scene_input: bool,
+    frame: u64,
+    boot: u64,
+    compute_boot: Duration,
+    compute_live: Duration,
+    screen_boot: Duration,
+    screen_live: Duration,
+    raster_budget: Duration,
+) -> (usize, Duration) {
+    let live = boot > 0 && frame >= boot && !scene_input;
+    if screen {
+        (1usize, if live { screen_live } else { screen_boot })
+    } else if raster {
+        (2usize, raster_budget)
+    } else {
+        (0usize, if live { compute_live } else { compute_boot })
+    }
 }
 
 /// Whether passes over the screen go before the others.
@@ -522,14 +615,26 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let raster = !screen && p.graphics.is_some();
+    let (slot, budget) = effective_wait_slot_and_budget(
+        screen,
+        raster,
+        p.scene_input,
+        frame,
+        boot_frames(),
+        wait_budget(),
+        compute_live_budget(),
+        screen_budget(),
+        screen_live_budget(),
+        raster_wait_budget(),
+    );
     if budget.is_zero() {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
-    // taken by a thread waiting now); of the passes over the screen too.
-    static SPENT: [Mutex<(u64, Duration)>; 2] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 2];
-    let spent_of = &SPENT[usize::from(screen)];
+    // taken by a thread waiting now): [0] compute, [1] screen, [2] raster.
+    static SPENT: [Mutex<(u64, Duration)>; 3] = [const { Mutex::new((u64::MAX, Duration::ZERO)) }; 3];
+    let spent_of = &SPENT[slot];
     let shared = shared_budget();
     let left = {
         let mut spent = spent_of.lock().unwrap_or_else(|e| e.into_inner());
@@ -769,6 +874,7 @@ fn workers() -> bool {
                         let priority = if lowest { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL };
                         let _ = SetThreadPriority(GetCurrentThread(), priority);
                     }
+                    crate::cores::keep_many_on_fast_cores("victory-pipelines");
                     loop {
                         let p = next(screens_only);
                         p.make();
@@ -977,6 +1083,8 @@ mod tests {
                 hair: false,
                 ambient: None,
                 native_wave64: false,
+                program: None,
+                stock: OnceLock::new(),
                 translated: OnceLock::new(),
                 masked: false,
                 masked_twin: OnceLock::new(),
@@ -1014,5 +1122,24 @@ mod tests {
         assert!(scene_input(&shader("pixel", b"PS_DecorationBlend_0011")));
         assert!(scene_input(&shader("pixel", b"PS_BakeDecorations_skin")));
         assert!(!scene_input(&shader("compute", b"PS_DecorationBlend_0011")));
+    }
+
+    #[test]
+    fn live_gameplay_caps_compute_and_screen_waits_after_boot() {
+        let c_boot = Duration::from_millis(500);
+        let c_live = Duration::from_millis(12);
+        let s_boot = Duration::from_millis(10_000);
+        let s_live = Duration::from_millis(24);
+        let r = Duration::from_millis(4);
+        // Boot frames keep full budgets.
+        assert_eq!(effective_wait_slot_and_budget(false, false, false, 50, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, 50, 180, c_boot, c_live, s_boot, s_live, r), (1, s_boot));
+        // Live steady-state caps ordinary compute & screen passes, preserving scene_input.
+        assert_eq!(effective_wait_slot_and_budget(false, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_live));
+        assert_eq!(effective_wait_slot_and_budget(true, false, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (1, s_live));
+        assert_eq!(effective_wait_slot_and_budget(false, false, true, 200, 180, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
+        assert_eq!(effective_wait_slot_and_budget(false, true, false, 200, 180, c_boot, c_live, s_boot, s_live, r), (2, r));
+        // boot=0 disables live capping.
+        assert_eq!(effective_wait_slot_and_budget(false, false, false, 200, 0, c_boot, c_live, s_boot, s_live, r), (0, c_boot));
     }
 }

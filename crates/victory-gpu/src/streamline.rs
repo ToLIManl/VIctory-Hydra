@@ -1995,7 +1995,7 @@ static FG_WANTED: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Frames frame generation showed for the last frame presented (1 while it is off).
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 
-fn framegen_wanted() -> u32 {
+pub(crate) fn framegen_wanted() -> u32 {
     match FG_WANTED.load(Relaxed) {
         u32::MAX => framegen_times(),
         n => n,

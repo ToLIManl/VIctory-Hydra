@@ -71,6 +71,8 @@
 use crate::ShaderError::{self, Malformed};
 use crate::dxbc::{u32_at, u64_at};
 
+pub mod pieces;
+
 const XDAT_OFFSET: usize = 0x18;
 const MAX_XDAT_ENTRIES: usize = 64;
 const KIND_NATIVE: u32 = 0x0d;
@@ -228,6 +230,28 @@ pub struct PsInput {
     pub row2: u8,
 }
 
+impl PsInput {
+    pub const CONSTANT_ROWS: u8 = 252;
+
+    pub fn constant_row(value: u8) -> u8 {
+        Self::CONSTANT_ROWS + (value & 3)
+    }
+
+    pub fn default_value(row: u8) -> Option<u8> {
+        row.checked_sub(Self::CONSTANT_ROWS)
+    }
+
+    pub fn default_channel(value: u8, ch: u8) -> f32 {
+        let one = match value & 3 {
+            0 => false,
+            1 => ch == 3,
+            2 => ch < 3,
+            _ => true,
+        };
+        if one { 1.0 } else { 0.0 }
+    }
+}
+
 /// A vertex attribute the fetch shader loads: channel k into VGPR `vgpr + k`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VsInput {
@@ -261,6 +285,25 @@ pub struct ExportPatch {
     pub code: Vec<u32>,
 }
 
+/// `RootType::Other` code of the layout entry for the address a vertex
+/// program made from loose pieces ([`crate::pieces`]) gets in s0 and s1.
+pub const VERTEX_BUFFERS: u32 = 0x200;
+/// `RootType::Other` mark for a pixel program made from loose pieces.
+pub const PIXEL_PIECES: u32 = 0x201;
+/// `RootType::Other` mark for a compute program made from loose pieces.
+pub const COMPUTE_PIECES: u32 = 0x202;
+
+/// An element of the input layout that a vertex program fetches itself
+/// ([`VERTEX_BUFFERS`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VsFetch {
+    pub row: u8,
+    pub slot: u32,
+    pub offset: u32,
+    pub bytes: u32,
+    pub format: u32,
+}
+
 /// Inputs and outputs, for the stages whose stage data is read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StageIo {
@@ -269,6 +312,7 @@ pub enum StageIo {
     Vs {
         inputs: Vec<VsInput>,
         outputs: Vec<VsOutput>,
+        fetch: Vec<VsFetch>,
     },
     Ps {
         inputs: Vec<PsInput>,
@@ -427,6 +471,9 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     if part.starts_with(b"FSPX") {
         return Ok(vec![fspx_program(part)?]);
     }
+    if part.starts_with(crate::pieces::MAGIC) {
+        return Ok(vec![crate::pieces::program(part)?]);
+    }
     if part.get(XDAT_OFFSET..XDAT_OFFSET + 4) != Some(b"XDAT") {
         return Ok(Vec::new());
     }
@@ -501,17 +548,70 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
     let granules = (u32_at(packet, PACKET_RSRC1)? & 0x3F) + 1;
     let vgprs = (granules * if wave64 { 4 } else { 8 }).min(256) as u16;
     let threads = |i: usize| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from);
+    let recs = records(
+        meta.get(FSPX_RECORDS..).unwrap_or(&[]),
+        RecordRules {
+            constants: false,
+            strides: false,
+        },
+    )?;
+    Ok(NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout: recs.layout,
+        used: recs.used,
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: u32_at(packet, PACKET_RSRC2)?,
+            threads: [threads(0)?, threads(1)?, threads(2)?],
+        }),
+        code: code.to_vec(),
+    })
+}
+
+pub(crate) struct Records {
+    pub(crate) layout: Vec<RootParam>,
+    pub(crate) used: Vec<UsedResource>,
+    pub(crate) heap_sampler: bool,
+    pub(crate) heap_view: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecordRules {
+    pub(crate) constants: bool,
+    pub(crate) strides: bool,
+}
+
+pub(crate) fn records(data: &[u8], rules: RecordRules) -> Result<Records, ShaderError> {
     let mut layout: Vec<RootParam> = Vec::new();
     let mut used = Vec::new();
-    for e in meta
-        .get(FSPX_RECORDS..)
-        .unwrap_or(&[])
-        .as_chunks::<FSPX_RECORD>()
-        .0
-    {
+    let mut heap_sampler = false;
+    let mut heap_view = false;
+    for e in data.as_chunks::<FSPX_RECORD>().0 {
         match e[0] {
             0x41 => {}
-            0x42 => continue,
+            0x42 => {
+                heap_sampler |= e[9] == 3
+                    && !used.iter().any(|u: &UsedResource| {
+                        u.kind == ResourceType::Sampler
+                            && u.root == RootType::Table
+                            && u.lower_bound == le32(e, 12)
+                    });
+                let class = match e[9] {
+                    0 => Some(ResourceType::Srv),
+                    1 => Some(ResourceType::Uav),
+                    2 => Some(ResourceType::Cbv),
+                    _ => None,
+                };
+                heap_view |= e[8] == 2
+                    && e[9] != 3
+                    && !used.iter().any(|u: &UsedResource| {
+                        Some(u.kind) == class
+                            && u.root == RootType::Table
+                            && u.lower_bound == le32(e, 12)
+                    });
+                continue;
+            }
             0x43 => break,
             _ => return Err(Malformed("unknown FSPX metadata record")),
         }
@@ -527,7 +627,7 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
             root,
             table_offset_dwords: le32(e, 8),
             lower_bound: le32(e, 12),
-            stride: 0,
+            stride: if rules.strides { le32(e, 16) } else { 0 },
             dwords: e[20],
             user_data: e[21],
             slot: e[22],
@@ -535,8 +635,8 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         let sgprs = match root {
             RootType::Table => 1,
             RootType::Descriptor => 2,
-            // The code holds its words; no user data.
             RootType::ImmediateSampler => 0,
+            RootType::Constants if rules.constants => 1,
             _ => return Err(Malformed("an FSPX resource of an unknown root type")),
         };
         if sgprs > 0 && !layout.iter().any(|p| p.slot == u.slot) {
@@ -551,18 +651,34 @@ pub fn fspx_program(part: &[u8]) -> Result<NativeProgram, ShaderError> {
         }
         used.push(u);
     }
-    Ok(NativeProgram {
-        stage: HwStage::Cs,
-        wave64,
-        vgprs,
+    Ok(Records {
         layout,
         used,
-        io: StageIo::Cs(ComputeIo {
-            rsrc2: u32_at(packet, PACKET_RSRC2)?,
-            threads: [threads(0)?, threads(1)?, threads(2)?],
-        }),
-        code: code.to_vec(),
+        heap_sampler,
+        heap_view,
     })
+}
+
+pub(crate) fn size_constants(
+    layout: &mut [RootParam],
+    user_sgprs: u32,
+) -> Result<(), ShaderError> {
+    for i in 0..layout.len() {
+        let first = u32::from(layout[i].user_data);
+        if layout[i].root == RootType::Constants {
+            let end = layout
+                .iter()
+                .map(|p| u32::from(p.user_data))
+                .filter(|&d| d > first)
+                .min()
+                .unwrap_or(user_sgprs);
+            layout[i].sgprs = end.saturating_sub(first);
+        }
+        if layout[i].sgprs == 0 || first + layout[i].sgprs > user_sgprs {
+            return Err(Malformed("a root parameter outside the user SGPRs"));
+        }
+    }
+    Ok(())
 }
 
 fn u16_at(data: &[u8], at: usize) -> Result<u16, ShaderError> {
@@ -827,7 +943,11 @@ fn vs_io(data: &[u8]) -> Result<StageIo, ShaderError> {
         })
         .collect();
     let outputs = vs_outputs(data)?;
-    Ok(StageIo::Vs { inputs, outputs })
+    Ok(StageIo::Vs {
+        inputs,
+        outputs,
+        fetch: Vec::new(),
+    })
 }
 
 fn ms_io(data: &[u8], lds_bytes: u32) -> Result<StageIo, ShaderError> {
@@ -967,6 +1087,7 @@ mod tests {
                     io: StageIo::Vs {
                         inputs: vec![],
                         outputs: vec![],
+                        fetch: vec![],
                     },
                     code: VS_CODE.to_vec()
                 },

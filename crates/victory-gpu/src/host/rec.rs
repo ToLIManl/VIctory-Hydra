@@ -71,6 +71,23 @@ fn merge_access(a: D3D12_BARRIER_ACCESS, b: D3D12_BARRIER_ACCESS) -> D3D12_BARRI
     }
 }
 
+/// Whether a global Enhanced Barrier strictly covers any legacy UAV barrier
+/// (full pipeline sync + `COMMON` or `UNORDERED_ACCESS` on both sides).
+#[inline]
+fn global_covers_uav(gb: &D3D12_GLOBAL_BARRIER) -> bool {
+    const SYNC_ALL: u32 = 1;
+    const ACCESS_COMMON: u32 = 0;
+    const ACCESS_UAV: u32 = 0x10;
+    let sb = gb.SyncBefore.0 as u32;
+    let sa = gb.SyncAfter.0 as u32;
+    let ab = gb.AccessBefore.0 as u32;
+    let aa = gb.AccessAfter.0 as u32;
+    sb == SYNC_ALL
+        && sa == SYNC_ALL
+        && (ab == ACCESS_COMMON || (ab & ACCESS_UAV) != 0)
+        && (aa == ACCESS_COMMON || (aa & ACCESS_UAV) != 0)
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list6: Option<ID3D12GraphicsCommandList6>,
@@ -124,9 +141,15 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        // If a pending Enhanced Global barrier exists, emit it before legacy transitions
-        // that follow it so ordering is preserved.
-        if let Some(gb) = held.global.take() {
+        // If a pending Enhanced Global barrier already strictly supersedes every
+        // incoming UAV barrier with no work between them, drop the redundant
+        // legacy UAV barriers without splitting the batch.
+        if let Some(gb) = held.global {
+            if global_covers_uav(&gb) && barriers.iter().all(|b| uav_resource(b).is_some()) {
+                STATS[0].fetch_add(1, Relaxed);
+                return;
+            }
+            held.global = None;
             Self::emit_global_locked(&self.list, self.list7.as_ref(), &mut held.legacy, gb);
         }
         // A resource whose state changes again: what is held goes first, so
@@ -248,7 +271,7 @@ impl Rec {
             && self.list7.is_some()
         {
             let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-            held.global = Some(match held.global {
+            let next = match held.global {
                 Some(prev) => D3D12_GLOBAL_BARRIER {
                     SyncBefore: merge_sync(prev.SyncBefore, barrier.SyncBefore),
                     SyncAfter: merge_sync(prev.SyncAfter, barrier.SyncAfter),
@@ -256,7 +279,13 @@ impl Rec {
                     AccessAfter: merge_access(prev.AccessAfter, barrier.AccessAfter),
                 },
                 None => barrier,
-            });
+            };
+            // A full global Enhanced Barrier supersedes any legacy UAV barriers
+            // queued immediately before it with no commands between them.
+            if global_covers_uav(&next) {
+                held.legacy.retain(|h| uav_resource(h).is_none());
+            }
+            held.global = Some(next);
             STATS[0].fetch_add(1, Relaxed);
             self.any.store(true, Relaxed);
             return;

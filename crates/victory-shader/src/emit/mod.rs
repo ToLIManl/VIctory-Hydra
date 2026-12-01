@@ -561,8 +561,7 @@ pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
+        .native_part()
         .ok_or(ShaderError::Malformed("no DXIL part"))?;
     let mut native = crate::native_programs(dxil.data)?
         .into_iter()
@@ -583,7 +582,13 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
+    let mut res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok());
+    if res.is_err() && crate::pieces::place_heap(&mut native, &p)
+        && let Ok(moved) = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+    {
+        res = Ok(moved);
+    }
+    let res = res?;
     let io = io::raise(&p, &native)?;
     let st = st?;
     let r = emit(&c, &native, &p, &st, &io, &res);
@@ -773,6 +778,15 @@ pub fn with_wave_wide<T>(on: bool, translate: impl FnOnce() -> T) -> T {
     translate()
 }
 
+/// Runs `f` as on a host whose widest wave has `lanes` lanes, on this thread only.
+#[cfg(test)]
+pub(crate) fn with_test_host_wave<R>(lanes: u32, f: impl FnOnce() -> R) -> R {
+    let was = lower::TEST_HOST_WAVE.replace(Some(lanes));
+    let r = f();
+    lower::TEST_HOST_WAVE.set(was);
+    r
+}
+
 /// Emits a program whose earlier stages already ran.
 pub fn emit(
     c: &Container,
@@ -933,6 +947,8 @@ fn emit_with_paired(
                 c.digest,
                 [0x58, 0x1d, 0xab, 0x2c, 0xd8, 0xbc, 0xf2, 0x2e, 0x5c, 0x96, 0x4b, 0x98, 0xe9, 0x03, 0x48, 0xd1]
                     | [0x24, 0x31, 0xbb, 0xe7, 0xdc, 0x15, 0x4a, 0xd7, 0x59, 0xd2, 0x0b, 0xc9, 0x54, 0x82, 0x9c, 0x1c]
+                    // `water_shading:CS_TransmissionVolumetrics_VolumePortalsOnly` (a10179ab7eda0dc3)
+                    | [0x4f, 0xa5, 0x83, 0x20, 0xd7, 0x61, 0xbf, 0x55, 0x81, 0x20, 0xf9, 0x2c, 0x19, 0xd3, 0x84, 0xaa]
             );
         let wide_on = wide_option
             .as_ref()
@@ -967,7 +983,14 @@ fn emit_with_paired(
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
                 if wide_on || driver_loop {
+                    let loops_on = std::env::var_os("VICTORY_WAVE_LOOP_SKIPS").is_none_or(|v| v != "0");
+                    let kept = if wide_on && deep_on && loops_on {
+                        form("without skips, loops kept", ir::without_skips_with(p, true, true))
+                    } else {
+                        None
+                    };
                     let bases = [
+                        kept.as_ref().map(|f| &f.0),
                         deep.as_ref().map(|f| &f.0),
                         forms[1].1.as_ref().map(|f| &f.0),
                         forms[0].1.as_ref().map(|f| &f.0),

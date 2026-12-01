@@ -12665,7 +12665,9 @@ impl Host {
             // proxy ResizeBuffers/Present flags stay valid. Try waitable flag
             // when `VICTORY_MAX_FRAME_LATENCY` is set and fall back cleanly if
             // the FSR proxy declines it.
-            let (fsr, fsr_waitable) = if wanted_latency.is_some() {
+            let (fsr, fsr_waitable) = if crate::streamline::framegen_wanted() == 0 {
+                (None, false)
+            } else if wanted_latency.is_some() {
                 let fsr_wait_desc = make_desc(force_proxy_tear, true);
                 match crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &fsr_wait_desc) {
                     Some(sc) => (Some(sc), true),
@@ -13292,9 +13294,30 @@ extern "system" fn window_proc(
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
+/// Borderless fullscreen window mode (`VICTORY_BORDERLESS`: `0` keeps the
+/// framed window, `force` or `1` always covers the primary monitor, unset uses
+/// `WS_POPUP` when the requested output matches or exceeds the monitor size).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorderlessMode {
+    Off,
+    Auto,
+    Force,
+}
+
+fn borderless_mode() -> BorderlessMode {
+    match std::env::var("VICTORY_BORDERLESS").ok().as_deref().map(str::trim) {
+        Some("0") => BorderlessMode::Off,
+        Some("force") | Some("1") => BorderlessMode::Force,
+        _ => BorderlessMode::Auto,
+    }
+}
+
 fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN, WS_POPUP,
+    };
     const CLASS: PCWSTR = w!("VIctory");
-    // SAFETY: registers our class once and creates a window of it.
+    // SAFETY: registers our class once and creates a window on this thread.
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
@@ -13306,6 +13329,36 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
             ..Default::default()
         };
         RegisterClassExW(&class);
+        let mode = borderless_mode();
+        let mon_w = GetSystemMetrics(SM_CXSCREEN).max(0) as u32;
+        let mon_h = GetSystemMetrics(SM_CYSCREEN).max(0) as u32;
+        let use_borderless = mode != BorderlessMode::Off
+            && mon_w > 0
+            && mon_h > 0
+            && (mode == BorderlessMode::Force || width >= mon_w || height >= mon_h);
+        if use_borderless {
+            tracing::info!(
+                mon_w,
+                mon_h,
+                width,
+                height,
+                "fallback window created as borderless WS_POPUP (VICTORY_BORDERLESS=0: framed window)"
+            );
+            return CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                CLASS,
+                w!("VIctory"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                mon_w as i32,
+                mon_h as i32,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            );
+        }
         let mut rect = RECT {
             left: 0,
             top: 0,

@@ -99,7 +99,7 @@ if not defined VICTORY_AMBIENT_SPECULAR_ALPHA set "VICTORY_AMBIENT_SPECULAR_ALPH
 if not defined VICTORY_AMBIENT_ONCE set "VICTORY_AMBIENT_ONCE=0"
 if not defined VICTORY_AMBIENT_SHADE set "VICTORY_AMBIENT_SHADE=0.85,0.6"
 if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
-if not defined VICTORY_AMBIENT_REFLECT set "VICTORY_AMBIENT_REFLECT=0"
+if not defined VICTORY_AMBIENT_REFLECT set "VICTORY_AMBIENT_REFLECT=1.5"
 if not defined VICTORY_KEEP_SHOWN set "VICTORY_KEEP_SHOWN=1"
 if not defined VICTORY_STALE_KEEP_MS set "VICTORY_STALE_KEEP_MS=10000"
 if not defined VICTORY_STALE_KEEP_MAX_MS set "VICTORY_STALE_KEEP_MAX_MS=120000"
@@ -108,6 +108,14 @@ if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
 if not defined VICTORY_GPU_DETILE set "VICTORY_GPU_DETILE=1"
 if not defined VICTORY_CARD_TOUCHED set "VICTORY_CARD_TOUCHED=1"
 if not defined VICTORY_ENHANCED_BARRIERS set "VICTORY_ENHANCED_BARRIERS=1"
+if not defined VICTORY_ENHANCED_GLOBAL set "VICTORY_ENHANCED_GLOBAL=1"
+if not defined VICTORY_BORDERLESS set "VICTORY_BORDERLESS=1"
+if not defined VICTORY_RASTER_WAIT_MS set "VICTORY_RASTER_WAIT_MS=4"
+if not defined VICTORY_COMPUTE_LIVE_WAIT_MS set "VICTORY_COMPUTE_LIVE_WAIT_MS=12"
+if not defined VICTORY_SCREEN_LIVE_WAIT_MS set "VICTORY_SCREEN_LIVE_WAIT_MS=24"
+if not defined VICTORY_PIPELINE_BOOT_FRAMES set "VICTORY_PIPELINE_BOOT_FRAMES=180"
+if not defined VICTORY_THIN_GATE set "VICTORY_THIN_GATE=1"
+if not defined VICTORY_PIPELINE_PIECES set "VICTORY_PIPELINE_PIECES=0"
 :: Tier 2 foveated VRS, only on opaque 3D depth-writing passes (never post-DLSS / UI): no 2x2 mosaic, no blur.
 if not defined VICTORY_VRS set "VICTORY_VRS=soft"
 if not defined VICTORY_CARD_COMPARE_EVERY set "VICTORY_CARD_COMPARE_EVERY=60"
@@ -143,8 +151,9 @@ if not defined VICTORY_PLACED_ORDER set "VICTORY_PLACED_ORDER=1"
 if not defined VICTORY_FILL_TITLE set "VICTORY_FILL_TITLE=2"
 if not defined VICTORY_INDIRECT_BATCH set "VICTORY_INDIRECT_BATCH=2"
 if not defined VICTORY_CARD_AWAKE set "VICTORY_CARD_AWAKE=0"
-if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=24"
-if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
+if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=12"
+if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=5"
+if not defined VICTORY_TEXTURE_CATCHUP_FRAMES set "VICTORY_TEXTURE_CATCHUP_FRAMES=120"
 if not defined VICTORY_PASSES_HOT set "VICTORY_PASSES_HOT=1"
 if not defined VICTORY_UAV_POOL set "VICTORY_UAV_POOL=1"
 if not defined VICTORY_ALLOCATOR_TRIM set "VICTORY_ALLOCATOR_TRIM=0"
@@ -257,10 +266,12 @@ if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interpos
 :skip_streamline
 
 if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
-:: Only auto-enable FSR 3 FG when DLSS is active; without DLSS, FidelityFX path 7 falls back to the title's own upscaler (+21 MB/frame readback).
-if /i "%VICTORY_DLSS%"=="1" if defined VICTORY_FIDELITYFX_DIR if exist "%VICTORY_FIDELITYFX_DIR%\amd_fidelityfx_framegeneration_dx12.dll" (
-  if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=1"
-  if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=2"
+:: FSR 3 FG is opt-in (off by default: keeps direct swapchain with AllowsTearing=1,
+:: Streamline presentCommon() GC active, higher base FPS, and avoids FG artifacts).
+:: Set VICTORY_FSR_FRAMEGEN=1 and VICTORY_FRAMEGEN_X=2 in victory.user.cmd to opt in.
+if /i "%VICTORY_DLSS%"=="1" (
+  if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=0"
+  if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=0"
   if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=88"
 )
 

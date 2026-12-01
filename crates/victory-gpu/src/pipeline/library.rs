@@ -751,10 +751,26 @@ fn batched() -> bool {
 /// there for a save that holds the library.
 pub(crate) fn save(now: bool) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    static LAST_EARLY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if !now && last.is_some_and(|t| t.elapsed() < save_every()) {
+            drop(last);
+            // Persist the tiny `early-pipelines.txt` manifest every 15s even when
+            // `VICTORY_LIBRARY_SAVE_S` is large (120s), so short sessions still
+            // record newly discovered PSOs for next-launch prewarming.
+            if USED_CHANGED.load(Ordering::Relaxed) {
+                let mut le = LAST_EARLY.lock().unwrap_or_else(|e| e.into_inner());
+                let due = le.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(15));
+                if due && USED_CHANGED.swap(false, Ordering::Relaxed) {
+                    *le = Some(std::time::Instant::now());
+                    drop(le);
+                    let used: Vec<String> = used().iter().flatten().cloned().collect();
+                    let _ = std::fs::create_dir_all(dir)
+                        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+                }
+            }
             return;
         }
         *last = Some(std::time::Instant::now());

@@ -680,6 +680,8 @@ impl Work for Job {
                     super::show_planes(&texture.texture, state, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
+                PRESENTS_GONE[1].fetch_add(1, Relaxed);
+                crate::list::thin::moved();
             }
         }
         // (The mark was this submission's alone.)
@@ -804,7 +806,7 @@ fn started() -> bool {
             use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
-            crate::cores::keep_on_fast_cores("victory-submit");
+            crate::cores::keep_submit_core("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {
@@ -946,6 +948,13 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
     LANE.push_behind(this as usize, always, Job::Wait(fence as usize, value), || {});
 }
 
+/// Presents queued (`[0]`) and completed (`[1]`), for `VICTORY_THIN_GATE`.
+static PRESENTS_GONE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub(super) fn presents() -> (u64, u64) {
+    (PRESENTS_GONE[0].load(Relaxed), PRESENTS_GONE[1].load(Relaxed))
+}
+
 /// A present on queue `this` of `texture`, in the state the lists recorded so
 /// far leave it in.
 pub(super) fn present(
@@ -956,6 +965,7 @@ pub(super) fn present(
 ) {
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
+    PRESENTS_GONE[0].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");

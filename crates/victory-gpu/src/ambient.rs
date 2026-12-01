@@ -577,10 +577,21 @@ void hold_reflections(uint3 at : SV_DispatchThreadID) {
         around = lerp(local_l, cells[CELLS].rgb, 0.25) * level;
     }
     float3 seen_there = unpack(light[p]);
+    bool dirty = false;
+#ifdef SCRUB_AMBIENT
+    uint3 sb = asuint(seen_there);
+    bool3 bad = (sb & 0x7f800000u) == 0x7f800000u || (sb & 0x80000000u) != 0u;
+    if (any(bad)) {
+        seen_there = bad ? 0.0 : seen_there;
+        dirty = true;
+    }
+#endif
     float cap = max(dot(around, LUMA) * reflect_cap, 1e-6);
     float has = dot(seen_there, LUMA);
     if (has > cap) {
         light[p] = pack(seen_there * (cap / has));
+    } else if (dirty) {
+        light[p] = pack(seen_there);
     }
 }
 #endif

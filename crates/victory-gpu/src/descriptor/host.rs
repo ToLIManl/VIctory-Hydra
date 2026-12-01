@@ -1844,6 +1844,18 @@ pub(crate) static DYNAMIC_LOW: [std::sync::atomic::AtomicU32; 2] = [
     std::sync::atomic::AtomicU32::new(0),
 ];
 
+/// Current free dynamic slots of the main view heap (`[0]` largest heap count seen,
+/// `[1]` its live free count), read by `VICTORY_THIN_GATE`.
+static DYNAMIC_FREE: [std::sync::atomic::AtomicU32; 2] = [
+    std::sync::atomic::AtomicU32::new(0),
+    std::sync::atomic::AtomicU32::new(u32::MAX),
+];
+
+pub(crate) fn dynamic_room() -> (u32, u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (DYNAMIC_FREE[1].load(Relaxed), DYNAMIC_LOW[1].load(Relaxed))
+}
+
 /// [`DYNAMIC`] for a heap of `count` title slots whose null slot is `null`
 /// (0: none): up to four times as many where the host heap has the room (a
 /// host that takes more than [`PORTABLE_VIEWS`]; `VICTORY_DYNAMIC_SLOTS`
@@ -2317,6 +2329,7 @@ impl HostHeap {
                 std::sync::atomic::Ordering::Relaxed,
             );
             DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+            self.note_room();
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 let largest_free = bits::largest_free_run(taken, self.dynamic as usize);
@@ -2342,10 +2355,19 @@ impl HostHeap {
             .saturating_sub(n as u32);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+        self.note_room();
         if first <= *next as usize {
             *next = bits::next(taken, *next as usize, end, false) as u32;
         }
         Some(self.count + first as u32)
+    }
+
+    fn note_room(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.count >= DYNAMIC_FREE[0].load(Relaxed) {
+            DYNAMIC_FREE[0].store(self.count, Relaxed);
+            DYNAMIC_FREE[1].store(self.free.load(Relaxed), Relaxed);
+        }
     }
 
     /// Reserves up to `want.max(slab)` consecutive free dynamic slots in a
@@ -2413,6 +2435,7 @@ impl HostHeap {
             .saturating_sub(got);
         DYNAMIC_LOW[0].fetch_min(free, std::sync::atomic::Ordering::Relaxed);
         DYNAMIC_LOW[1].store(self.dynamic, std::sync::atomic::Ordering::Relaxed);
+        self.note_room();
         if first <= *next as usize {
             *next = bits::next(taken, *next as usize, end, false) as u32;
         }
@@ -3611,6 +3634,11 @@ impl HostHeap {
             bits::fill(&mut guard.1, at as usize, end, false);
             if given > 0 {
                 guard.0 = guard.0.min(at);
+            }
+            self.note_room();
+            drop(guard);
+            if given > 0 {
+                crate::list::thin::moved();
             }
         }
     }

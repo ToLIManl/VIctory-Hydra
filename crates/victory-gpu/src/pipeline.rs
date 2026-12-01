@@ -72,6 +72,12 @@ pub(crate) struct Shader {
     #[cfg(windows)]
     pub(crate) native_wave64: bool,
     #[cfg(windows)]
+    #[allow(dead_code)]
+    program: Option<victory_shader::pieces::ProgramHash>,
+    #[cfg(windows)]
+    #[allow(dead_code)]
+    stock: OnceLock<Vec<String>>,
+    #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
     /// Pixel shader translated for draws under `OMSetSampleMaskX` ([`Shader::masked`]).
     #[cfg(windows)]
@@ -244,7 +250,7 @@ fn container_wave64(bytes: &[u8]) -> bool {
             .ok()
             .is_some_and(|p| p.wave64);
     }
-    if let Some(part) = c.part(victory_shader::FourCC(*b"DXIL")) {
+    if let Some(part) = c.native_part() {
         return victory_shader::native_programs(part.data)
             .ok()
             .is_some_and(|progs| progs.iter().any(|p| p.wave64));
@@ -254,7 +260,18 @@ fn container_wave64(bytes: &[u8]) -> bool {
 
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    let full = blake3::hash(bytes);
+    shader_of(stage, std::borrow::Cow::Borrowed(bytes))
+}
+
+/// The shared container for `bytes`, keeping owned containers (e.g. from `pieces`)
+/// without an extra copy when newly inserted.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> Arc<Shader> {
+    #[cfg(windows)]
+    let find_program = pieces::asked();
+    #[cfg(not(windows))]
+    let find_program = false;
+    let full = blake3::hash(&bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -265,13 +282,19 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
                 #[cfg(windows)]
-                hair: hair_strands(bytes) || idle_without_rays(bytes),
+                hair: hair_strands(&bytes) || idle_without_rays(&bytes),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
                 #[cfg(windows)]
-                native_wave64: container_wave64(bytes),
+                native_wave64: container_wave64(&bytes),
+                #[cfg(windows)]
+                program: find_program
+                    .then(|| victory_shader::pieces::program_of_pieces(&bytes))
+                    .flatten(),
+                #[cfg(windows)]
+                stock: OnceLock::new(),
+                container: bytes.into_owned(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -385,6 +408,9 @@ impl Shader {
                         "shader does not translate; its pipelines' draws are dropped"
                     ),
                 }
+                if done.is_err() {
+                    pieces::note_untranslated(&self.container);
+                }
                 done.ok()
             })
             .as_ref()
@@ -404,6 +430,8 @@ impl Shader {
                     hair: self.hair,
                     ambient: None,
                     native_wave64: self.native_wave64,
+                    program: self.program,
+                    stock: OnceLock::new(),
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -414,20 +442,19 @@ impl Shader {
 
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::{Container, FourCC};
+        use victory_shader::Container;
         let c = Container::parse(&self.container).ok()?;
-        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
-        victory_shader::native_programs(part.data).ok()
+        victory_shader::native_programs(c.native_part()?.data).ok()
     }
 }
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use victory_shader::{Container, FourCC, HwStage};
+    use victory_shader::{Container, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
+    let programs = match c.native_part() {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
@@ -1139,6 +1166,8 @@ mod library;
 #[cfg(windows)]
 mod make;
 #[cfg(windows)]
+pub(crate) mod pieces;
+#[cfg(windows)]
 pub(crate) mod samplers;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
@@ -1160,6 +1189,9 @@ pub(crate) fn library_removal_note() -> String {
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
+    if pieces::asked() {
+        known::prime();
+    }
 }
 
 /// Saves the pipeline cache now if anything was added (at the end of a run).

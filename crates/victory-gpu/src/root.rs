@@ -217,6 +217,17 @@ struct RootSignature {
     blob: Vec<u8>,
 }
 
+/// Whether `this` is a root signature of ours (used by `pipeline::pieces`
+/// to validate caller-supplied descriptors before dereferencing them).
+#[cfg(windows)]
+pub(crate) fn is_ours(this: This) -> bool {
+    let mut table = [0u8; size_of::<usize>()];
+    !this.is_null()
+        && this.is_aligned()
+        && crate::host::read_into(this.cast(), &mut table)
+        && usize::from_ne_bytes(table) == FUNCTIONS.0.as_ptr() as usize
+}
+
 /// Device method.
 pub(crate) extern "system" fn create(
     _: This,

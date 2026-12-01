@@ -3267,11 +3267,43 @@ impl State {
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
-        static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget, `=always` keeps
+        // 3x forever. By default, cap 3x catchup to the first `VICTORY_TEXTURE_CATCHUP_FRAMES`
+        // (120) world frames so steady-state camera turns never trigger 25 ms / 350 MB spikes.
+        static CATCHUP: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+        let (catchup, catchup_always) = *CATCHUP.get_or_init(|| {
+            match std::env::var("VICTORY_TEXTURE_CATCHUP").ok().as_deref().map(str::trim) {
+                Some("0") => (false, false),
+                Some("always") => (true, true),
+                _ => (true, false),
+            }
+        });
+        static CATCHUP_FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let catchup_frames = *CATCHUP_FRAMES.get_or_init(|| {
+            std::env::var("VICTORY_TEXTURE_CATCHUP_FRAMES")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(120)
+        });
+        static CATCHUP_START: AtomicU64 = AtomicU64::new(u64::MAX);
+        let in_catchup_window = if catchup_always || catchup_frames == 0 {
+            true
+        } else if on_time >= 1024 {
+            let first = match CATCHUP_START.compare_exchange(
+                u64::MAX,
+                frame,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => frame,
+                Err(existing) => existing,
+            };
+            frame.saturating_sub(first) < catchup_frames
+        } else {
+            false
+        };
         let pressured = crate::residency::pressured();
-        let catchup_active = catchup && on_time >= 1024 && room && !pressured;
+        let catchup_active = catchup && in_catchup_window && on_time >= 1024 && room && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.

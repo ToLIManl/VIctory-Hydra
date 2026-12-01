@@ -454,6 +454,12 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// Presents queued and presents completed by `victory-submit` (`VICTORY_THIN_GATE`).
+#[cfg(windows)]
+pub(crate) fn presents() -> (u64, u64) {
+    behind::presents()
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {

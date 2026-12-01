@@ -106,9 +106,28 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 }
 
 /// Whether the PC's memory shared with the card (`DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`,
-/// half the PC's RAM) is within 768 MiB of its budget (releases at 1280 MiB below).
+/// half the PC's RAM) is tight: either within 768 MiB of its DXGI budget
+/// (releases at 1280 MiB below), or on `<= 32 GiB` systems when shared usage
+/// exceeds 4.5 GiB while free physical RAM drops below 6 GiB (releases below
+/// 3.5 GiB shared or >= 7 GiB free RAM) so idle staging/upload pools are
+/// reclaimed before Windows starts thrashing `pagefile.sys`.
 /// `VICTORY_SHARED_PRESSURE=0`: off.
-fn shared_tight(was: bool) -> bool {
+fn shared_tight_for(was: bool, budget: u64, used: u64, physical: u64, limited: bool) -> bool {
+    let margin = if was { 1280 * MIB } else { 768 * MIB };
+    if budget > 0 && used.saturating_add(margin) > budget {
+        return true;
+    }
+    if limited {
+        let shared_cap = if was { 3584 * MIB } else { 4608 * MIB };
+        let phys_floor = if was { 7 * GIB } else { 6 * GIB };
+        if used >= shared_cap && physical < phys_floor {
+            return true;
+        }
+    }
+    false
+}
+
+fn shared_tight(was: bool, physical: u64) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_PRESSURE").is_none_or(|v| v != "0")) {
         return false;
@@ -116,8 +135,7 @@ fn shared_tight(was: bool) -> bool {
     let Some([_, _, budget, used]) = crate::host::host().and_then(|h| h.video_memory()) else {
         return false;
     };
-    let margin = if was { 1280 * MIB } else { 768 * MIB };
-    budget > 0 && used.saturating_add(margin) > budget
+    shared_tight_for(was, budget, used, physical, limited_host_ram())
 }
 
 /// True while non-local (shared GPU/system) memory is tight under `VICTORY_SHARED_PRESSURE`.
@@ -137,7 +155,7 @@ pub(crate) fn refresh() {
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     PHYSICAL_FREE.store(physical, Ordering::Relaxed);
     let was_shared = SHARED_TIGHT.load(Ordering::Relaxed);
-    let shared = shared_tight(was_shared);
+    let shared = shared_tight(was_shared, physical);
     if shared != was_shared {
         SHARED_TIGHT.store(shared, Ordering::Relaxed);
     }
@@ -247,5 +265,17 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn shared_tight_reclaims_before_pagefile_thrash_on_32gb_hosts() {
+        let budget = 16 * GIB;
+        assert!(!shared_tight_for(false, budget, 5 * GIB, 10 * GIB, true));
+        assert!(shared_tight_for(false, budget, 5 * GIB, 5 * GIB, true));
+        assert!(shared_tight_for(true, budget, 4 * GIB, 6 * GIB, true));
+        assert!(!shared_tight_for(true, budget, 3 * GIB, 6 * GIB, true));
+        assert!(!shared_tight_for(true, budget, 5 * GIB, 7 * GIB, true));
+        assert!(!shared_tight_for(false, budget, 5 * GIB, 5 * GIB, false));
+        assert!(shared_tight_for(false, budget, 16 * GIB - 512 * MIB, 12 * GIB, false));
     }
 }
