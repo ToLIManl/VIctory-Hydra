@@ -31,7 +31,10 @@ pub(crate) fn on() -> bool {
 /// Barriers held. Their resources are borrowed: the list's states hold the
 /// textures (`HostList::transition`), and the title's barriers name what
 /// the title keeps alive until the list has run.
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+struct Held {
+    legacy: Vec<D3D12_RESOURCE_BARRIER>,
+    global: Option<D3D12_GLOBAL_BARRIER>,
+}
 
 // SAFETY: borrowed interface pointers of free-threaded objects.
 unsafe impl Send for Held {}
@@ -40,8 +43,37 @@ unsafe impl Send for Held {}
 /// calls made of them.
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Combines two D3D12 Enhanced `D3D12_BARRIER_SYNC` bitmasks, honoring
+/// `D3D12_BARRIER_SYNC_ALL` (`0x1`) which cannot be OR'd with other bits.
+#[inline]
+fn merge_sync(a: D3D12_BARRIER_SYNC, b: D3D12_BARRIER_SYNC) -> D3D12_BARRIER_SYNC {
+    let (a, b) = (a.0 as u32, b.0 as u32);
+    if a == 0 {
+        return D3D12_BARRIER_SYNC(b as i32);
+    }
+    if b == 0 {
+        return D3D12_BARRIER_SYNC(a as i32);
+    }
+    let m = a | b;
+    D3D12_BARRIER_SYNC((if m & 1 != 0 { 1 } else { m }) as i32)
+}
+
+/// Combines two D3D12 Enhanced `D3D12_BARRIER_ACCESS` bitmasks, honoring
+/// `D3D12_BARRIER_ACCESS_COMMON` (`0x0`), which means "all accesses" and must
+/// stay `0` when combined with any narrower access bitmask.
+#[inline]
+fn merge_access(a: D3D12_BARRIER_ACCESS, b: D3D12_BARRIER_ACCESS) -> D3D12_BARRIER_ACCESS {
+    let (a, b) = (a.0 as u32, b.0 as u32);
+    if a == 0 || b == 0 {
+        D3D12_BARRIER_ACCESS(0)
+    } else {
+        D3D12_BARRIER_ACCESS((a | b) as i32)
+    }
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list6: Option<ID3D12GraphicsCommandList6>,
     list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
@@ -50,8 +82,28 @@ pub(crate) struct Rec {
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         use windows::core::Interface;
+        let list6 = list.cast::<ID3D12GraphicsCommandList6>().ok();
         let list7 = list.cast::<ID3D12GraphicsCommandList7>().ok();
-        Self { list, list7, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            list6,
+            list7,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held {
+                legacy: Vec::new(),
+                global: None,
+            }),
+        }
+    }
+
+    /// Cached `ID3D12GraphicsCommandList6` (for `DispatchMesh`), flushing any
+    /// held barriers first so ordering matches [`Deref`].
+    #[inline]
+    pub(crate) fn list6(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        self.list6.as_ref()
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -72,35 +124,40 @@ impl Rec {
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        // If a pending Enhanced Global barrier exists, emit it before legacy transitions
+        // that follow it so ordering is preserved.
+        if let Some(gb) = held.global.take() {
+            Self::emit_global_locked(&self.list, self.list7.as_ref(), &mut held.legacy, gb);
+        }
         // A resource whose state changes again: what is held goes first, so
         // that no call holds two changes of one resource.
-        if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
+        if barriers.iter().filter_map(named).any(|r| held.legacy.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
-            unsafe { self.list.ResourceBarrier(&held.0) };
-            held.0.clear();
+            unsafe { self.list.ResourceBarrier(&held.legacy) };
+            held.legacy.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
         for b in barriers {
             if let Some(uav_ptr) = uav_resource(b) {
                 // If a global UAV barrier (`None`) is already queued with no
                 // commands between, every subsequent UAV barrier is redundant.
-                if held.0.iter().any(|h| uav_resource(h) == Some(0)) {
+                if held.legacy.iter().any(|h| uav_resource(h) == Some(0)) {
                     continue;
                 }
                 if uav_ptr == 0 {
                     // A global UAV barrier supersedes any narrower UAV barriers
                     // queued in the same batch (no commands ran between them).
-                    held.0.retain(|h| uav_resource(h).is_none());
-                } else if held.0.iter().any(|h| uav_resource(h) == Some(uav_ptr)) {
+                    held.legacy.retain(|h| uav_resource(h).is_none());
+                } else if held.legacy.iter().any(|h| uav_resource(h) == Some(uav_ptr)) {
                     continue;
                 }
             }
             // SAFETY: a plain copy of the description; nothing is released
             // through it (its pointers are borrowed, `ManuallyDrop`).
-            held.0.push(unsafe { std::ptr::read(b) });
+            held.legacy.push(unsafe { std::ptr::read(b) });
         }
         STATS[0].fetch_add(1, Relaxed);
-        if !held.0.is_empty() {
+        if !held.legacy.is_empty() {
             self.any.store(true, Relaxed);
         }
     }
@@ -137,18 +194,119 @@ impl Rec {
         STATS[1].fetch_add(1, Relaxed);
         true
     }
+    fn emit_global_locked(
+        list: &ID3D12GraphicsCommandList,
+        list7: Option<&ID3D12GraphicsCommandList7>,
+        legacy: &mut Vec<D3D12_RESOURCE_BARRIER>,
+        barrier: D3D12_GLOBAL_BARRIER,
+    ) {
+        if !legacy.is_empty() {
+            // SAFETY: open list; held resources are alive.
+            unsafe { list.ResourceBarrier(legacy) };
+            legacy.clear();
+            STATS[1].fetch_add(1, Relaxed);
+        }
+        if crate::host::host_made().is_some_and(crate::host::Host::enhanced_barriers_supported)
+            && let Some(list7) = list7
+        {
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &barrier,
+                },
+            }];
+            // SAFETY: open list supporting ID3D12GraphicsCommandList7 + EnhancedBarriersSupported.
+            unsafe { list7.Barrier(&group) };
+            STATS[1].fetch_add(1, Relaxed);
+            return;
+        }
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: fallback legacy UAV barrier on an open list.
+        unsafe { list.ResourceBarrier(&[uav]) };
+        STATS[1].fetch_add(1, Relaxed);
+    }
+
+    /// Emits (or coalesces when `VICTORY_JOIN_BARRIERS=1`) a scoped D3D12
+    /// Enhanced Global Barrier (`ID3D12GraphicsCommandList7::Barrier`),
+    /// falling back to a global legacy UAV barrier when Enhanced Barriers are
+    /// unavailable.
+    ///
+    /// # Safety
+    /// As `Barrier`'s: an open command list.
+    pub(crate) unsafe fn global_barrier(&self, barrier: D3D12_GLOBAL_BARRIER) {
+        if on()
+            && crate::host::host_made().is_some_and(crate::host::Host::enhanced_barriers_supported)
+            && self.list7.is_some()
+        {
+            let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+            held.global = Some(match held.global {
+                Some(prev) => D3D12_GLOBAL_BARRIER {
+                    SyncBefore: merge_sync(prev.SyncBefore, barrier.SyncBefore),
+                    SyncAfter: merge_sync(prev.SyncAfter, barrier.SyncAfter),
+                    AccessBefore: merge_access(prev.AccessBefore, barrier.AccessBefore),
+                    AccessAfter: merge_access(prev.AccessAfter, barrier.AccessAfter),
+                },
+                None => barrier,
+            });
+            STATS[0].fetch_add(1, Relaxed);
+            self.any.store(true, Relaxed);
+            return;
+        }
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        if crate::host::host_made().is_some_and(crate::host::Host::enhanced_barriers_supported)
+            && let Some(list7) = &self.list7
+        {
+            let group = [D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &barrier,
+                },
+            }];
+            // SAFETY: open list supporting ID3D12GraphicsCommandList7 + EnhancedBarriersSupported.
+            unsafe { list7.Barrier(&group) };
+            STATS[0].fetch_add(1, Relaxed);
+            STATS[1].fetch_add(1, Relaxed);
+            return;
+        }
+        let uav = D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::ManuallyDrop::new(None),
+                }),
+            },
+        };
+        // SAFETY: fallback legacy UAV barrier on an open list.
+        unsafe { self.barriers(&[uav]) };
+    }
+
     /// What is held goes to the list, in one call.
     pub(crate) fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if held.0.is_empty() {
-            return;
+        if !held.legacy.is_empty() {
+            // SAFETY: the barriers were asked for on this open list, in order;
+            // their resources are alive (`Held`).
+            unsafe { self.list.ResourceBarrier(&held.legacy) };
+            held.legacy.clear();
+            STATS[1].fetch_add(1, Relaxed);
         }
-        // SAFETY: the barriers were asked for on this open list, in order;
-        // their resources are alive (`Held`).
-        unsafe { self.list.ResourceBarrier(&held.0) };
-        held.0.clear();
-        STATS[1].fetch_add(1, Relaxed);
+        if let Some(gb) = held.global.take() {
+            Self::emit_global_locked(&self.list, self.list7.as_ref(), &mut held.legacy, gb);
+        }
     }
 }
 

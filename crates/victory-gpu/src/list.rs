@@ -2497,12 +2497,56 @@ fn scoped_buf_barriers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCOPED_BUF_BARRIERS").is_some_and(|v| v == "1"))
 }
 
+/// Whether `BARRIER_TYPE_GLOBAL` and un-scoped `BARRIER_TYPE_BUFFER` calls in
+/// `ID3D12GraphicsCommandList7::Barrier` preserve the title's stage/access
+/// scopes via `ID3D12GraphicsCommandList7::Barrier(D3D12_GLOBAL_BARRIER)`
+/// instead of emitting a full-pipeline legacy `UAV_BARRIER(NULL)` drain.
+/// Opt-in (`VICTORY_ENHANCED_GLOBAL=1`, off by default).
+fn enhanced_global_barriers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        enhanced_barriers_on()
+            && std::env::var_os("VICTORY_ENHANCED_GLOBAL").is_some_and(|v| v == "1")
+    })
+}
+
+/// Valid PC D3D12 `D3D12_BARRIER_SYNC` bits on a DIRECT command list (Agility SDK 1.620.2):
+/// bits `0..=15` (`ALL..=CLEAR_UNORDERED_ACCESS_VIEW`) plus RT AS build/copy (`0x0080_0000 | 0x0100_0000`),
+/// excluding video-queue-only sync bits (`0x0010_0000..=0x0040_0000`).
+const VALID_PC_SYNC: u32 = 0x0180_FFFF;
+/// Valid PC D3D12 `D3D12_BARRIER_ACCESS` bits on a DIRECT command list
+/// (`VERTEX_BUFFER 0x1` through `SHADING_RATE_SOURCE 0x10000`, excluding video & `NO_ACCESS`).
+const VALID_PC_ACCESS: u32 = 0x0001_FFFF;
+
+#[inline]
+fn sanitize_sync(s: u32) -> u32 {
+    if s == 0 || s == BARRIER_SYNC_SPLIT || (s & !VALID_PC_SYNC) != 0 || (s & 1) != 0 {
+        1 // D3D12_BARRIER_SYNC_ALL
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn sanitize_access(a: u32) -> u32 {
+    if a == BARRIER_ACCESS_COMMON || a == BARRIER_ACCESS_NO_ACCESS || (a & !VALID_PC_ACCESS) != 0 {
+        BARRIER_ACCESS_COMMON
+    } else {
+        a
+    }
+}
+
 /// Stack-only summary of one `ID3D12GraphicsCommandList7::Barrier` call.
 ///
 /// Built synchronously at the title's call site (so `thin` recording never
 /// retains pointers into the caller's stack) and executed on the host list.
 pub(super) struct EnhancedAction {
     pub(super) global_uav: bool,
+    pub(super) has_global_scope: bool,
+    pub(super) sync_before: u32,
+    pub(super) sync_after: u32,
+    pub(super) access_before: u32,
+    pub(super) access_after: u32,
     pub(super) scoped_len: usize,
     pub(super) scoped_textures: [This; 16],
     pub(super) scoped_buf_len: usize,
@@ -2514,12 +2558,49 @@ impl EnhancedAction {
     pub(super) const fn empty() -> Self {
         Self {
             global_uav: false,
+            has_global_scope: false,
+            sync_before: 0,
+            sync_after: 0,
+            access_before: 0,
+            access_after: 0,
             scoped_len: 0,
             scoped_textures: [std::ptr::null(); 16],
             scoped_buf_len: 0,
             scoped_buffers: [std::ptr::null(); 16],
             stats: [0; 3],
         }
+    }
+
+    #[inline]
+    fn add_global_scope(&mut self, sb: u32, sa: u32, ab: u32, aa: u32) {
+        let sb = sanitize_sync(sb);
+        let sa = sanitize_sync(sa);
+        let ab = if sb == 1 { BARRIER_ACCESS_COMMON } else { sanitize_access(ab) };
+        let aa = if sa == 1 { BARRIER_ACCESS_COMMON } else { sanitize_access(aa) };
+        if !self.has_global_scope {
+            self.has_global_scope = true;
+            self.sync_before = sb;
+            self.sync_after = sa;
+            self.access_before = ab;
+            self.access_after = aa;
+        } else {
+            let msb = self.sync_before | sb;
+            self.sync_before = if msb & 1 != 0 { 1 } else { msb };
+            let msa = self.sync_after | sa;
+            self.sync_after = if msa & 1 != 0 { 1 } else { msa };
+            self.access_before = if self.access_before == 0 || ab == 0 { 0 } else { self.access_before | ab };
+            self.access_after = if self.access_after == 0 || aa == 0 { 0 } else { self.access_after | aa };
+        }
+    }
+
+    #[inline]
+    fn force_global_all(&mut self) {
+        self.global_uav = true;
+        self.has_global_scope = true;
+        self.sync_before = 1;
+        self.sync_after = 1;
+        self.access_before = 0;
+        self.access_after = 0;
     }
 
     #[inline]
@@ -2534,7 +2615,7 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
         return action;
     }
     if !enhanced_barriers_on() || groups.is_null() {
-        action.global_uav = true;
+        action.force_global_all();
         return action;
     }
     // SAFETY: the title passes `count` valid `D3D12_BARRIER_GROUP` records.
@@ -2544,7 +2625,7 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
             continue;
         }
         if g.barriers.is_null() {
-            action.global_uav = true;
+            action.force_global_all();
             continue;
         }
         match g.kind {
@@ -2554,10 +2635,11 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                 let items = unsafe {
                     std::slice::from_raw_parts(g.barriers.cast::<GlobalBarrier>(), g.count as usize)
                 };
-                if items.iter().any(|b| {
-                    enhanced_needs_order(b.sync_before, b.sync_after, b.access_before, b.access_after)
-                }) {
-                    action.global_uav = true;
+                for b in items {
+                    if enhanced_needs_order(b.sync_before, b.sync_after, b.access_before, b.access_after) {
+                        action.global_uav = true;
+                        action.add_global_scope(b.sync_before, b.sync_after, b.access_before, b.access_after);
+                    }
                 }
             }
             BARRIER_TYPE_TEXTURE => {
@@ -2589,6 +2671,7 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                     }
                     if b.resource.is_null() {
                         action.global_uav = true;
+                        action.add_global_scope(b.sync_before, b.sync_after, b.access_before, b.access_after);
                     } else if !action.global_uav
                         && !action.scoped_textures[..action.scoped_len].contains(&b.resource)
                     {
@@ -2596,8 +2679,10 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                             action.scoped_textures[action.scoped_len] = b.resource;
                             action.scoped_len += 1;
                         } else {
-                            action.global_uav = true;
+                            action.force_global_all();
                         }
+                    } else if action.global_uav {
+                        action.add_global_scope(b.sync_before, b.sync_after, b.access_before, b.access_after);
                     }
                 }
             }
@@ -2619,6 +2704,7 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                     }
                     if !scope_bufs || b.resource.is_null() {
                         action.global_uav = true;
+                        action.add_global_scope(b.sync_before, b.sync_after, b.access_before, b.access_after);
                     } else if !action.global_uav
                         && !action.scoped_buffers[..action.scoped_buf_len].contains(&b.resource)
                     {
@@ -2626,13 +2712,15 @@ pub(super) fn classify_barrier_groups(count: u32, groups: *const u8) -> Enhanced
                             action.scoped_buffers[action.scoped_buf_len] = b.resource;
                             action.scoped_buf_len += 1;
                         } else {
-                            action.global_uav = true;
+                            action.force_global_all();
                         }
+                    } else if action.global_uav {
+                        action.add_global_scope(b.sync_before, b.sync_after, b.access_before, b.access_after);
                     }
                 }
             }
             _ => {
-                action.global_uav = true;
+                action.force_global_all();
             }
         }
     }
@@ -2674,6 +2762,32 @@ pub(super) fn apply_enhanced_action(this: This, action: &EnhancedAction) {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
             with_state(this, |_, state| state.synced());
+            if enhanced_global_barriers_on() && action.has_global_scope {
+                use windows::Win32::Graphics::Direct3D12::{
+                    D3D12_BARRIER_ACCESS, D3D12_BARRIER_SYNC, D3D12_GLOBAL_BARRIER,
+                };
+                // If earlier scoped textures/buffers were collected before a later
+                // group escalated to global, widen conservatively to SYNC_ALL/COMMON.
+                let (sb, sa, ab, aa) = if action.scoped_len > 0 || action.scoped_buf_len > 0 {
+                    (1, 1, 0, 0)
+                } else {
+                    (
+                        action.sync_before,
+                        action.sync_after,
+                        action.access_before,
+                        action.access_after,
+                    )
+                };
+                let gb = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb as i32),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa as i32),
+                    AccessBefore: D3D12_BARRIER_ACCESS(ab as i32),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa as i32),
+                };
+                // SAFETY: an open list; sync/access fields sanitized in `classify_barrier_groups`.
+                unsafe { list.list.global_barrier(gb) };
+                return;
+            }
             // SAFETY: the same layout; no resource named.
             let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
             // SAFETY: an open list.
@@ -3256,5 +3370,13 @@ mod tests {
             barriers: glob_w.as_ptr().cast(),
         }];
         assert!(classify_barrier_groups(1, g.as_ptr().cast()).global_uav);
+
+        // 6. DIRECT-queue sync/access sanitization preserves CLEAR_UAV (0x8000) & EMIT_RT (0x4000)
+        //    and escalates video-only sync/access bits instead of passing invalid bits to D3D12.
+        assert_eq!(sanitize_sync(0x8000), 0x8000);
+        assert_eq!(sanitize_sync(0x4000 | 0x0080), 0x4080);
+        assert_eq!(sanitize_sync(0x0040_0000), 1); // VIDEO_ENCODE -> SYNC_ALL
+        assert_eq!(sanitize_access(0x0001_0000), 0x0001_0000); // SHADING_RATE_SOURCE
+        assert_eq!(sanitize_access(0x0002_0000), BARRIER_ACCESS_COMMON); // VIDEO_DECODE_READ -> COMMON
     }
 }

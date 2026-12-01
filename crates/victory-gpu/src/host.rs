@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -4366,6 +4366,24 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
     *ranges = out;
 }
 
+/// Lock-free last fence value signalled on the host queue for [`card_busy`].
+static LAST_SENT_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns `true` when the host GPU queue currently has at least one uncompleted
+/// submission in flight on the hardware (non-blocking, zero mutex locks).
+#[inline]
+pub(crate) fn card_busy() -> bool {
+    let sent = LAST_SENT_FENCE.load(Ordering::Acquire);
+    if sent == 0 {
+        return false;
+    }
+    let Some(host) = host_made() else {
+        return false;
+    };
+    // SAFETY: plain non-blocking user-mode D3D12 fence query.
+    unsafe { host.fence.GetCompletedValue() < sent }
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -8142,7 +8160,11 @@ impl Host {
                 if !compare.is_empty() {
                     self.queue.ExecuteCommandLists(compare);
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let r = self.queue.Signal(&self.fence, *submitted);
+                if r.is_ok() {
+                    LAST_SENT_FENCE.store(*submitted, Ordering::Release);
+                }
+                r
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
@@ -11679,11 +11701,68 @@ struct Presenter {
     /// Whether the swap chain was created with `DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING`
     /// (`ResizeBuffers` must pass the exact same flag).
     tearing: bool,
+    /// Whether the swap chain was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+    /// (`ResizeBuffers` must pass the exact same flag).
+    waitable: bool,
+    /// Owned handle returned by `IDXGISwapChain2::GetFrameLatencyWaitableObject`,
+    /// closed on drop after clearing [`FRAME_LATENCY_WAITABLE`].
+    waitable_handle: Option<HANDLE>,
     /// Whether `Present(0, DXGI_PRESENT_ALLOW_TEARING)` is still active (clears
     /// permanently for the rest of the run after the first refusal).
     presents_tearing: bool,
     /// Logged once if plain `Present(0, 0)` ever returns an error.
     present_refused: bool,
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        FRAME_LATENCY_WAITABLE.store(0, Ordering::Release);
+        LATENCY_WAIT_ARMED.store(false, Ordering::Release);
+        if let Some(h) = self.waitable_handle.take()
+            && !h.is_invalid()
+        {
+            // SAFETY: owned handle from `GetFrameLatencyWaitableObject`; cleared from global first.
+            unsafe { let _ = CloseHandle(h); }
+        }
+    }
+}
+
+/// Global mirror of the active waitable swap chain handle (0 when none),
+/// paired 1:1 with `Present` via [`LATENCY_WAIT_ARMED`].
+static FRAME_LATENCY_WAITABLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LATENCY_WAIT_ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Opt-in DXGI maximum frame latency (`VICTORY_MAX_FRAME_LATENCY=1..16`; off
+/// when unset or 0). Creates a waitable swap chain (`FRAME_LATENCY_WAITABLE_OBJECT`),
+/// calls `IDXGISwapChain2::SetMaximumFrameLatency(n)`, and paces each new frame
+/// origin in `crate::frame::wait` 1:1 with completed presents.
+fn max_frame_latency() -> Option<u32> {
+    static LAT: OnceLock<Option<u32>> = OnceLock::new();
+    *LAT.get_or_init(|| {
+        parse_max_frame_latency(std::env::var("VICTORY_MAX_FRAME_LATENCY").ok().as_deref())
+    })
+}
+
+fn parse_max_frame_latency(raw: Option<&str>) -> Option<u32> {
+    let n: u32 = raw?.trim().parse().ok()?;
+    (n >= 1).then(|| n.min(16))
+}
+
+/// Waits once per presented frame on the DXGI frame-latency waitable object
+/// (`VICTORY_MAX_FRAME_LATENCY`), aligning title input sampling to display
+/// availability without stalling on un-presented boot/loading frames.
+pub(crate) fn wait_for_frame_latency() {
+    let raw = FRAME_LATENCY_WAITABLE.load(Ordering::Acquire);
+    if raw == 0 || !LATENCY_WAIT_ARMED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let handle = HANDLE(raw as *mut core::ffi::c_void);
+    let _span = crate::timeline::span("DXGI frame latency wait");
+    // Bounded 250 ms wait prevents deadlocks across resize / alt-tab / proxy switches.
+    // SAFETY: valid handle owned by live `Presenter` (only dropped at shutdown after settle).
+    unsafe {
+        WaitForSingleObject(handle, 250);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11720,11 +11799,40 @@ fn tearing_supported(factory: &IDXGIFactory2) -> bool {
     asked.is_ok() && allowed.as_bool()
 }
 
-fn chain_flags(tearing: bool) -> DXGI_SWAP_CHAIN_FLAG {
+fn chain_flags(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = DXGI_SWAP_CHAIN_FLAG(0);
     if tearing {
-        DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING
-    } else {
-        DXGI_SWAP_CHAIN_FLAG(0)
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
+}
+
+#[cfg(test)]
+mod latency_swapchain_tests {
+    use super::*;
+
+    #[test]
+    fn parse_max_frame_latency_bounds_and_flags() {
+        assert_eq!(parse_max_frame_latency(None), None);
+        assert_eq!(parse_max_frame_latency(Some("")), None);
+        assert_eq!(parse_max_frame_latency(Some("0")), None);
+        assert_eq!(parse_max_frame_latency(Some("off")), None);
+        assert_eq!(parse_max_frame_latency(Some("1")), Some(1));
+        assert_eq!(parse_max_frame_latency(Some("2")), Some(2));
+        assert_eq!(parse_max_frame_latency(Some("99")), Some(16));
+        assert_eq!(chain_flags(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert_eq!(chain_flags(true, false), DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+        assert_eq!(
+            chain_flags(false, true),
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
+        assert_eq!(
+            chain_flags(true, true),
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
     }
 }
 
@@ -12165,8 +12273,13 @@ impl Host {
             crate::streamline::fsr::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, chain_flags(p.tearing))
+                p.swap_chain.ResizeBuffers(
+                    BUFFERS,
+                    width,
+                    height,
+                    format,
+                    chain_flags(p.tearing, p.waitable),
+                )
             };
             match resized {
                 Ok(()) => {
@@ -12431,6 +12544,9 @@ impl Host {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "host swap chain Present returned an error");
             }
+            if p.waitable {
+                LATENCY_WAIT_ARMED.store(true, Ordering::Release);
+            }
             crate::streamline::present_returned(called);
             crate::streamline::present_ends(presenting);
             showing.next("the frame meter");
@@ -12525,7 +12641,8 @@ impl Host {
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let can_tear = tearing_supported(&factory);
             let force_proxy_tear = can_tear && tearing_mode() == TearingMode::Force;
-            let make_desc = |tear: bool| DXGI_SWAP_CHAIN_DESC1 {
+            let wanted_latency = max_frame_latency();
+            let make_desc = |tear: bool, waitable: bool| DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -12536,16 +12653,33 @@ impl Host {
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                Flags: chain_flags(tear).0 as u32,
+                Flags: chain_flags(tear, waitable).0 as u32,
                 ..Default::default()
             };
-            let proxy_desc = make_desc(force_proxy_tear);
-            let direct_desc = make_desc(can_tear);
+            let proxy_desc = make_desc(force_proxy_tear, false);
+            let direct_desc_waitable = make_desc(can_tear, wanted_latency.is_some());
+            let direct_desc = make_desc(can_tear, false);
             // FSR 3 frame generation (where DLSS Frame Generation does not
             // run): FidelityFX's frame interpolation swap chain. Keep tearing
             // off on FG proxy swap chains unless `VICTORY_TEARING=force` so
-            // proxy ResizeBuffers/Present flags stay valid.
-            let fsr = crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &proxy_desc);
+            // proxy ResizeBuffers/Present flags stay valid. Try waitable flag
+            // when `VICTORY_MAX_FRAME_LATENCY` is set and fall back cleanly if
+            // the FSR proxy declines it.
+            let (fsr, fsr_waitable) = if wanted_latency.is_some() {
+                let fsr_wait_desc = make_desc(force_proxy_tear, true);
+                match crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &fsr_wait_desc) {
+                    Some(sc) => (Some(sc), true),
+                    None => (
+                        crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &proxy_desc),
+                        false,
+                    ),
+                }
+            } else {
+                (
+                    crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &proxy_desc),
+                    false,
+                )
+            };
             // With frame generation, through Streamline's factory proxy and
             // on its queue proxy: the swap chain is its proxy.
             let proxied = if fsr.is_some() {
@@ -12558,8 +12692,8 @@ impl Host {
                     .CreateSwapChainForHwnd(&queue, hwnd, &proxy_desc, None, None)
                     .and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let (swap_chain, tearing) = if let Some(swap_chain) = fsr {
-                (swap_chain, force_proxy_tear)
+            let (swap_chain, tearing, waitable) = if let Some(swap_chain) = fsr {
+                (swap_chain, force_proxy_tear, fsr_waitable)
             } else {
                 match proxied {
                     Some(Ok(swap_chain)) => {
@@ -12567,25 +12701,68 @@ impl Host {
                         if let Ok(parent) = swap_chain.GetParent::<IDXGIFactory1>() {
                             let _ = parent.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
                         }
-                        (swap_chain, force_proxy_tear)
+                        (swap_chain, force_proxy_tear, false)
                     }
                     Some(Err(e)) => {
                         crate::streamline::swap_chain_made(false, Some(&e));
-                        let chain = factory
-                            .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc, None, None)?
-                            .cast::<IDXGISwapChain3>()?;
-                        (chain, can_tear)
+                        let (chain, w) = match factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc_waitable, None, None)
+                            .and_then(|s| s.cast::<IDXGISwapChain3>())
+                        {
+                            Ok(c) => (c, wanted_latency.is_some()),
+                            Err(_) if wanted_latency.is_some() => (
+                                factory
+                                    .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc, None, None)?
+                                    .cast::<IDXGISwapChain3>()?,
+                                false,
+                            ),
+                            Err(err) => return Err(err),
+                        };
+                        (chain, can_tear, w)
                     }
                     None => {
-                        let chain = crate::streamline::present_hooked(
-                            factory
-                                .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc, None, None)?
-                                .cast::<IDXGISwapChain3>()?,
-                        );
-                        (chain, can_tear)
+                        let (raw_chain, w) = match factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc_waitable, None, None)
+                            .and_then(|s| s.cast::<IDXGISwapChain3>())
+                        {
+                            Ok(c) => (c, wanted_latency.is_some()),
+                            Err(_) if wanted_latency.is_some() => (
+                                factory
+                                    .CreateSwapChainForHwnd(&self.queue, hwnd, &direct_desc, None, None)?
+                                    .cast::<IDXGISwapChain3>()?,
+                                false,
+                            ),
+                            Err(err) => return Err(err),
+                        };
+                        let chain = crate::streamline::present_hooked(raw_chain);
+                        (chain, can_tear, w)
                     }
                 }
             };
+            let mut waitable_handle = None;
+            let mut waitable_active = waitable;
+            if waitable
+                && let Some(lat) = wanted_latency
+                && let Ok(sc2) = swap_chain.cast::<IDXGISwapChain2>()
+            {
+                if let Err(e) = sc2.SetMaximumFrameLatency(lat) {
+                    tracing::warn!(error = %e, latency = lat, "SetMaximumFrameLatency failed; continuing without frame-latency wait");
+                    waitable_active = false;
+                } else {
+                    let h = sc2.GetFrameLatencyWaitableObject();
+                    if !h.is_invalid() {
+                        FRAME_LATENCY_WAITABLE.store(h.0 as usize, Ordering::Release);
+                        LATENCY_WAIT_ARMED.store(true, Ordering::Release);
+                        waitable_handle = Some(h);
+                        tracing::info!(
+                            max_frame_latency = lat,
+                            "DXGI waitable low-latency swap chain active (VICTORY_MAX_FRAME_LATENCY)"
+                        );
+                    } else {
+                        waitable_active = false;
+                    }
+                }
+            }
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(
@@ -12593,6 +12770,7 @@ impl Host {
                 height,
                 format = format.0,
                 tearing,
+                waitable = waitable_active,
                 "presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
@@ -12610,6 +12788,8 @@ impl Host {
                 notice: menu::Notice::new(),
                 menu: menu::Menu::new(),
                 tearing,
+                waitable,
+                waitable_handle,
                 presents_tearing: tearing,
                 present_refused: false,
             })
