@@ -3643,6 +3643,44 @@ impl HostHeap {
         }
     }
 
+    /// Gives back a batch of `(id, first, n)` dynamic slot ranges under a
+    /// single [`Self::next`] lock acquisition, preserving the lowest-free hint.
+    pub(crate) fn release_batch(&self, ranges: &[(u64, u32, u32)]) {
+        if ranges.is_empty() {
+            return;
+        }
+        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total_given = 0u32;
+        let mut min_at = u32::MAX;
+        for &(id, first, n) in ranges {
+            if id != self.id || n == 0 {
+                continue;
+            }
+            let Some(at) = first.checked_sub(self.count) else {
+                continue;
+            };
+            let end = at.saturating_add(n).min(self.dynamic) as usize;
+            if (at as usize) < end {
+                let given = bits::count(&guard.1, at as usize, end) as u32;
+                if given > 0 {
+                    bits::fill(&mut guard.1, at as usize, end, false);
+                    total_given += given;
+                    min_at = min_at.min(at);
+                }
+            }
+        }
+        if total_given > 0 {
+            self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            guard.0 = guard.0.min(min_at);
+            self.note_room();
+        }
+        drop(guard);
+        if total_given > 0 {
+            crate::list::thin::moved();
+        }
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -4086,6 +4124,30 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_inner(index, buffer, None, gpu, size);
+    }
+
+    /// Like [`HostHeap::constant_at`], using caller-supplied `base_gpu`
+    /// (`buffer.GetGPUVirtualAddress()`) to avoid a redundant COM call per CBV slot.
+    pub(crate) fn constant_at_with_base(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
+        self.constant_at_inner(index, buffer, Some(base_gpu), gpu, size);
+    }
+
+    fn constant_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base_gpu: Option<u64>,
+        gpu: u64,
+        size: u32,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         if crate::port_cbv::raw_in_slot() {
@@ -4106,7 +4168,8 @@ impl HostHeap {
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let base = base_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+            let first = (gpu - base) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,

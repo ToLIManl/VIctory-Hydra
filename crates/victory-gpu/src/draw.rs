@@ -842,10 +842,10 @@ const DYNAMIC_SLAB: u32 = 256;
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.flush_slab();
-        for &(heap, id, first, n) in &self.dynamic {
-            crate::descriptor::release_dynamic(heap, id, first, n);
+        if let Some((heap, id, first, len, _used)) = self.slab.take() {
+            self.dynamic.push((heap, id, first, len));
         }
+        crate::descriptor::release_dynamic_batch(&mut self.dynamic);
     }
 }
 
@@ -905,7 +905,9 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.root_bindings.iter_mut().for_each(RootBindings::clear);
-        self.flush_slab();
+        if let Some((heap, id, first, len, _used)) = self.slab.take() {
+            self.dynamic.push((heap, id, first, len));
+        }
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -913,9 +915,7 @@ impl State {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!("a list ran again after its descriptor tables were given back"));
         }
-        for (heap, id, first, n) in self.dynamic.drain(..) {
-            crate::descriptor::release_dynamic(heap, id, first, n);
-        }
+        crate::descriptor::release_dynamic_batch(&mut self.dynamic);
         self.fresh_tables.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
@@ -4895,7 +4895,7 @@ impl State {
                             host.constant_at(index, &buffer, gpu, size);
                             continue;
                         }
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        let Some((buffer, base_gpu, gpu, to)) = list.scratch_held_with_base(u64::from(size)) else {
                             // (A raw view that reads zeros where the slot is read as raw bytes.)
                             if in_slot {
                                 host.null_raw_in(index, &mut run);
@@ -4906,7 +4906,7 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at_with_base(index, &buffer, base_gpu, gpu, size);
                     }
                     // A slot of a constant buffer that holds another kind of view is read as raw bytes
                     // all the same: a texture's descriptor read so is a wild address.

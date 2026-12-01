@@ -70,6 +70,16 @@ unsafe impl Send for Host {}
 // SAFETY: as above.
 unsafe impl Sync for Host {}
 
+/// Shards retired GPU object queues across 64 cache-line-padded shards so
+/// concurrent recording threads never contend or false-share cache lines.
+const RETIRED_SHARDS: usize = 64;
+
+#[repr(align(64))]
+struct RetiredShard {
+    oldest: std::sync::atomic::AtomicU64,
+    queue: Mutex<std::collections::VecDeque<(u64, Retired)>>,
+}
+
 /// Host objects the title let go of while a submission may still use them
 /// (a texture its descriptors name, a descriptor slot's old resource), by
 /// the submission count they wait for. The title's descriptor writes and
@@ -79,18 +89,29 @@ unsafe impl Sync for Host {}
 /// In parts, a thread always in the same one: the list threads and those of
 /// the heaps' records retire some 10,000 views a frame, and stood 12 ms a frame
 /// for one lock of them all (run city1).
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; 16] =
-    [const { Mutex::new(std::collections::VecDeque::new()) }; 16];
+static RETIRED: [RetiredShard; RETIRED_SHARDS] = [const {
+    RetiredShard {
+        oldest: std::sync::atomic::AtomicU64::new(u64::MAX),
+        queue: Mutex::new(std::collections::VecDeque::new()),
+    }
+}; RETIRED_SHARDS];
 
-/// The calling thread's part of [`RETIRED`].
-fn retired() -> std::sync::MutexGuard<'static, std::collections::VecDeque<(u64, Retired)>> {
+/// The calling thread's shard of [`RETIRED`].
+fn retired_shard() -> &'static RetiredShard {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
-        static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED.len();
+        static PART: usize = NEXT.fetch_add(1, Ordering::Relaxed) & (RETIRED_SHARDS - 1);
     }
     // (A thread that ends may come here after its locals are gone.)
     let part = PART.try_with(|p| *p).unwrap_or(0);
-    RETIRED[part].lock().unwrap_or_else(|e| e.into_inner())
+    &RETIRED[part]
+}
+
+fn push_retired(started: u64, item: Retired) {
+    let shard = retired_shard();
+    let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+    retired.push_back((started, item));
+    shard.oldest.fetch_min(started, Ordering::Release);
 }
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -490,7 +511,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Any(Box::new(object))));
+    push_retired(started, Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -503,7 +524,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    retired().push_back((started, Retired::Resource(object)));
+    push_retired(started, Retired::Resource(object));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -526,16 +547,59 @@ pub(super) fn bury_lag() -> u64 {
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     uav_pool::drain_retired_uavs(finished);
-    for part in &RETIRED {
+    for shard in &RETIRED {
+        if shard.oldest.load(Ordering::Acquire) > finished {
+            continue;
+        }
         let done: Vec<(u64, Retired)> = {
-            let mut retired = part.lock().unwrap_or_else(|e| e.into_inner());
+            let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
             let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-            if n == 0 {
-                continue;
-            }
-            retired.drain(..n).collect()
+            let drained = if n > 0 { retired.drain(..n).collect() } else { Vec::new() };
+            shard
+                .oldest
+                .store(retired.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
+            drained
         };
         drop(done);
+    }
+}
+
+#[cfg(test)]
+mod retired_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{RETIRED, Retired, bury, bury_lag, push_retired};
+
+    #[test]
+    fn sharded_retired_queues_drain_across_threads_in_order() {
+        struct CountDrop(std::sync::Arc<AtomicUsize>);
+        impl Drop for CountDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        bury(u64::MAX);
+        let dropped = std::sync::Arc::new(AtomicUsize::new(0));
+        let base_sub = 1_000_000u64;
+        let threads: Vec<_> = (0..4u64)
+            .map(|t| {
+                let dropped = dropped.clone();
+                std::thread::spawn(move || {
+                    push_retired(base_sub + t * 10, Retired::Any(Box::new(CountDrop(dropped.clone()))));
+                    push_retired(base_sub + 100 + t * 10, Retired::Any(Box::new(CountDrop(dropped))));
+                })
+            })
+            .collect();
+        for th in threads {
+            th.join().unwrap();
+        }
+        let lag = bury_lag();
+        bury(base_sub + 35 + lag);
+        assert_eq!(dropped.load(Ordering::SeqCst), 4, "only entries <= base_sub+35 must drain");
+
+        bury(base_sub + 150 + lag);
+        assert_eq!(dropped.load(Ordering::SeqCst), 8, "remaining entries must drain");
+        assert!(RETIRED.iter().all(|s| s.oldest.load(Ordering::Acquire) == u64::MAX));
     }
 }
 
@@ -9649,11 +9713,19 @@ impl HostList {
 
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
+    #[allow(dead_code)]
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        let (buffer, _base, gpu, data) = self.scratch_held_with_base(len)?;
+        Some((buffer, gpu, data))
+    }
+
+    /// Like [`HostList::scratch_held`], also returning the buffer's base GPU
+    /// virtual address so callers avoid a redundant `GetGPUVirtualAddress` COM call.
+    pub(crate) fn scratch_held_with_base(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
         let (buffer, at, data) = self.scratch_at(len)?;
         // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + at;
-        Some((buffer, gpu, data))
+        let base = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, base, base + at, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
