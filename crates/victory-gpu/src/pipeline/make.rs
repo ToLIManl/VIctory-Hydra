@@ -476,32 +476,30 @@ fn screen_budget() -> Duration {
     })
 }
 
-/// Number of initial world frames that keep the full boot wait budgets for
-/// compute (`500 ms`) and screen (`10 s`) pipelines before switching to the
-/// steady-state live caps (`VICTORY_PIPELINE_BOOT_FRAMES`, default `180`;
-/// `0` disables steady-state capping).
+/// Number of initial 3D world frames (`crate::frame::world_current()`) that
+/// keep the full boot wait budgets before any optional live compute/screen
+/// caps apply (`VICTORY_PIPELINE_BOOT_FRAMES`, default `300`; `0` disables).
 fn boot_frames() -> u64 {
     static FRAMES: OnceLock<u64> = OnceLock::new();
     *FRAMES.get_or_init(|| {
         std::env::var("VICTORY_PIPELINE_BOOT_FRAMES")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(180)
+            .unwrap_or(300)
     })
 }
 
-/// Steady-state compute pipeline wait budget after [`boot_frames`] for
-/// non-initialization, non-`scene_input` compute passes so new mid-gameplay
-/// effect shaders (ragdoll, headlights, decals) compile asynchronously instead
-/// of stalling `victory-submit` for 200-500 ms (`VICTORY_COMPUTE_LIVE_WAIT_MS`,
-/// default `12 ms`; `0` keeps the full [`wait_budget`]).
+/// Optional steady-state compute pipeline wait cap after [`boot_frames`] 3D world
+/// frames (`VICTORY_COMPUTE_LIVE_WAIT_MS`, default `0` = keep full [`wait_budget`]
+/// so one-time character/decoration/blendshape compute initializers are never dropped
+/// on cold permutations).
 fn compute_live_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_COMPUTE_LIVE_WAIT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(12);
+            .unwrap_or(0);
         if millis == 0 {
             wait_budget()
         } else {
@@ -510,16 +508,15 @@ fn compute_live_budget() -> Duration {
     })
 }
 
-/// Steady-state screen-pass wait budget after [`boot_frames`] for non-`scene_input`
-/// screen passes (`VICTORY_SCREEN_LIVE_WAIT_MS`, default `24 ms`; `0` keeps full
-/// [`screen_budget`]).
+/// Optional steady-state screen-pass wait cap after [`boot_frames`] 3D world
+/// frames (`VICTORY_SCREEN_LIVE_WAIT_MS`, default `0` = keep full [`screen_budget`]).
 fn screen_live_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let millis = std::env::var("VICTORY_SCREEN_LIVE_WAIT_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(24);
+            .unwrap_or(0);
         if millis == 0 {
             screen_budget()
         } else {
@@ -686,7 +683,7 @@ fn wait(p: &Pending, frame: u64) {
         screen,
         raster,
         p.scene_input,
-        frame,
+        crate::frame::world_current(),
         boot_frames(),
         wait_budget(),
         c_live,

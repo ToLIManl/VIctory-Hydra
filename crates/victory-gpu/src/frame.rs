@@ -133,6 +133,20 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// 3D world frames presented so far (`frame_draws >= 200`), excluding splash
+/// and loading-spinner frames (`0..~10,500`).
+static WORLD_FRAME: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn note_present(frame_draws: u64) {
+    if frame_draws >= 200 {
+        WORLD_FRAME.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn world_current() -> u64 {
+    WORLD_FRAME.load(Ordering::Relaxed)
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {

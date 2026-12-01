@@ -279,6 +279,7 @@ fn end_slow(list: &ID3D12GraphicsCommandList, slot: u32) {
 
 /// Advances the asynchronous 1-frame GPU capture state machine once per present.
 pub(crate) fn on_present(host: &crate::host::Host, frame: u64, frame_draws: u64) {
+    crate::frame::note_present(frame_draws);
     let period = period_frames();
     if period == 0 {
         return;

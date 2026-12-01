@@ -290,7 +290,7 @@ const HELD_BACK_MOST_US: u64 = 250_000;
 
 fn gate() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_GATE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_GATE").is_some_and(|v| v == "1"))
 }
 
 fn gated(first: bool, free: u32, all: u32, pending: bool) -> bool {

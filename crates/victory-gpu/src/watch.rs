@@ -2713,6 +2713,7 @@ impl Guards {
         if !still {
             self.resting.remove(block);
         }
+        drop(opened);
         still
     }
 

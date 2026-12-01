@@ -2501,12 +2501,13 @@ fn scoped_buf_barriers_on() -> bool {
 /// `ID3D12GraphicsCommandList7::Barrier` preserve the title's stage/access
 /// scopes via `ID3D12GraphicsCommandList7::Barrier(D3D12_GLOBAL_BARRIER)`
 /// instead of emitting a full-pipeline legacy `UAV_BARRIER(NULL)` drain.
-/// On by default when Enhanced Barriers are active (`VICTORY_ENHANCED_GLOBAL=0` disables).
+/// Opt-in (`VICTORY_ENHANCED_GLOBAL=1`, off by default so global UAV barriers
+/// drain full pipeline / host-readback visibility safely).
 fn enhanced_global_barriers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         enhanced_barriers_on()
-            && std::env::var_os("VICTORY_ENHANCED_GLOBAL").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_ENHANCED_GLOBAL").is_some_and(|v| v == "1")
     })
 }
 
