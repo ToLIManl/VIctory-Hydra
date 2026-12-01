@@ -45,7 +45,7 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 
 set "runner=%VICTORY_RUNNER%"
 if not defined runner (
-  for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@((Join-Path $env:VICTORY_ROOT 'target\release\victory.exe'),(Join-Path $env:VICTORY_ROOT 'victory.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
+  for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$dst = Join-Path $env:VICTORY_ROOT 'victory.exe'; $c=@(); if($env:CARGO_TARGET_DIR){ $c += (Join-Path $env:CARGO_TARGET_DIR 'release\victory.exe') }; $c += 'C:\cargo-target\victory\release\victory.exe'; $c += (Join-Path $env:VICTORY_ROOT 'target\release\victory.exe'); $c += $dst; $best = $c | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($best -and ($best -ne $dst) -and (Test-Path -LiteralPath (Join-Path $env:VICTORY_ROOT 'nvidia-sdk'))){ try { Copy-Item -LiteralPath $best -Destination $dst -Force; $best = $dst } catch {} }; if($best){ $best }"`) do set "runner=%%R"
 )
 if not defined runner (
   echo ERROR: Runtime not found. Run .\Setup-VIctory.cmd or: cargo build --release --locked -p victory 1>&2
