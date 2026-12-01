@@ -40,7 +40,7 @@
 | **Output Resolution** | `1280x720` или `1600x900` | **`1920x1080`** | `1920x1080` или `2560x1440` | `RESTART` |
 | **DLSS Super Res** | `Performance` (`0.50`) | **`Performance` (`0.50`)** | `Balanced` (`0.58`) | `RESTART` |
 | **DLSS Model Preset** | `E (DLSS 3 CNN)` | **`E (DLSS 3 CNN)`** *(быстрее на RTX 20/30)* | `K (DLSS 4)` *(RTX 40/50)* | `LIVE` |
-| **Frame Generation** | **`OFF (1X)`** | **`OFF (1X)`** *(выше базовый FPS и 0 артефактов)* | `OFF (1X)` или `DLSS FG 2X` *(RTX 40+)* | `LIVE`/`RESTART` |
+| **Frame Generation** | **`OFF (1X)`** | **`OFF (1X)`** *(выше базовый FPS и 0 артефактов; можно менять на лету `1X↔2X`)* | `OFF (1X)` или `DLSS FG 2X` *(RTX 40+)* | **`LIVE`** |
 | **NVIDIA Reflex** | `On + Boost` *(NVIDIA)* | **`On + Boost`** *(OFF на AMD/Intel)* | **`On + Boost`** *(NVIDIA)* | `LIVE` |
 | **Variable Rate Shading** | `2x2` или `Soft (Tier2)` | **`Soft (Tier2)`** | `Soft (Tier2)` | `LIVE` |
 | **RAGE9 Shadow Maps** | `Ultra-Low 1024px` (`2`) | **`Low 1280px` (`1`)** | `Opt 1536px` (`1536`) | `RESTART` |

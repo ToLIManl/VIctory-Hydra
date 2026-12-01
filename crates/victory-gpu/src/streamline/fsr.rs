@@ -561,7 +561,7 @@ unsafe extern "C" fn generate(params: *mut Header, user: *mut c_void) -> u32 {
 /// the scene.
 pub(crate) fn before_present(
     device: &ID3D12Device,
-    swap_chain: &IDXGISwapChain3,
+    _swap_chain: &IDXGISwapChain3,
     list: &ID3D12GraphicsCommandList,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -709,7 +709,7 @@ pub(crate) fn before_present(
     }
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
-        swap_chain: swap_chain.as_raw(),
+        swap_chain: live.swap_chain,
         present_callback: std::ptr::null(),
         present_callback_user: std::ptr::null_mut(),
         frame_generation_callback: Some(generate),

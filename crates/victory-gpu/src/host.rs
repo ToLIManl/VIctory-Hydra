@@ -12665,9 +12665,7 @@ impl Host {
             // proxy ResizeBuffers/Present flags stay valid. Try waitable flag
             // when `VICTORY_MAX_FRAME_LATENCY` is set and fall back cleanly if
             // the FSR proxy declines it.
-            let (fsr, fsr_waitable) = if crate::streamline::framegen_wanted() == 0 {
-                (None, false)
-            } else if wanted_latency.is_some() {
+            let (fsr, fsr_waitable) = if wanted_latency.is_some() {
                 let fsr_wait_desc = make_desc(force_proxy_tear, true);
                 match crate::streamline::fsr::swap_chain(&factory, &self.queue, hwnd, &fsr_wait_desc) {
                     Some(sc) => (Some(sc), true),

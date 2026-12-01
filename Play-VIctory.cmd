@@ -268,11 +268,15 @@ if defined VICTORY_STREAMLINE_DIR if exist "%VICTORY_STREAMLINE_DIR%\sl.interpos
 :skip_streamline
 
 if not defined VICTORY_FIDELITYFX_DIR if exist "%~dp0amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" set "VICTORY_FIDELITYFX_DIR=%~dp0amd-sdk\FidelityFX\bin"
-:: FSR 3 FG is opt-in (off by default: keeps direct swapchain with AllowsTearing=1,
-:: Streamline presentCommon() GC active, higher base FPS, and avoids FG artifacts).
-:: Set VICTORY_FSR_FRAMEGEN=1 and VICTORY_FRAMEGEN_X=2 in victory.user.cmd to opt in.
+:: Mount FSR 3 FG swap chain when FidelityFX DLLs are present so Frame Generation
+:: can be toggled OFF (1X) <-> 2X LIVE from the F1 menu without restarting, while
+:: still starting OFF (VICTORY_FRAMEGEN_X=0) by default for lowest latency & 0 artifacts.
 if /i "%VICTORY_DLSS%"=="1" (
-  if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=0"
+  if defined VICTORY_FIDELITYFX_DIR (
+    if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=1"
+  ) else (
+    if not defined VICTORY_FSR_FRAMEGEN set "VICTORY_FSR_FRAMEGEN=0"
+  )
   if not defined VICTORY_FRAMEGEN_X set "VICTORY_FRAMEGEN_X=0"
   if not defined VICTORY_TEXTURE_ROOM_PERCENT set "VICTORY_TEXTURE_ROOM_PERCENT=88"
 )
