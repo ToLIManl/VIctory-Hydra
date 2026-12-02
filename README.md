@@ -20,6 +20,16 @@
   <img src="docs/progress-en.svg" alt="VIctory-Hydra v2.0 Stage 17 Progress Tracker" width="100%">
 </p>
 
+<p align="center">
+  <a href="#quick-start"><img src="https://img.shields.io/badge/%E2%9A%A1_Quick_Start-Jump_to_Install-ff2e7e?style=for-the-badge" alt="Quick Start"></a>
+  &nbsp;
+  <a href="https://github.com/ToLIManl/VIctory-Hydra/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download-v2.0_Stage_17_ZIP-00d2ff?style=for-the-badge" alt="Download v2.0 ZIP"></a>
+  &nbsp;
+  <a href="#frame-generation"><img src="https://img.shields.io/badge/%F0%9F%8E%9E_Frame_Gen-DLSS_%2B_FSR_3-ff9f43?style=for-the-badge" alt="Frame Generation"></a>
+  &nbsp;
+  <a href="#credits"><img src="https://img.shields.io/badge/%F0%9F%99%8F_Credits-Community-6c5ce7?style=for-the-badge" alt="Credits"></a>
+</p>
+
 ---
 
 # 🚀 MAJOR UPDATE — VIctory-Hydra v2.0 (Stage 17)
@@ -27,102 +37,123 @@
 > [!IMPORTANT]
 > **MAJOR ENGINE OVERHAUL:** VIctory-Hydra v2.0 brings a completely re-engineered core runtime unified with the **Hydra Live F1 UI**, **Stage 15–17 RAGE 9 binary patches**, and **7 measured optimization waves** — preserving full console visual fidelity while slashing CPU & stutter bottlenecks!
 
-### 🔥 What's New in v2.0 (Stage 17)
-- **Next-Gen Core Engine + Hydra Live F1 UI:**
-  - Full live-toggled **F1 Settings Menu** (DLSS Super Resolution, live **FSR 3 Frame Generation 1x ↔ 2x**, Reflex, VRS, Ambient/Specular/Chroma Scrub, Mouse Sensitivity `0.2..3.0`, Invert Y).
-  - Dedicated **GRAPHICS PRESETS** tab (`LOW / MEDIUM / HIGH / ULTRA`) with one-click **`[ UNDO PRESET ]`** rollback so you never lose custom tuning.
-  - Native Windows mouse capture with instant F1 cursor release/re-capture (`VICTORY_NATIVE_MOUSE=1`) and fixed 33× sensitivity scaling bug.
-- **7-Wave Measured CPU, Memory & Anti-Stutter Overhaul (`BENCHMARK_LOG.md`):**
-  - **Stutters ≥100 ms slashed 3.5×** (`11.9% → 2.6%`, `0` frames ≥1000 ms, worst spike cut from `1135 ms → 392 ms`), **p10 lows +36%** (`9.9 → 13.5 FPS` real / **~32 FPS** with FSR 3 FG on RTX 3060 12 GB + Ryzen 5 5600X).
-  - **CPU & Descriptor Hot-Path:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown (`host/release.rs`, `pool.rs`), `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet` + `GROUP=512`, `HEAP_ROUND=64`, thread-local `Layout::walk` `RUNS`.
-  - **Lock-Free & Input Optimizations:** lock-free `kept_raw` atomic slot check (−0.2 CPU core), `KEPT_TOUCHES`/`KEPT_LISTS` TLS reuse, Raw Keyboard Input (eliminates 30,000 `GetAsyncKeyState/s`, −0.4 CPU core), `VICTORY_MAP_RUNS=1`.
-  - **`[EXP]` Opt-In Engine Features (all toggleable `0`/`1` with `[EXP]` telemetry logging):**
-    - `VICTORY_EXP_SECTION_MB=16`: splits 6.1 GiB physical allocations into 16 MiB sections, eliminating Windows kernel section-lock driving stalls.
-    - `VICTORY_EXP_TITLE_SUBMIT_MERGE=1`: surgical RAGE 9 `1.0.2.1` (`+0x248211b`) patch merging split cache-flush `ExecuteCommandListsX` batches into one call.
-    - `VICTORY_EXP_GPU_ONLY=1`: excludes the 2.2 GB GPU-only RT aliasing pool from `watch` & `Shadow::refresh`.
-    - `VICTORY_EXP_DIGEST_AES=1`: 8-lane hardware **AES-NI** texture hashing (`70–143 GB/s` vs `23.5 GB/s`).
-    - `VICTORY_EXP_AMBIENT_CLEAN=1`: prevents small secondary/PIP viewports from overwriting main GI buffers.
-  - **GPU, Streaming & Build:** `VICTORY_BVH_MISS=1` (−8–15 ms GPU), `VICTORY_STORE_BESIDE=1` (−60–77% guard fault overhead), `wholly_unmapped` >4 MB VRAM leak fix, HDD-safe `DSTORAGE_WORKERS=1` + `DECODE_WORKERS=4` + 8 GB SSD BCPack stream cache, Thin-LTO (`lto = "thin"`) release binary, and standalone offline `Warm-Shaders.cmd` precompiler with live progress bar & ETA.
+### 📊 Measured Performance Gains (`BENCHMARK_LOG.md`)
+*Reference rig: **RTX 3060 12 GB + Ryzen 5 5600X + 32 GB RAM + HDD** (`1080p`, DLSS Performance)*
 
+| Metric | Before (Wave 3) | After (Wave 6–7) | Improvement |
+| :--- | :---: | :---: | :---: |
+| **p10 Low FPS (Real)** | `9.9 FPS` | **`13.5 FPS`** | **+36% smoother lows** |
+| **Median FPS (Real / FSR 3 FG 2×)** | `13.6 FPS` | **`15.9 FPS` / `~32 FPS`** | **+17% real · 2× with FG** |
+| **Stutters ≥ 100 ms** | `11.9%` | **`2.6%`** | **3.5× fewer hitches** |
+| **Freezes ≥ 1,000 ms** | `1135 ms` peak | **`0` frames** (`392 ms` max) | **Zero 1-second freezes** |
+| **CPU `prep` / `refreshes` / `guard`** | `48.5 / 28.0 / 6.2 ms` | **`38.4 / 18.9 / 1.4 ms`** | **−21% / −33% / −77%** |
+
+---
+
+### 🔥 Key Highlights
+
+- **🎛 Hydra Live `F1` Menu** — live-toggle **DLSS Super Resolution**, **AMD FSR 3 Frame Generation (1× ↔ 2×)**, **Reflex**, **VRS**, **Ambient / Specular / Chroma Scrub**, **Mouse Sensitivity (`0.2..3.0`)**, and **Invert Y** without restarting.
+- **🎨 Graphics Presets + `[ UNDO PRESET ]`** — dedicated preset tab (`LOW / MEDIUM / HIGH / ULTRA`) with instant one-click rollback so you never lose custom tuning.
+- **🖱 Native Mouse & Raw Keyboard Input** — instant `F1` cursor release/re-capture (`VICTORY_NATIVE_MOUSE=1`), fixed 33× sensitivity scaling bug, and Raw Keyboard Input (eliminates 30,000 `GetAsyncKeyState/s`, −0.4 CPU core).
+- **💾 HDD-Safe Streaming + 8 GB SSD Cache** — `DSTORAGE_WORKERS=1` + `DECODE_WORKERS=4` eliminates 5–10 s HDD driving pauses, paired with an 8 GB SSD BCPack stream cache and offline multi-thread `Warm-Shaders.cmd`.
+
+---
+
+### 🧪 Experimental `[EXP]` Engine Flags
+*All flags live at the bottom of `Play-VIctory.cmd`, print `[EXP]` status lines to `victory-console.log`, and can be toggled `0` / `1` independently:*
+
+| Flag | Default | What it does |
+| :--- | :---: | :--- |
+| `VICTORY_EXP_SECTION_MB` | `16` | Splits 6.1 GiB physical allocations into 16 MiB sections, eliminating Windows kernel section-lock driving stalls |
+| `VICTORY_EXP_TITLE_SUBMIT_MERGE` | `1` | Surgical RAGE 9 `1.0.2.1` (`+0x248211b`) patch merging split cache-flush `ExecuteCommandListsX` batches into one call |
+| `VICTORY_EXP_GPU_ONLY` | `1` | Excludes the 2.2 GB GPU-only RT aliasing pool from `watch` & `Shadow::refresh` |
+| `VICTORY_EXP_DIGEST_AES` | `1` | 8-lane hardware **AES-NI** texture hashing (`70–143 GB/s` vs `23.5 GB/s`) |
+| `VICTORY_EXP_AMBIENT_CLEAN` | `1` | Prevents small secondary / PIP viewports from overwriting main GI buffers |
+
+<details>
+<summary><b>🔧 Deep Technical Changelog (Waves 1–7 Architecture Details)</b></summary>
+
+- **CPU & Descriptor Hot-Path:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown (`host/release.rs`, `pool.rs`), `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet` + `GROUP=512`, `HEAP_ROUND=64`, thread-local `Layout::walk` `RUNS`.
+- **Lock-Free & Sync:** lock-free `kept_raw` atomic slot check (−0.2 CPU core), `KEPT_TOUCHES` / `KEPT_LISTS` TLS reuse, `VICTORY_MAP_RUNS=1`.
+- **GPU & Memory:** `VICTORY_BVH_MISS=1` (−8–15 ms GPU), `VICTORY_STORE_BESIDE=1` (−60–77% guard fault overhead), `wholly_unmapped` >4 MB VRAM leak fix, full vehicle LODs restored (`LOD_SCALE=0.75`), Thin-LTO (`lto = "thin"`) release build.
+
+</details>
+
+---
+
+<a id="credits"></a>
 ### 🙏 Credits & Acknowledgments
 Built upon the incredible open-source VIctory community work — huge thanks to the authors and contributors of **Portheon Leonida Edition**, **cool_fox**, **VIctory-NVIDIA / VIctory-NVIDIA-RT**, **Solstice v3**, **mandy**, and **SlaktarnVI** whose engineering and research made v2.0 possible.
 
 ---
 
-# VIctory on NVIDIA
+# 🐞 Reporting Issues & Logs
 
-> **Reporting a problem?** Please attach **both** logs from the run that went
-> wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
-> bar of File Explorer for the default paths below. With `VICTORY_HOME` set,
-> look for `logs` there. `victory.exe config` shows the active `data_dir` for crash logs.
+> [!NOTE]
+> **Reporting a problem?** Please attach **both** logs from the run that went wrong (also mention your GPU, Windows 10/11, and release version). Check [docs/troubleshooting.md](docs/troubleshooting.md) first!
 >
-> 1. **The play log**, in `%LOCALAPPDATA%\victory\logs\`: the newest
->    `victory-nvidia-play-<date>-<time>-<number>.log` (from `victory.exe`) or
->    `victory-nvidia-<date>-<time>.log` (from the script launcher). The window
->    shows its path at the start, on the line `Log: ...`.
-> 2. **The crash log**: `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log`, and,
->    if there is one from that run, the newest `victory-<date>-<time>-<number>.crash.log`
->    in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
->
-> Also say which GPU, Windows version (10 or 11) and release you used.
->
-> Many errors already have an answer in
-> [docs/troubleshooting.md](docs/troubleshooting.md): look there first.
+> 1. **Play / Console Log:** `victory-console.log` & `victory-diag.log` beside `Play-VIctory.cmd` (or newest `victory-nvidia-play-*.log` in `%LOCALAPPDATA%\victory\logs\`).
+> 2. **Crash Log:** `%LOCALAPPDATA%\VIctory\data\7952987A\crashes.log` and newest `victory-*.crash.log` in `%LOCALAPPDATA%\VIctory\data\7952987A\temp\`.
 
-## Frame generation: what your card supports
+---
 
-| Your card | Frame generation | Limits |
-| --- | --- | --- |
-| GeForce RTX 40 and RTX 50 | **DLSS frame generation** | 2x on RTX 40; more than 2x (up to 6x) needs an RTX 50 |
-| GeForce RTX 20 and RTX 30 | **AMD FSR 3 frame generation**, or **DLSS multi frame generation (MFG) through the [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) mod** (F1, MFG UNLOCKER; see [below](#mfg-unlocker)) | FSR 3: **2x at most**. MFG Unlocker: a third-party mod, not made or supported by NVIDIA or by this fork; NVIDIA itself offers DLSS frame generation only on RTX 40 and later. DLSS upscaling works on these cards either way, so the Series X profile is fine |
-| Other cards (no DLSS) | **None** | FSR 3 frame generation needs DLSS upscaling on, on both consoles |
+<a id="frame-generation"></a>
+## 🎞 Frame Generation: What Your Card Supports
 
-- **At every start the game tells you** which one your card runs, and why
-  not if it can't, at the top of the picture for the first 30 seconds (and
-  in the console window).
-- **F1 menu, FRAME GEN TYPE**: AUTO (DLSS where the card has it, else FSR 3),
-  DLSS, or FSR 3 (also on an RTX 40/50, if you prefer it). FRAME GENERATION
-  switches it off or on.
-- FSR 3 needs DLSS upscaling on, on both consoles (so does a Series S picture
-  other than 1280x720; with DLSS off the start says what was turned off).
-- FSR 3 needs AMD's FidelityFX DLLs (`amd_fidelityfx_loader_dx12.dll` and
-  `amd_fidelityfx_framegeneration_dx12.dll`, about 30 MB). They are AMD's and
-  not part of this program. On a card without DLSS frame generation (or with
-  FSR 3 chosen in F1) the first start of `victory.exe` asks once whether to
-  download them from AMD's own GitHub (the FidelityFX SDK);
-  `victory.exe get-fsr` does it later, and `Get-AMD-FSR.cmd` does it for the
-  script launcher. Each file is checked against the copy this fork was tested
-  with, and only loaded with AMD's valid signature. A `fidelityfx` folder next
-  to `victory.exe`, or `VICTORY_FIDELITYFX_DIR`, works too.
+| Your GPU | Frame Generation | Notes & Limits |
+| :--- | :---: | :--- |
+| **GeForce RTX 40 / RTX 50** | **DLSS Frame Generation** | `2×` on RTX 40; up to `6×` on RTX 50 |
+| **GeForce RTX 20 / RTX 30** | **AMD FSR 3 Frame Generation** *(or third-party [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker))* | **FSR 3:** up to `2×`, live-toggled in `F1`, requires DLSS upscaling ON |
+| **Other Cards (No DLSS)** | **None** | FSR 3 FG requires DLSS upscaling ON |
 
-## Quick start: how to install & run (v2.0 / Stage 17)
+- **Live status:** at every launch the top overlay & console report which Frame Generation backend is active.
+- **`F1` → `FRAME GEN TYPE`:** `AUTO` (DLSS on RTX 40/50, FSR 3 on RTX 20/30), `DLSS`, or `FSR 3`.
+- **Official DLLs:** `Setup-VIctory.cmd` automatically downloads both NVIDIA DLSS (~70 MB) and AMD FidelityFX FSR 3 (~30 MB) directly from official repositories with signature & SHA-256 verification.
 
-**The easy way: nothing to build — 4 steps to play**
+---
 
-1. **Download the single ZIP archive** (`VIctory-Hydra-v2.0-Stage17.zip`) from the
-   [latest VIctory-Hydra release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest). Inside it you have everything ready to go:
-   - `victory.exe` — VIctory-Hydra v2.0 Thin-LTO engine
-   - `Setup-VIctory.cmd` — 1-click downloader for required runtime DLLs (D3D12 Agility SDK + NVIDIA DLSS + AMD FSR 3)
-   - `Play-VIctory.cmd` — tuned launcher with Waves 1–7, Stage 15 RAGE 9 patches, and `[EXP]` toggles
-   - `Warm-Shaders.cmd` — *(recommended once)* offline multi-thread shader & pipeline precompiler
-   - `Get-NVIDIA-DLSS.cmd`, `Get-AMD-FSR.cmd`, `Get-D3D12.cmd` — individual downloaders
-   - `README-INSTALL.txt` — quick offline install guide
-2. **Extract the ZIP contents** into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, right next to `game_scarlett_master.exe` (or into a subfolder — `Play-VIctory.cmd` auto-detects `game_scarlett_master.exe` in the current folder, `..\Game`, or `..\..\Game`).
-3. **Run `Setup-VIctory.cmd` once** to automatically fetch the official third-party DLLs directly from Microsoft, NVIDIA, and AMD (every file is verified against official signatures & SHA-256 checksums):
-   - **Microsoft D3D12 Agility SDK** (`D3D12\D3D12Core.dll`, ~22 MB) — required on Windows 10 for Shader Model 6.6 (`victory.exe get-d3d12`).
-   - **NVIDIA Streamline / DLSS** (~70 MB) — DLSS Super Resolution + RTX 40/50 DLSS Frame Generation (`victory.exe get-dlss`).
-   - **AMD FidelityFX FSR 3** (~30 MB) — live 2× Frame Generation on RTX 20/30/40/50 (`victory.exe get-fsr`).
-4. **Precompile & Play:**
-   - *(Recommended once per release / GPU driver update)* Run **`Warm-Shaders.cmd`** to precompile all `VICTORY_BVH_MISS=1` DXIL shaders and used PSO pipelines offline across all CPU threads (safe to `Ctrl+C` and resume anytime).
-   - Double-click **`Play-VIctory.cmd`** to launch the game (Windows SmartScreen may show "More info" → "Run anyway" because the binary is unsigned).
-   - Press **`F1`** in-game to open the **Hydra Live Settings Menu** (DLSS, live FSR 3 Frame Generation 1× ↔ 2×, Graphics Presets + `[ UNDO PRESET ]`, Mouse Sensitivity `0.2..3.0`, Invert Y). Press **`F3`** for the live stats panel.
+<a id="quick-start"></a>
+## ⚡ Quick Start: How to Install & Run (v2.0 / Stage 17)
 
 > [!TIP]
-> **Tuning `[EXP]` flags & storage:**
-> - All Wave 5–7 experimental optimizations (`VICTORY_EXP_SECTION_MB=16`, `VICTORY_EXP_TITLE_SUBMIT_MERGE=1`, `VICTORY_EXP_AMBIENT_CLEAN=1`, `VICTORY_EXP_DIGEST_AES=1`, `VICTORY_EXP_GPU_ONLY=1`) are clearly grouped at the bottom of `Play-VIctory.cmd`, log `[EXP]` status lines to `victory-console.log`, and can be toggled `0`/`1` independently.
-> - **SSD users:** if your game `.rpf` files are on an NVMe/SATA SSD instead of an HDD, you can optionally raise `VICTORY_DSTORAGE_WORKERS=2` in `Play-VIctory.cmd` (keep `1` on mechanical HDDs to avoid head-thrashing stalls).
-> - **RTX 40/50 users:** you can switch `FRAME GEN TYPE` to `DLSS` in the `F1` menu. **RTX 20/30 users:** keep `VICTORY_PORT_CONSTANTS=0` (PCIe bottleneck on Ampere) and use `FSR 3` Frame Generation in `F1`.
+> **Nothing to compile — 1 ZIP archive, 4 steps to play!**
+
+### 📦 Step 1 — Download & Extract the Single ZIP
+Download **`VIctory-Hydra-v2.0-Stage17.zip`** from the **[Latest Release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest)** and extract **all files** into your GTA 6 (`v1.0.2.1`) folder right next to `game_scarlett_master.exe`:
+
+| File inside ZIP | Purpose |
+| :--- | :--- |
+| **`victory.exe`** | VIctory-Hydra v2.0 Thin-LTO engine |
+| **`Setup-VIctory.cmd`** | **1-click installer** for official D3D12 Agility SDK + NVIDIA DLSS + AMD FSR 3 DLLs |
+| **`Warm-Shaders.cmd`** | *(Recommended once)* Offline multi-thread shader & pipeline precompiler |
+| **`Play-VIctory.cmd`** | Main tuned launcher (Waves 1–7 + Stage 15 RAGE 9 patches + `[EXP]` flags) |
+| **`Get-*.cmd`** | Individual standalone downloaders (`DLSS` / `FSR` / `D3D12`) |
+| **`README-INSTALL.txt`** | Quick offline install cheat-sheet |
+
+### 🛠 Step 2 — Run `Setup-VIctory.cmd` (Once)
+Double-click **`Setup-VIctory.cmd`** to fetch official third-party runtime DLLs (verified by signature & SHA-256):
+- **Microsoft D3D12 Agility SDK** (`D3D12\D3D12Core.dll`, ~22 MB) — required on Windows 10 for Shader Model 6.6.
+- **NVIDIA Streamline / DLSS** (~70 MB) — DLSS Super Resolution + RTX 40/50 FG.
+- **AMD FidelityFX FSR 3** (~30 MB) — live `2×` Frame Generation on RTX 20/30/40/50.
+
+### 🔥 Step 3 — Precompile Shaders (Recommended Once)
+Double-click **`Warm-Shaders.cmd`** to compile all `VICTORY_BVH_MISS=1` DXIL shaders and used PSO pipelines offline across all CPU threads.
+- Already compiled shaders are skipped automatically — you can press `Ctrl+C` anytime and resume later!
+
+### ▶ Step 4 — Launch & Tune In-Game
+Double-click **`Play-VIctory.cmd`** (if Windows SmartScreen appears, click *"More info" → "Run anyway"*).
+- Press **`F1`** in-game for the **Hydra Live Settings Menu** (DLSS, FSR 3 FG `1× ↔ 2×`, Graphics Presets + `[ UNDO PRESET ]`, Mouse Sensitivity).
+- Press **`F3`** in-game for the live performance stats overlay.
+
+> [!NOTE]
+> **Hardware Tips:**
+> - **SSD Users:** you can raise `VICTORY_DSTORAGE_WORKERS=2` in `Play-VIctory.cmd` (keep `1` on mechanical HDDs to prevent streaming stalls).
+> - **RTX 20 / 30 Users:** keep `VICTORY_PORT_CONSTANTS=0` (PCIe bottleneck on Ampere) and enable **FSR 3 Frame Generation** in `F1`.
+> - **RTX 40 / 50 Users:** switch `FRAME GEN TYPE` to **DLSS** in `F1`.
+
+---
+
+### ⚙ Additional Configuration Notes
 
 Prompts follow the F1 settings only, nothing is detected: Xbox button prompts
 by default, keyboard keys when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on.
