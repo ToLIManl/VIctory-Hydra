@@ -1,3 +1,23 @@
+<p align="center">
+  <img src="docs/banner.jpg" alt="VIctory-Hydra — Unified D3D12 Runtime, Shader Recompiler &amp; Engine Toolkit" width="100%">
+</p>
+
+<h1 align="center">VIctory-Hydra v2.0 (Stage 17)</h1>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
+  <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
+  <img src="https://img.shields.io/badge/Release-v2.0%20(Stage%2017)-ff2e7e?style=flat-square" alt="Stage 17">
+  <img src="https://img.shields.io/badge/Language-Rust%20(MSVC%20Thin--LTO)-orange?style=flat-square" alt="Rust">
+  <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
+</p>
+
+<p align="center">
+  <img src="docs/progress-en.svg" alt="VIctory-Hydra v2.0 Stage 17 Progress Tracker" width="100%">
+</p>
+
+---
+
 # 🚀 MAJOR UPDATE — VIctory-Hydra v2.0 (Stage 17)
 
 > [!IMPORTANT]
