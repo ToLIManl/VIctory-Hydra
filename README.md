@@ -13,6 +13,10 @@
 </p>
 
 <p align="center">
+  <b>Language:</b> <b>English</b> · <a href="README.ru.md">Русский (README.ru.md)</a>
+</p>
+
+<p align="center">
   <img src="docs/progress-en.svg" alt="VIctory-Hydra v2.0 Stage 17 Progress Tracker" width="100%">
 </p>
 
