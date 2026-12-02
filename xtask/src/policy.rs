@@ -10,13 +10,14 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The translator's one file is 570 KiB of source.)
-const MAX_FILE_SIZE: usize = 640 * 1024;
+// (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
+// 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
+// 688 KiB in four days.)
+const MAX_FILE_SIZE: usize = 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "cpp",
+    "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -30,28 +31,10 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[
-    (
-        "crates/victory-formats/src/bcpack-tables.bin",
-        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-    ),
-    (
-        "crates/victory-gpu/src/launch_code.rs",
-        "DXIL bytecode compiled from our own crates/victory-gpu/src/launch.hlsl via Windows SDK dxc (no game assets)",
-    ),
-    (
-        "docs/banner.jpg",
-        "original project README banner artwork (no game assets or copyrighted material)",
-    ),
-    (
-        "docs/progress-en.svg",
-        "original PortWatch-style progress bar SVG card for English README (pure vector XML, no game assets)",
-    ),
-    (
-        "docs/progress-ru.svg",
-        "original PortWatch-style progress bar SVG card for Russian README (pure vector XML, no game assets)",
-    ),
-];
+const EXCEPTIONS: &[(&str, &str)] = &[(
+    "crates/victory-formats/src/bcpack-tables.bin",
+    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+)];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
@@ -167,7 +150,9 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    // The launcher ships the root bindings.ini as its default key bindings.
+    let allowed = path == "bindings.ini"
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -255,10 +240,20 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+        assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
+    }
+
+    #[test]
+    fn accepts_only_the_root_bindings_template_with_content_checks() {
+        assert!(check("bindings.ini", b"MoveUp = W\n").is_empty());
+        assert!(!check("other/bindings.ini", b"MoveUp = W\n").is_empty());
+        assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
     }
 
     #[test]
     fn rejects_game_like_files() {
+        assert!(!check("bindings.ini", b"MZ\x90\0").is_empty());
+        assert!(!check("assets/bindings.ini", b"MoveUp = W\n").is_empty());
         assert!(!check("assets/tex.dds", b"DDS \x7c\0\0\0").is_empty());
         assert!(
             !check("notes.txt", b"MZ\x90\0").is_empty(),

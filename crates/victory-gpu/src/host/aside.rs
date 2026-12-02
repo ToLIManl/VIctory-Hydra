@@ -7,7 +7,8 @@
 //! What it finds are refreshes of host copies, which are steps of the list
 //! for its submission, and what it makes are descriptors, which the card
 //! reads when the list runs: both are there when the list is closed
-//! (`HostList::close` waits), and the refreshes stand at the place in the
+//! (`HostList::close` waits, or `Host::submit` with
+//! `VICTORY_COMING_AT_SUBMIT=1`), and the refreshes stand at the place in the
 //! list's steps where the pass was begun.
 
 use super::*;
@@ -18,14 +19,14 @@ pub(crate) type Refresh = (std::sync::Arc<crate::shadow::Shadow>, u64, u64);
 /// What is being found, until it is.
 pub(crate) struct Coming(Mutex<Option<Vec<Refresh>>>, std::sync::Condvar);
 
-/// Since the last frame line: microseconds lists waited at their close.
+/// Since the last frame line: microseconds lists waited at their close (or submission).
 pub(crate) static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Coming {
     /// What was found.
     pub(crate) fn wait(&self) -> Vec<Refresh> {
         let began = std::time::Instant::now();
-        let _waiting = crate::timeline::span("a list's close waits for the heap's views");
+        let _waiting = crate::timeline::span("a list waits for the heap's views");
         let mut found = self.0.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(found) = found.take() {
@@ -49,10 +50,16 @@ pub(crate) fn on() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// `work` begins on the thread for it, one after another; here and now if
-/// there is no such thread.
+struct Pool {
+    jobs: Mutex<std::collections::VecDeque<Job>>,
+    ready: std::sync::Condvar,
+}
+
+/// `work` begins on a small worker pool (`victory-aside-0..2`) so multiple
+/// lists can run their heap-buffer passes in parallel; runs inline if no
+/// worker threads could be spawned.
 pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std::sync::Arc<Coming> {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Job>>>> = OnceLock::new();
+    static POOL: OnceLock<Option<std::sync::Arc<Pool>>> = OnceLock::new();
     let coming = std::sync::Arc::new(Coming(Mutex::new(None), std::sync::Condvar::new()));
     let told = coming.clone();
     let job: Job = Box::new(move || {
@@ -61,27 +68,46 @@ pub(crate) fn begin(work: impl FnOnce() -> Vec<Refresh> + Send + 'static) -> std
         let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_default();
         told.found(found);
     });
-    let thread = THREAD.get_or_init(|| {
-        let (send, jobs) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("victory-aside".into())
-            .spawn(move || {
-                crate::cores::keep_on_fast_cores("victory-aside");
-                // (The submitting thread waits for its pass at the lists' close.)
-                let mut priority = crate::cores::Priority::new();
-                jobs.into_iter().for_each(|job| {
-                    priority.keep();
-                    job()
+    let pool = POOL.get_or_init(|| {
+        const WORKERS: usize = 3;
+        let pool = std::sync::Arc::new(Pool {
+            jobs: Mutex::new(std::collections::VecDeque::new()),
+            ready: std::sync::Condvar::new(),
+        });
+        let mut spawned = 0;
+        for i in 0..WORKERS {
+            let p = pool.clone();
+            if std::thread::Builder::new()
+                .name(format!("victory-aside-{i}"))
+                .spawn(move || {
+                    crate::cores::keep_on_fast_cores("victory-aside");
+                    // (The submitting thread waits for its pass at the lists' close.)
+                    let mut priority = crate::cores::Priority::new();
+                    loop {
+                        let next = {
+                            let mut q = p.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(j) = q.pop_front() {
+                                    break j;
+                                }
+                                q = p.ready.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        priority.keep();
+                        next();
+                    }
                 })
-            })
-            .ok()
-            .map(|_| Mutex::new(send))
-    });
-    match thread {
-        Some(send) => {
-            if let Err(job) = send.lock().unwrap_or_else(|e| e.into_inner()).send(job) {
-                (job.0)();
+                .is_ok()
+            {
+                spawned += 1;
             }
+        }
+        (spawned > 0).then_some(pool)
+    });
+    match pool {
+        Some(p) => {
+            p.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
+            p.ready.notify_one();
         }
         None => job(),
     }

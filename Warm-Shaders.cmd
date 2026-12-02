@@ -1,73 +1,118 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+title VIctory-Hydra v2.0 - Offline Shader & Pipeline Precompiler
 
-:: Offline shader & D3D12 pipeline pre-compiler (resume-safe via warm-done.txt).
-:: Run after updating your GPU driver or rebuilding the runtime to avoid in-game compile hitches.
+:: ============================================================================
+:: Offline Precompiler for VIctory-Hydra v2.0 (Stage 17 - Portheon-Hydra)
+:: - Compiles DXIL shaders + GPU PSO pipelines + D3D12 Pipeline Library
+:: - Automatically SKIPS anything already cached (safe to Ctrl+C & resume!)
+:: - Matches Play-VIctory.cmd compiler flags 1:1 so every shader hits cache
+:: ============================================================================
 
-if exist "%~dp0victory.user.cmd" call "%~dp0victory.user.cmd"
-set "VICTORY_ROOT=%~dp0"
-if defined VICTORY_CONFIG set "VICTORY_CONFIG=%VICTORY_CONFIG:"=%"
-if not defined VICTORY_CONFIG if exist "%~dp0victory.toml" set "VICTORY_CONFIG=%~dp0victory.toml"
-if defined VICTORY_CONFIG if not exist "%VICTORY_CONFIG%" (
-  echo ERROR: VICTORY_CONFIG points at "%VICTORY_CONFIG%", which does not exist. 1>&2
-  if "%~1"=="" pause
-  exit /b 2
-)
-if not defined VICTORY_CACHE_DIR (
-  for /f "usebackq delims=" %%C in (`powershell -NoProfile -Command "$q=[char]34; $sq=[char]39; $f=if($env:VICTORY_CONFIG){ $env:VICTORY_CONFIG } else { Join-Path $env:VICTORY_ROOT 'victory.toml' }; if(Test-Path -LiteralPath $f){ foreach($l in Get-Content -LiteralPath $f -Encoding UTF8){ if($l -match '^\s*cache_dir\s*=\s*(.+)$'){ $raw=$Matches[1].Trim(); if($raw.StartsWith($q)){ $v=''; for($i=1;$i -lt $raw.Length;$i++){ if($raw[$i] -eq '\' -and $i+1 -lt $raw.Length){ $v+=$raw[$i+1]; $i++; continue }; if($raw[$i] -eq $q){ break }; $v+=$raw[$i] } } elseif($raw.StartsWith($sq)){ $e=$raw.IndexOf($sq,1); if($e -ge 1){ $v=$raw.Substring(1,$e-1) } else { $v='' } } else { $v=($raw -replace '\s*#.*$','').Trim() }; if($v){ $v; break } } } }"`) do set "VICTORY_CACHE_DIR=%%C"
-)
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
-if not defined VICTORY_PIPELINE_WORKERS (
-  for /f "usebackq delims=" %%J in (`powershell -NoProfile -Command "$ram=[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB); $cores=[int]$env:NUMBER_OF_PROCESSORS; if($cores -lt 2){$cores=4}; $j=[math]::Max(2,[math]::Min(6,[math]::Floor($cores*2/3))); if($ram -gt 0 -and $ram -le 18){$j=[math]::Min($j,3)}; $j"`) do set "VICTORY_PIPELINE_WORKERS=%%J"
-)
-if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=4"
-:: Share the exact shader-translation & pipeline env defaults with Play-VIctory.cmd so cache keys always match.
-if exist "%~dp0scripts\shader-env.cmd" call "%~dp0scripts\shader-env.cmd"
-if not defined VICTORY_LOG set "VICTORY_LOG=warn"
+set "ROOT=%~dp0"
+if "%ROOT:~-1%"=="\" set "ROOT=%ROOT:~0,-1%"
 
-set "runner=%VICTORY_RUNNER%"
-if not defined runner (
-  for /f "usebackq delims=" %%R in (`powershell -NoProfile -Command "$c=@((Join-Path $env:VICTORY_ROOT 'target\release\victory.exe'),(Join-Path $env:VICTORY_ROOT 'victory.exe')) | Where-Object { Test-Path -LiteralPath $_ } | Sort-Object { (Get-Item -LiteralPath $_).LastWriteTimeUtc } -Descending | Select-Object -First 1; if($c){ $c }"`) do set "runner=%%R"
-)
-if not defined runner (
-  echo Build the runtime first: .\Setup-VIctory.cmd  ^(or: cargo build --release --locked -p victory^) 1>&2
-  if "%~1"=="" pause
-  exit /b 2
+set "RUNNER=%VICTORY_RUNNER%"
+if not defined RUNNER set "RUNNER=%ROOT%\victory.exe"
+if not exist "%RUNNER%" set "RUNNER=%ROOT%\target\release\victory.exe"
+if not exist "%RUNNER%" (
+    echo [ERROR] victory.exe not found in "%ROOT%".
+    pause
+    exit /b 1
 )
 
-for %%I in ("%runner%") do set "runner_dir=%%~dpI"
-if not exist "%runner_dir%D3D12\D3D12Core.dll" (
-  if exist "%~dp0D3D12\D3D12Core.dll" (
-    if not exist "%runner_dir%D3D12" mkdir "%runner_dir%D3D12" >nul 2>&1
-    copy /Y "%~dp0D3D12\D3D12Core.dll" "%runner_dir%D3D12\D3D12Core.dll" >nul
-  )
+if not defined VICTORY_GAME_DIR (
+    if exist "%ROOT%\game_scarlett_master.exe" (
+        set "VICTORY_GAME_DIR=%ROOT%"
+    ) else if exist "%ROOT%\..\Game\game_scarlett_master.exe" (
+        for %%I in ("%ROOT%\..\Game") do set "VICTORY_GAME_DIR=%%~fI"
+    ) else if exist "%ROOT%\..\..\Game\game_scarlett_master.exe" (
+        for %%I in ("%ROOT%\..\..\Game") do set "VICTORY_GAME_DIR=%%~fI"
+    ) else if exist "D:\down\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe" (
+        set "VICTORY_GAME_DIR=D:\down\GTA.6.Recomp-InsaneRamZes\Game"
+    )
 )
-if not exist "%runner_dir%D3D12\D3D12Core.dll" (
-  echo ERROR: Missing DirectX 12 Agility SDK 1.620.2 ^(x64^): "%runner_dir%D3D12\D3D12Core.dll" 1>&2
-  echo Run .\Get-Agility-SDK.cmd or .\Setup-VIctory.cmd to download it automatically. 1>&2
-  if "%~1"=="" pause
-  exit /b 2
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+    echo [ERROR] game_scarlett_master.exe not found!
+    echo         Put Warm-Shaders.cmd next to victory.exe and game_scarlett_master.exe,
+    echo         or set VICTORY_GAME_DIR to your game folder.
+    pause
+    exit /b 2
+)
+
+:: Exact same cache & shader-compiler flags as Play-VIctory.cmd
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
+if not defined VICTORY_STREAMLINE_DIR if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+    set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
+)
+if not defined VICTORY_FIDELITYFX_DIR if exist "%ROOT%\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" (
+    set "VICTORY_FIDELITYFX_DIR=%ROOT%\amd-sdk\FidelityFX\bin"
+)
+set "VICTORY_RT_SKIP_DEAD=1"
+set "VICTORY_RT_SKIP_GATHER_COPY=1"
+set "VICTORY_RT_RESOLVE=0"
+set "VICTORY_UNIFORM_LOADS=1"
+set "VICTORY_BVH_MISS=1"
+set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
+set "VICTORY_EARLY_DEPTH=1"
+set "VICTORY_PORT_CONSTANTS=0"
+set "VICTORY_PORT_CBV=0"
+set "VICTORY_BCPACK_CACHE=1"
+if not defined VICTORY_BCPACK_CACHE_DIR (
+    if exist "%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache" (
+        set "VICTORY_BCPACK_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache"
+    ) else (
+        set "VICTORY_BCPACK_CACHE_DIR=%VICTORY_CACHE_DIR%\bcpack-cache"
+    )
+)
+
+if not defined VICTORY_PRELOAD_JOBS (
+    if defined NUMBER_OF_PROCESSORS (
+        set "VICTORY_PRELOAD_JOBS=%NUMBER_OF_PROCESSORS%"
+    ) else (
+        set "VICTORY_PRELOAD_JOBS=8"
+    )
+)
+set "MODE_FLAG=--used"
+set "MODE_LABEL=FAST (--used: all shaders + used pipelines; pass --all for every pipeline)"
+for %%A in (%*) do (
+    if /i "%%~A"=="--all" (
+        set "MODE_FLAG="
+        set "MODE_LABEL=FULL (--all: all shaders + every known pipeline)"
+    )
+    if /i "%%~A"=="--help" set "MODE_FLAG="
+    if /i "%%~A"=="-h" set "MODE_FLAG="
 )
 
 echo ============================================================================
-echo VIctory-Hydra Offline Shader ^& Pipeline Pre-Compiler ^(Stage 15^)
-echo Cache dir : %VICTORY_CACHE_DIR%
-echo Shader opt: %VICTORY_SHADER_OPT% ^(LDS_ANALYZE=%VICTORY_LDS_ANALYZE%^)
-echo Jobs      : %VICTORY_PIPELINE_WORKERS% processes ^(resume-safe^)
+echo  VIctory-Hydra v2.0 - Offline Shader ^& Pipeline Precompiler
 echo ============================================================================
+echo  Game Dir   : %VICTORY_GAME_DIR%
+echo  ShaderCache: %VICTORY_CACHE_DIR%
+echo  Workers    : %VICTORY_PRELOAD_JOBS% threads
+echo  Mode       : %MODE_LABEL%
+echo  Resume     : Already compiled shaders/pipelines are SKIPPED automatically.
+echo               You can press Ctrl+C anytime and continue later!
+echo ============================================================================
+powershell -NoProfile -Command ^
+  "$c = Get-PSDrive C; $free = [math]::Round($c.Free/1GB, 2);" ^
+  "$sh = 0; if (Test-Path '%VICTORY_CACHE_DIR%\shaders') { $sh = (Get-ChildItem '%VICTORY_CACHE_DIR%\shaders' -Recurse -File -ErrorAction SilentlyContinue).Count };" ^
+  "Write-Host ('  Disk C: free = ' + $free + ' GB | Cached shaders = ' + $sh);" ^
+  "if ($free -lt 5) { Write-Host '  [WARN] Less than 5 GB free on C:! Full shader cache needs ~4-5 GB.' -ForegroundColor Yellow }"
+echo ============================================================================
+echo.
 
-if not exist "%VICTORY_CACHE_DIR%\pipelines\known-pipelines.bin" if not exist "%VICTORY_CACHE_DIR%\known-pipelines.bin" (
-  echo.
-  echo No recorded pipeline book found yet in "%VICTORY_CACHE_DIR%".
-  echo Play-VIctory.cmd now records pipelines automatically ^(VICTORY_PIPELINE_BOOK=1^).
-  echo Launch the game once via Play-VIctory.cmd, load into the world, exit,
-  echo and then run Warm-Shaders.cmd again to pre-compile all shaders offline.
-  echo.
-  if "%~1"=="" pause
-  exit /b 0
+cd /d "%ROOT%"
+"%RUNNER%" preload "%VICTORY_GAME_DIR%" --jobs %VICTORY_PRELOAD_JOBS% %MODE_FLAG% %*
+set "RC=%errorlevel%"
+
+echo.
+echo ============================================================================
+if "%RC%"=="0" (
+    echo  [DONE] Cache precompilation finished! Now launch Play-VIctory.cmd
+) else (
+    echo  [STOPPED] Exit code %RC% ^(all progress saved to cache - run again to resume^)
 )
-
-"%runner%" warm --used --jobs %VICTORY_PIPELINE_WORKERS% %*
-set "rc=%errorlevel%"
-if "%~1"=="" pause
-exit /b %rc%
+echo ============================================================================
+pause
+exit /b %RC%

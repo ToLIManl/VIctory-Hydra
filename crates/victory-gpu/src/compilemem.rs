@@ -6,14 +6,36 @@
 //!
 //! The driver compiles inside our process, on the pipeline workers' threads,
 //! and a large program takes gigabytes. With a dozen workers compiling
-//! together the NVIDIA compiler can hit `ptxas fatal: Memory allocation
-//! failure`, which ends the process and cannot be caught, so a compile starts
-//! only when the commit the PC can still promise, less what the compiles
-//! already running are expected to take, stays above the commit floor
-//! (`crate::memguard`, 4096 MB, the hard limit).
+//! together the NVIDIA compiler once found no memory and ended the process
+//! (`ptxas fatal: Memory allocation failure`). A compile in a driver library
+//! cannot be caught, so it must not *start* unless the memory is there: it
+//! starts only when the commit the PC can still promise, less what the
+//! compiles already running are expected to take, stays above the commit
+//! floor (`crate::memguard`, 4096 MB, the hard limit).
+//!
+//! The expected cost of a compile is learned. Each compile is measured by the
+//! process's private bytes (sampled four times a second while any compile
+//! runs, so the peak is seen, not the figure after the compiler has freed its
+//! scratch memory) from its start to its end, shared among the compiles that
+//! overlapped it. Until a few are measured the guess is 1 GB. The floor of
+//! free physical memory (1024 MB) is soft: under it compiles go one at a
+//! time and none is refused for that; at least one always runs, so loading
+//! progresses. The residency state is read the same way at one point: an
+//! allocation that just failed with out-of-memory
+//! ([`crate::residency::upload_refused`]) lets no second compile start for
+//! its half second.
+//!
+//! A compile that is not let start is put off, not refused for good: a
+//! pipeline worker waits for the ones running (up to 10 s), any other thread
+//! at most a second, then the pipeline is made again a second later
+//! (`pipeline::make`, `RETRY_AFTER_MS`), and is never recorded as refused.
 //!
 //! `VICTORY_COMPILE_MEMORY=0` leaves the admission out (compiles are still
 //! measured and logged).
+//!
+//! shortcut: the private bytes of the process are the process's, not the
+//! compile's: what a thread allocates for the title while a compile runs is
+//! counted in it. That errs towards a dearer compile, the safe side.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, Once, OnceLock};
@@ -75,13 +97,19 @@ impl Estimator {
     /// Bytes one compile is expected to take.
     pub(crate) fn expected(&self) -> u64 {
         if self.samples < TRUSTED_AFTER {
+            // Not trusted yet: the guess, or a bigger one already seen.
             return FIRST_GUESS.max(self.peak as u64).min(MOST);
         }
         ((self.mean * 1.5).max(self.peak * 0.5) as u64).clamp(LEAST, MOST)
     }
 }
 
-/// Whether one more compile may start.
+/// Whether one more compile may start. `running` compiles are in progress,
+/// each expected to take `expected` bytes that the system's free figures may
+/// not show yet: they are taken off before the floors are applied. With none
+/// running only the floors are asked, so a compile always goes ahead where
+/// the PC itself has room. `just_failed`: an allocation failed a moment ago
+/// (`residency::upload_refused`): while others run, wait.
 pub(crate) fn admit(figures: Option<Figures>, floors: Floors, running: usize, expected: u64, just_failed: bool) -> Verdict {
     let verdict = crate::memguard::decide((running as u64).saturating_mul(expected), figures, floors);
     if verdict == Verdict::Allow && just_failed && running > 0 { Verdict::Throttle } else { verdict }
@@ -105,14 +133,19 @@ struct State {
     started: u64,
     finished: u64,
     most_at_once: u64,
+    /// Compiles that had to wait to be let start, and for how long.
     waited: u64,
     waited_ms: u64,
+    /// Compiles put off after waiting (made again later by `pipeline::make`).
     deferred: u64,
+    /// The biggest compiles measured: (bytes, program name).
     biggest: Vec<(u64, String)>,
     started_since_line: u64,
 }
 
 impl State {
+    /// Admits a compile if the rule says so; the figures are the system's now.
+    /// Returns the verdict and, if admitted, the compile's id.
     fn try_start(
         &mut self,
         name: &str,
@@ -127,6 +160,8 @@ impl State {
         } else {
             Verdict::Allow
         };
+        // Short of free physical memory (a soft floor): compiles go one at a
+        // time, never refused for that alone.
         if verdict == Verdict::Throttle && self.running.is_empty() {
             verdict = Verdict::Allow;
         }
@@ -145,6 +180,7 @@ impl State {
         (verdict, id)
     }
 
+    /// A compile ended: what it took is measured and learned. Returns it.
     fn finish(&mut self, id: u64, private_now: u64) -> Option<u64> {
         let at = self.running.iter().position(|r| r.id == id)?;
         let r = self.running.swap_remove(at);
@@ -182,7 +218,8 @@ fn gate() -> &'static Gate {
     g
 }
 
-/// A compile that may run; dropping it measures it and lets a waiting one start.
+/// A compile that may run; dropping it (the compile is over, made or not)
+/// measures it and lets a waiting one start.
 pub(crate) struct Permit {
     id: u64,
 }
@@ -198,7 +235,8 @@ impl Drop for Permit {
 
 /// Asks to start a driver compile of the program `name` (its hash). `None`:
 /// not now, for the PC's memory (the maker is told through `crate::memguard`
-/// and makes the pipeline again later).
+/// and makes the pipeline again later). `Some`: go ahead, and hold the
+/// permit for the compile's length.
 pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
@@ -219,6 +257,15 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             }
             return Some(Permit { id });
         }
+        // Under the soft floor of free physical memory a compile waits for
+        // the ones running (there is one: with none it is let start) and is
+        // not put off, if on a pipeline worker. Over the commit floor, with
+        // none running there is nothing whose end would free memory: the PC
+        // is short of it for other reasons, and the compile is put off.
+        // A thread other than the pipeline workers (one the title may be
+        // waiting on) does not wait past its patience under the soft floor
+        // either: its compile is put off and made again later instead of
+        // holding that thread.
         let impatient = !worker && began.elapsed() >= patience;
         if (verdict.refuses() && (state.running.is_empty() || began.elapsed() >= patience)) || impatient {
             if waited {
@@ -231,6 +278,8 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
             return None;
         }
         waited = true;
+        // Woken when a compile ends; looked at again after a short while in
+        // any case (other programs on the PC come and go).
         state = g.changed.wait_timeout(state, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
@@ -253,6 +302,8 @@ pub(crate) fn process_memory() -> Process {
     if ok { Process { private: c.PrivateUsage as u64, working: c.WorkingSetSize as u64 } } else { Process::default() }
 }
 
+/// Looks at the process's memory while compiles run, and says in the log what
+/// the compiles take.
 fn sampler() {
     let mut last_line = Instant::now();
     loop {
@@ -367,15 +418,20 @@ mod tests {
     fn none_running_asks_only_the_floors() {
         assert_eq!(admit(figures(GB, 40 * GB), floors(), 0, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(GB - 1, 40 * GB), floors(), 0, GB, false), Verdict::Throttle);
+        // Commit is the hard limit.
         assert_eq!(admit(figures(40 * GB, 4 * GB - 1), floors(), 0, GB, false), Verdict::Commit);
     }
 
     #[test]
     fn the_cost_of_the_running_ones_is_taken_off_the_free_memory() {
+        // 8 GB free, floor 1: seven compiles of 1 GB may be running, not eight.
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 7, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 8, GB, false), Verdict::Throttle);
+        // Dearer compiles, fewer at once.
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 3, 3 * GB, false), Verdict::Throttle);
         assert_eq!(admit(figures(8 * GB, 40 * GB), floors(), 2, 3 * GB, false), Verdict::Allow);
+        // Commit is held to its floor the same way: 7 GB over a 4 GB floor
+        // leaves room for three of 1 GB, not four.
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 3, GB, false), Verdict::Allow);
         assert_eq!(admit(figures(30 * GB, 7 * GB), floors(), 4, GB, false), Verdict::Commit);
     }
@@ -389,15 +445,19 @@ mod tests {
 
     #[test]
     fn an_allocation_that_just_failed_lets_no_second_compile_start() {
+        // Plenty of room, but the system just said out of memory: one goes on
+        // alone, the next waits for it (a wait, not a refusal).
         let f = figures(20 * GB, 40 * GB);
         assert_eq!(admit(f, floors(), 0, GB, true), Verdict::Allow, "one always runs");
         let second = admit(f, floors(), 1, GB, true);
         assert_eq!(second, Verdict::Throttle);
         assert!(!second.refuses());
         assert_eq!(admit(f, floors(), 1, GB, false), Verdict::Allow);
+        // The state does the same: the first starts, the second is not let.
         let mut s = State::default();
         assert_eq!(s.try_start("a", f, floors(), 0, true, true).0, Verdict::Allow);
         assert_eq!(s.try_start("b", f, floors(), 0, true, true).0, Verdict::Throttle);
+        // Off: it makes no difference.
         assert_eq!(s.try_start("c", f, floors(), 0, false, true).0, Verdict::Allow);
     }
 
@@ -410,18 +470,24 @@ mod tests {
             started += 1;
             assert!(started < 100);
         }
-        assert_eq!(started, 8);
+        assert_eq!(started, 8, "the eighth sees seven running, 7 GB over the floor");
         assert_eq!(s.running.len(), 8);
+        // Short of free memory (half a GB, under the soft floor): one runs,
+        // and the next waits (Throttle), none is refused.
         let mut low = State::default();
         let short = figures(GB / 2, 40 * GB);
         assert_eq!(start(&mut low, "a", short, 0), Verdict::Allow);
         let second = start(&mut low, "b", short, 0);
         assert_eq!(second, Verdict::Throttle);
         assert!(!second.refuses());
+        // Out of commit it is refused.
         assert!(start(&mut State::default(), "c", figures(40 * GB, GB), 0).refuses());
+        // With nothing running and room over the floor, one goes ahead
+        // however dear the compiles are expected to be.
         let mut dear = State::default();
         dear.estimator.record(6 * GB);
         assert_eq!(start(&mut dear, "q", figures(3 * GB, 40 * GB), 0), Verdict::Allow);
+        // Off: everything goes ahead.
         let mut off = State::default();
         for _ in 0..20 {
             assert_eq!(off.try_start("p", figures(GB, GB), floors(), 0, false, false).0, Verdict::Allow);
@@ -436,11 +502,13 @@ mod tests {
         start(&mut s, "b", f, 10 * GB);
         s.sample(14 * GB);
         s.sample(12 * GB);
+        // `a` ended with the peak seen: 4 GB over the two that ran together.
         let id = s.running[0].id;
         assert_eq!(s.finish(id, 11 * GB), Some(2 * GB));
         assert_eq!(s.finish(id, 11 * GB), None, "once");
         assert_eq!(s.finished, 1);
         assert_eq!(s.biggest, vec![(2 * GB, "a".to_owned())]);
+        // Alone, it is its own.
         let mut alone = State::default();
         start(&mut alone, "c", f, GB);
         let id = alone.running[0].id;
@@ -460,9 +528,13 @@ mod tests {
         assert_eq!(sizes, vec![5, 4, 3]);
     }
 
+    /// A compile that is put off tells its maker (the thread's flag), and a
+    /// permit that is dropped leaves the gate free.
     #[test]
     fn begin_lets_one_compile_run_and_frees_the_gate_when_it_ends() {
         crate::memguard::take_deferred();
+        // With nothing running it goes ahead wherever the PC has room; where
+        // the PC has none it is put off, and says so.
         let permit = begin("a test");
         assert_eq!(permit.is_none(), crate::memguard::take_deferred());
         drop(permit);

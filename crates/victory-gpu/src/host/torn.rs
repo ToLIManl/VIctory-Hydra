@@ -47,6 +47,10 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync:
 pub(super) struct Suspects(HashSet<Piece>);
 
 impl Suspects {
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether a flight that may write `piece` fetches it, its compare
     /// having flagged it or not.
     pub(super) fn wanted(&self, piece: Piece, flagged: bool) -> bool {
@@ -109,9 +113,7 @@ impl Check {
             within.push(i);
         }
         // (The last flight's stands.)
-        // (A piece compared ahead of the sends was hashed before the lists
-        // ran: its hash is not what the flight ended with.)
-        for r in plans.flat_map(|plan| &plan.ranges).filter(|r| r.compared && !r.picked && !r.ahead) {
+        for r in plans.flat_map(|plan| &plan.ranges).filter(|r| r.compared && !r.picked) {
             for p in 0..r.span.pieces {
                 if let Some(&i) = index.get(&(r.shadow.id(), r.span.first + p))
                     && let Some(&d) = differs.get((r.at + p) as usize)

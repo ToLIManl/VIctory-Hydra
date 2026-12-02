@@ -115,40 +115,6 @@ pub(crate) fn signature(elements: &[SigElement], input: bool) -> Vec<u8> {
     out
 }
 
-/// (Neptune) Gives every element sharing a signature register the same
-/// interpolation mode so DXIL validation accepts 70 title shaders that pack
-/// a constant-mode float beside an integer, front face, or vertex-read input.
-pub(crate) fn one_mode_per_register(elements: &mut [SigElement], read: bool) {
-    let fixed = |e: &SigElement| e.comp != 9 || e.kind == 13 || (read && e.usage != 0);
-    let mut rows: Vec<u32> = elements.iter().filter_map(|e| e.row).collect();
-    rows.sort_unstable();
-    rows.dedup();
-    for row in rows {
-        let of = |e: &SigElement| e.row == Some(row) && e.interp != 0;
-        let mut modes: Vec<u8> = elements
-            .iter()
-            .filter(|e| of(e))
-            .map(|e| e.interp)
-            .collect();
-        modes.sort_unstable();
-        modes.dedup();
-        if modes.len() < 2 {
-            continue;
-        }
-        let mut given: Vec<u8> = elements
-            .iter()
-            .filter(|e| of(e) && fixed(e))
-            .map(|e| e.interp)
-            .collect();
-        given.sort_unstable();
-        given.dedup();
-        let [mode] = given[..] else { continue };
-        for e in elements.iter_mut().filter(|e| of(e) && !fixed(e)) {
-            e.interp = mode;
-        }
-    }
-}
-
 /// The most a mesh shader's outputs may take, in bytes (D3D12).
 pub(crate) const MESH_OUTPUT_LIMIT: u64 = 32 * 1024;
 
@@ -237,10 +203,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     info[31] = in_vectors as u8;
     info[32] = out_vectors as u8;
     if let Some((mesh, shared)) = p.mesh {
-        // MSInfo: group-shared bytes, view-dependent bytes, payload bytes,
-        // the vertex and primitive maximums.
         info[0..4].copy_from_slice(&shared.to_le_bytes());
-        info[8..12].copy_from_slice(&super::shader::mesh_payload_bytes().to_le_bytes());
         info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
         info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
         info[26] = vectors(p.prims) as u8;
@@ -267,16 +230,20 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
             );
         }
     }
-    // Arbitrary names occur once per element (repeats included); system values use "". Indices follow.
+    // Names of arbitrary semantics (system values use ""), then indices.
     let mut strings = vec![0u8];
     let mut indices: Vec<u32> = Vec::new();
     let mut elements = Vec::new();
     for e in p.inputs.iter().chain(p.outputs).chain(p.prims) {
         let name = if e.kind == 0 {
             let needle: Vec<u8> = e.name.bytes().chain([0]).collect();
-            let at = strings.len();
-            strings.extend(needle);
-            at
+            match find(&strings, &needle) {
+                Some(at) => at,
+                None => {
+                    strings.extend(&needle);
+                    strings.len() - needle.len()
+                }
+            }
         } else {
             0
         };
@@ -333,6 +300,10 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         }
     }
     out
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
 }
 
 /// The container: parts in order, hashed.
@@ -503,37 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn psv_keeps_repeated_arbitrary_semantic_names() {
-        let element = SigElement {
-            name: "TEXCOORD".into(),
-            index: 0,
-            kind: 0,
-            comp: 9,
-            interp: 2,
-            row: Some(0),
-            col: 0,
-            cols: 4,
-            usage: 15,
-            half: false,
-        };
-        let element2 = element.clone();
-        let psv = psv(&Psv {
-            stage: 1,
-            flag: false,
-            inputs: std::slice::from_ref(&element2),
-            outputs: &[element],
-            prims: &[],
-            mesh: None,
-            geometry: None,
-            bindings: &[],
-            threads: [0; 3],
-            wave_size: None,
-        });
-        let strings = u32::from_le_bytes(psv[56..60].try_into().unwrap()) as usize;
-        assert_eq!(&psv[60..60 + strings], b"\0TEXCOORD\0TEXCOORD\0\0");
-    }
-
-    #[test]
     fn md5_core_matches_the_standard() {
         // Standard MD5 of "abc" with standard padding, through md5_block.
         let mut block = b"abc".to_vec();
@@ -548,31 +488,5 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
-    }
-
-    #[test]
-    fn mesh_psv_declares_payload_bytes_matching_shader() {
-        let psv = psv(&Psv {
-            stage: 13,
-            flag: false,
-            inputs: &[],
-            outputs: &[],
-            prims: &[],
-            mesh: Some((
-                super::super::shader::Mesh {
-                    max_vertices: 64,
-                    max_primitives: 126,
-                    topology: 2,
-                },
-                1024,
-            )),
-            geometry: None,
-            bindings: &[],
-            threads: [64, 1, 1],
-            wave_size: None,
-        });
-        // PSV0 header: 4-byte info size (48), then 48-byte PSVRuntimeInfo2; MSInfo PayloadSizeInBytes is info[8..12].
-        let payload = u32::from_le_bytes(psv[12..16].try_into().unwrap());
-        assert_eq!(payload, super::super::shader::mesh_payload_bytes());
     }
 }

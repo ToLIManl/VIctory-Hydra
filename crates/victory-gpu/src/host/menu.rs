@@ -32,8 +32,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowInfo,
-    GetWindowThreadProcessId, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW, WH_MOUSE_LL, WINDOWINFO,
-    WM_MOUSEWHEEL,
+    GetWindowThreadProcessId, HTCLIENT, MSG, MSLLHOOKSTRUCT, PostMessageW, SetWindowsHookExW,
+    WH_MOUSE_LL, WINDOWINFO, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETCURSOR,
 };
 
 use super::font::{Canvas, bytes_per_pixel};
@@ -124,12 +124,53 @@ const ITEMS: &[Item] = &[
         var: "VICTORY_MOUSE_SENS",
         label: "MOUSE SENSITIVITY",
         values: &[
-            ("0.5", "0.5"), ("0.75", "0.75"), ("1.0", "1.0 (DEFAULT)"), ("1.25", "1.25"),
+            ("0.2", "0.2"), ("0.3", "0.3"), ("0.4", "0.4"), ("0.5", "0.5"),
+            ("0.75", "0.75"), ("1.0", "1.0 (DEFAULT)"), ("1.25", "1.25"),
             ("1.5", "1.5"), ("2.0", "2.0"), ("2.5", "2.5"), ("3.0", "3.0"),
         ],
         live: true,
     },
     Item { var: "VICTORY_MOUSE_INVERT_Y", label: "MOUSE INVERT Y", values: OFF_ON, live: true },
+    Item {
+        var: "VICTORY_MENU_FPS",
+        label: "FRAME RATE CAP",
+        values: &[("30", "30 FPS"), ("60", "60 FPS"), ("120", "120 FPS"), ("0", "NONE (UNLIMITED)")],
+        live: true,
+    },
+    Item {
+        var: "VICTORY_REFLEX",
+        label: "NVIDIA REFLEX",
+        values: &[("off", "OFF"), ("on", "ON (LOW LATENCY)"), ("boost", "ON + BOOST")],
+        live: true,
+    },
+    Item {
+        var: "VICTORY_DLSS_PRESET",
+        label: "DLSS MODEL PRESET",
+        values: &[
+            ("", "DEFAULT"), ("auto", "AUTO"), ("e", "E (DLSS 3 CNN)"), ("k", "K (DLSS 4)"),
+            ("j", "J (DLSS 4)"), ("m", "M"), ("l", "L"),
+        ],
+        live: true,
+    },
+    Item {
+        var: "VICTORY_MENU_FRAMEGEN",
+        label: "FRAME GENERATION",
+        values: &[
+            ("0", "OFF (1X)"),
+            ("2", "2X"),
+            ("3", "3X"),
+            ("4", "4X"),
+            ("5", "5X"),
+            ("6", "6X"),
+        ],
+        live: true,
+    },
+    Item {
+        var: "VICTORY_VRS",
+        label: "VARIABLE RATE SHADING",
+        values: &[("0", "OFF"), ("soft", "SOFT (TIER2)"), ("1x2", "1X2"), ("2x2", "2X2")],
+        live: true,
+    },
     Item {
         var: "VICTORY_AMBIENT",
         label: "AMBIENT LIGHT",
@@ -163,86 +204,12 @@ const ITEMS: &[Item] = &[
         values: &[("0", "OFF"), ("1.0", "1.0X"), ("1.5", "1.5X"), ("2.0", "2.0X")],
         live: true,
     },
-    Item {
-        var: "VICTORY_AMBIENT_REFLECT",
-        label: "GLOSSY REFLECT CAP",
-        values: &[("0", "OFF (WITH SPECULAR)"), ("0.5", "0.5 CAP"), ("1.0", "1.0 CAP")],
-        live: true,
-    },
-    Item {
-        var: "VICTORY_MENU_FRAMEGEN",
-        label: "FRAME GENERATION",
-        values: &[("0", "OFF (1X)"), ("2", "2X"), ("3", "3X (RTX 40+)"), ("4", "4X (RTX 40+)")],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_DLSS_PRESET",
-        label: "DLSS MODEL PRESET",
-        values: &[
-            ("", "DEFAULT"), ("e", "E (DLSS 3 CNN)"), ("k", "K (DLSS 4)"),
-            ("j", "J (DLSS 4)"), ("m", "M"), ("l", "L"),
-        ],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_REFLEX",
-        label: "NVIDIA REFLEX",
-        values: &[("off", "OFF"), ("on", "ON (LOW LATENCY)"), ("boost", "ON + BOOST")],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_MENU_FPS",
-        label: "FRAME RATE CAP",
-        values: &[("30", "30 FPS"), ("60", "60 FPS"), ("120", "120 FPS"), ("0", "NONE (UNLIMITED)")],
-        live: true,
-    },
+    Item { var: "VICTORY_AMBIENT_CHROMA_SCRUB", label: "AMBIENT CHROMA SCRUB", values: OFF_ON, live: true },
     Item { var: "VICTORY_FPS_LINE", label: "FPS/FG AT TOP-LEFT", values: ON_OFF, live: true },
     Item { var: "VICTORY_PANEL", label: "STATS PANEL (F3)", values: OFF_ON, live: true },
     Item { var: "VICTORY_WC_NO_BACK", label: "SKIP WC COPY-BACKS", values: ON_OFF, live: true },
-    Item { var: "VICTORY_ROOT_BIND_CACHE", label: "ROOT BIND CACHE", values: ON_OFF, live: true },
     Item { var: "VICTORY_TEXTURE_NO_WAIT", label: "TEXTURE NO WAIT", values: ON_OFF, live: true },
     Item { var: "VICTORY_GPU_DETILE", label: "GPU TEXTURE DETILE", values: OFF_ON, live: true },
-    Item { var: "VICTORY_PIX", label: "PIX/NSIGHT MARKERS", values: OFF_ON, live: true },
-    Item { var: "VICTORY_PROF", label: "PASS/SHADER PROFILER", values: OFF_ON, live: true },
-    Item {
-        var: "VICTORY_VRS",
-        label: "VARIABLE RATE SHADING",
-        values: &[("0", "OFF"), ("soft", "SOFT (TIER2)"), ("1x2", "1X2"), ("2x2", "2X2")],
-        live: true,
-    },
-    Item {
-        var: "VICTORY_LOW_SHADOWS",
-        label: "RAGE9 SHADOW MAPS",
-        values: &[("0", "STOCK (CONSOLE)"), ("1536", "OPT 1536PX"), ("1", "LOW 1280PX"), ("2", "ULTRA-LOW 1024PX")],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_LOW_VOLUMETRIC",
-        label: "RAGE9 VOLUMETRIC MAP",
-        values: &[("0", "STOCK (256PX/8M)"), ("1", "LOW (128PX/7M)")],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_LOD_SCALE",
-        label: "RAGE9 WORLD LOD SCALE",
-        values: &[
-            ("0", "STOCK (0.50 / 525M)"), ("0.35", "OPT (0.35 / 382M)"),
-            ("0.25", "LOW (0.25 / 287M)"), ("0.15", "PERF (0.15 / 192M)"),
-        ],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_SMALL_CULL",
-        label: "RAGE9 SMALL-OBJ CULL",
-        values: &[("0", "STOCK (1.0)"), ("2.0", "OPT (2.0)"), ("3.0", "PERF (3.0)"), ("4.5", "MAX (4.5)")],
-        live: false,
-    },
-    Item {
-        var: "VICTORY_VEHICLE_LOD_BIAS",
-        label: "RAGE9 VEHICLE LOD BIAS",
-        values: &[("0", "STOCK (0.0)"), ("0.5", "OPT (+0.5)"), ("1.0", "PERF (+1.0)")],
-        live: false,
-    },
     Item {
         var: "VICTORY_MENU_DLSS",
         label: "DLSS SUPER RES",
@@ -255,37 +222,67 @@ const ITEMS: &[Item] = &[
     Item {
         var: "VICTORY_MENU_FG_TYPE",
         label: "FRAME GEN ENGINE",
-        values: &[("auto", "AUTO"), ("fsr", "AMD FSR 3 (RTX 20/30)"), ("dlss", "NVIDIA DLSS (RTX 40+)")],
+        values: &[("auto", "AUTO"), ("fsr", "AMD FSR 3 (2X)"), ("dlss", "NVIDIA DLSS (2X-6X)")],
         live: false,
     },
     Item {
         var: "VICTORY_MENU_OUTPUT",
         label: "OUTPUT RESOLUTION",
         values: &[
-            ("1280x720", "1280X720 (FAST)"), ("1600x900", "1600X900"),
-            ("1920x1080", "1920X1080 (FHD)"), ("2560x1440", "2560X1440 (QHD)"),
+            ("1280x720", "1280X720 (FAST)"), ("1920x1080", "1920X1080 (FHD)"),
+            ("2560x1440", "2560X1440 (QHD)"), ("3840x2160", "3840X2160 (4K)"),
         ],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_LOW_SHADOWS",
+        label: "RAGE9 SHADOW MAPS",
+        values: &[
+            ("0", "STOCK (CONSOLE)"), ("2048", "CRISP 2048PX"), ("1536", "OPT 1536PX"),
+            ("1", "LOW 1280PX"), ("2", "ULTRA-LOW 1024PX"),
+        ],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_LOW_VOLUMETRIC",
+        label: "RAGE9 VOLUMETRIC MAP",
+        values: &[("0", "STOCK (256PX/8M)"), ("1", "LOW (128PX/7M)")],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_LOD_SCALE",
+        label: "RAGE9 WORLD LOD SCALE",
+        values: &[
+            ("0", "STOCK (0.50 / 525M)"), ("0.75", "CRISP (0.75)"), ("0.35", "OPT (0.35 / 382M)"),
+            ("0.25", "LOW (0.25 / 287M)"), ("0.15", "PERF (0.15 / 192M)"),
+        ],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_SMALL_CULL",
+        label: "RAGE9 SMALL-OBJ CULL",
+        values: &[("0", "STOCK (1.0)"), ("1.5", "CRISP (1.5)"), ("2.0", "OPT (2.0)"), ("3.0", "PERF (3.0)"), ("4.5", "MAX (4.5)")],
+        live: false,
+    },
+    Item {
+        var: "VICTORY_VEHICLE_LOD_BIAS",
+        label: "RAGE9 VEHICLE LOD BIAS",
+        values: &[("0", "STOCK (0.0)"), ("0.5", "OPT (+0.5)"), ("1.0", "PERF (+1.0)")],
         live: false,
     },
     Item {
         var: "VICTORY_WATER_LIGHT",
         label: "WATER LIGHT",
         values: &[("0", "OFF (FAST)"), ("1", "ON (WAVE32 FIXED)")],
-        live: true,
-    },
-    Item {
-        var: "VICTORY_HAIR",
-        label: "HAIR STRANDS",
-        values: &[("1", "ON (DEFAULT)"), ("0", "OFF (FAST)")],
-        live: true,
+        live: false,
     },
     Item {
         var: "VICTORY_LEAVE_OUT",
         label: "HEAT HAZE / DEFRAG",
         values: &[("02384a60fda6f2d0,731a39171b568298", "SKIP (FAST)"), ("", "RUN ALL (SLOWER)")],
-        live: true,
+        live: false,
     },
-    Item { var: "VICTORY_SKIP_RT_TRACE", label: "SKIP DEAD RT TRACE", values: ON_OFF, live: true },
+    Item { var: "VICTORY_RT_SKIP_DEAD", label: "SKIP DEAD RT PASSES", values: ON_OFF, live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_OFF, live: false },
 ];
 
@@ -329,11 +326,71 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Controller capture hook kept for `victory-hle::gameinput` compatibility.
+pub fn settings_pad_capture() -> (bool, bool) {
+    (crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed), false)
+}
+
+/// Controller key hook kept for `victory-hle::gameinput` compatibility.
+pub fn settings_pad_key(_key: Option<u16>) {}
+
+/// Warmup notice hooks kept for `host/panel.rs` compatibility.
+pub(super) fn warmup_seconds() -> Option<u64> {
+    None
+}
+
+pub(super) fn warmup_notice(_seconds: u64) -> Vec<String> {
+    Vec::new()
+}
+
 fn live(item: &Item) -> bool {
-    item.live
-        || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+    matches!(
+        item.var,
+        "VICTORY_KBM_GTA"
+            | "VICTORY_MOUSE_AUTOLOCK"
+            | "VICTORY_MOUSE_SENS"
+            | "VICTORY_MOUSE_INVERT_Y"
+            | "VICTORY_MENU_FPS"
+            | "VICTORY_VRS"
+            | "VICTORY_AMBIENT"
+            | "VICTORY_AMBIENT_SPECULAR"
+            | "VICTORY_AMBIENT_SPECULAR_ALPHA"
+            | "VICTORY_AMBIENT_ONCE"
+            | "VICTORY_AMBIENT_AIR"
+            | "VICTORY_AMBIENT_CHROMA_SCRUB"
+            | "VICTORY_FPS_LINE"
+            | "VICTORY_PANEL"
+            | "VICTORY_WC_NO_BACK"
+            | "VICTORY_TEXTURE_NO_WAIT"
+            | "VICTORY_GPU_DETILE"
+    ) || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+        || (item.var == "VICTORY_MENU_DLSS" && crate::streamline::dlss_live())
         || (item.var == "VICTORY_DLSS_PRESET" && crate::streamline::dlss_live())
         || (item.var == "VICTORY_REFLEX" && crate::streamline::reflex_live())
+}
+
+/// Immediately wakes the game window's `WM_SETCURSOR` handler when the F1 menu opens or closes
+/// so the Win32 mouse cursor appears/hides and capture releases without waiting for mouse motion.
+fn refresh_cursor() {
+    if cfg!(test) {
+        return;
+    }
+    // SAFETY: plain window handle and PID query; `PostMessageW` is asynchronous and thread-safe.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.is_null() {
+            let mut process = 0;
+            GetWindowThreadProcessId(hwnd, &mut process);
+            if process == std::process::id() {
+                let _ = PostMessageW(
+                    hwnd,
+                    WM_SETCURSOR,
+                    hwnd as usize,
+                    (HTCLIENT as isize) | ((WM_MOUSEMOVE as isize) << 16),
+                );
+            }
+        }
+    }
 }
 
 fn fps_line_on() -> &'static AtomicBool {
@@ -635,14 +692,89 @@ impl R {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Graphics,
+    Presets,
     Controls,
 }
 
-const TABS: [(Tab, &str); 2] = [(Tab::Graphics, "GRAPHICS & PERFORMANCE"), (Tab::Controls, "CONTROLS / GTA 5 KBM")];
+const TABS: [(Tab, &str); 3] = [
+    (Tab::Graphics, "GRAPHICS & PERFORMANCE"),
+    (Tab::Presets, "GRAPHICS PRESETS"),
+    (Tab::Controls, "CONTROLS / GTA 5 KBM"),
+];
+
+struct GraphicsPreset {
+    name: &'static str,
+    summary: &'static str,
+    settings: &'static [(&'static str, &'static str)],
+}
+
+const PRESETS: &[GraphicsPreset] = &[
+    GraphicsPreset {
+        name: "LOW (MAX FPS)",
+        summary: "LOD 0.25 | SHADOWS 1024 | VOL LOW | CULL 3.0 | VRS 1X2 | WATER OFF",
+        settings: &[
+            ("VICTORY_LOD_SCALE", "0.25"),
+            ("VICTORY_LOW_SHADOWS", "2"),
+            ("VICTORY_LOW_VOLUMETRIC", "1"),
+            ("VICTORY_SMALL_CULL", "3.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "1.0"),
+            ("VICTORY_VRS", "1x2"),
+            ("VICTORY_WATER_LIGHT", "0"),
+            ("VICTORY_AMBIENT", "0.8"),
+            ("VICTORY_AMBIENT_SPECULAR", "0"),
+        ],
+    },
+    GraphicsPreset {
+        name: "MEDIUM (BALANCED)",
+        summary: "LOD 0.35 | SHADOWS 1280 | VOL LOW | CULL 2.0 | VRS SOFT | WATER OFF",
+        settings: &[
+            ("VICTORY_LOD_SCALE", "0.35"),
+            ("VICTORY_LOW_SHADOWS", "1"),
+            ("VICTORY_LOW_VOLUMETRIC", "1"),
+            ("VICTORY_SMALL_CULL", "2.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
+            ("VICTORY_VRS", "soft"),
+            ("VICTORY_WATER_LIGHT", "0"),
+            ("VICTORY_AMBIENT", "0.8"),
+            ("VICTORY_AMBIENT_SPECULAR", "0.6"),
+        ],
+    },
+    GraphicsPreset {
+        name: "HIGH (CONSOLE CRISP)",
+        summary: "LOD 0.50 STOCK | SHADOWS 1536 | VOL LOW | CULL 2.0 | VRS SOFT | SPEC 1.0",
+        settings: &[
+            ("VICTORY_LOD_SCALE", "0"),
+            ("VICTORY_LOW_SHADOWS", "1536"),
+            ("VICTORY_LOW_VOLUMETRIC", "1"),
+            ("VICTORY_SMALL_CULL", "2.0"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
+            ("VICTORY_VRS", "soft"),
+            ("VICTORY_WATER_LIGHT", "0"),
+            ("VICTORY_AMBIENT", "0.8"),
+            ("VICTORY_AMBIENT_SPECULAR", "1"),
+        ],
+    },
+    GraphicsPreset {
+        name: "ULTRA (MAX QUALITY)",
+        summary: "LOD 0.75 (762M) | SHADOWS 2048 | VOL STOCK | VRS OFF | WATER ON",
+        settings: &[
+            ("VICTORY_LOD_SCALE", "0.75"),
+            ("VICTORY_LOW_SHADOWS", "2048"),
+            ("VICTORY_LOW_VOLUMETRIC", "0"),
+            ("VICTORY_SMALL_CULL", "1.5"),
+            ("VICTORY_VEHICLE_LOD_BIAS", "0"),
+            ("VICTORY_VRS", "0"),
+            ("VICTORY_WATER_LIGHT", "1"),
+            ("VICTORY_AMBIENT", "1.0"),
+            ("VICTORY_AMBIENT_SPECULAR", "1"),
+        ],
+    },
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Foot {
     Default,
+    UndoPreset,
     ResetKeys,
     Apply,
     Restart,
@@ -651,6 +783,7 @@ enum Foot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
     Item(usize),
+    Preset(usize),
     Action(usize),
 }
 
@@ -662,6 +795,7 @@ fn rows(tab: Tab) -> Vec<Row> {
         .map(|(i, _)| Row::Item(i));
     match tab {
         Tab::Graphics => items.collect(),
+        Tab::Presets => (0..PRESETS.len()).map(Row::Preset).collect(),
         Tab::Controls => items.chain((0..Action::COUNT).map(Row::Action)).collect(),
     }
 }
@@ -677,8 +811,12 @@ enum Target {
     Plus(usize),
     /// An item and the value index under the cursor.
     Track(usize, usize),
+    /// A graphics preset row on the Presets tab.
+    Preset(usize),
     /// An action index and binding slot.
     Pill(usize, usize),
+    /// Conditional compact DLSS Unlocker checkbox next to FRAME GEN ENGINE on RTX 20/30.
+    UnlockerCheck,
     Up,
     Down,
     Thumb,
@@ -732,6 +870,11 @@ fn foot_buttons(tab: Tab) -> Vec<(Foot, &'static str, R)> {
     let labels: &[(Foot, &str)] = match tab {
         Tab::Graphics => &[
             (Foot::Default, "[ * DEFAULT FOR YOUR PC ]"),
+            (Foot::Apply, "[ APPLY ]"),
+            (Foot::Restart, "[ APPLY & RESTART ]"),
+        ],
+        Tab::Presets => &[
+            (Foot::UndoPreset, "[ UNDO PRESET ]"),
             (Foot::Apply, "[ APPLY ]"),
             (Foot::Restart, "[ APPLY & RESTART ]"),
         ],
@@ -869,7 +1012,6 @@ impl HwProfile {
                 put(&mut r, "VICTORY_LOD_SCALE", "0.25");
                 put(&mut r, "VICTORY_SMALL_CULL", "3.0");
                 put(&mut r, "VICTORY_VEHICLE_LOD_BIAS", "1.0");
-                put(&mut r, "VICTORY_HAIR", "0");
                 put(&mut r, "VICTORY_VRS", "soft");
             }
             Tier::Mid => {
@@ -881,7 +1023,6 @@ impl HwProfile {
                 put(&mut r, "VICTORY_VEHICLE_LOD_BIAS", "0.5");
                 put(&mut r, "VICTORY_VRS", "soft");
                 put(&mut r, "VICTORY_AMBIENT", "0.8");
-                put(&mut r, "VICTORY_AMBIENT_REFLECT", "1.0");
                 put(&mut r, "VICTORY_GPU_DETILE", "1");
             }
             Tier::High => {
@@ -911,7 +1052,6 @@ impl HwProfile {
                 put(&mut r, "VICTORY_REFLEX", "boost");
                 put(&mut r, "VICTORY_VRS", "soft");
                 put(&mut r, "VICTORY_AMBIENT", "0.8");
-                put(&mut r, "VICTORY_AMBIENT_REFLECT", "1.0");
                 put(&mut r, "VICTORY_GPU_DETILE", "1");
             }
             (Vendor::Nvidia, None) => {
@@ -1174,6 +1314,10 @@ fn line_canvas(text: &str) -> Canvas {
 pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
+    /// Snapshot of `values` saved right before applying a Graphics Preset so `[ UNDO PRESET ]` restores them.
+    preset_backup: Option<Vec<String>>,
+    unlocker: bool,
+    unlocker_started: bool,
     tab: Tab,
     /// The selected row of the tab.
     at: usize,
@@ -1212,9 +1356,13 @@ impl Menu {
 
     fn blank() -> Menu {
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let unlocker = get("VICTORY_DLSS_UNLOCKER").trim() == "1";
         Menu {
             started: values.clone(),
             values,
+            preset_backup: None,
+            unlocker,
+            unlocker_started: unlocker,
             tab: Tab::Graphics,
             at: 0,
             top: 0,
@@ -1251,8 +1399,48 @@ impl Menu {
         self.rec.iter().find(|(v, _)| *v == var).map(|(_, val)| *val)
     }
 
+    fn is_rtx_20_30(&self) -> bool {
+        if let Some(hw) = self.hw {
+            let g = hw.name.to_ascii_uppercase();
+            if g.contains("RTX 20") || g.contains("RTX 30") {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The compact DLSS Unlocker checkbox is hidden by default and appears right
+    /// beside FRAME GEN ENGINE only when NVIDIA DLSS is selected on RTX 20/30 GPUs.
+    fn show_unlocker_check(&self) -> bool {
+        let Some(fg_i) = ITEMS.iter().position(|it| it.var == "VICTORY_MENU_FG_TYPE") else {
+            return false;
+        };
+        if !self.values[fg_i].eq_ignore_ascii_case("dlss") {
+            return false;
+        }
+        self.is_rtx_20_30() || self.unlocker
+    }
+
+    fn toggle_unlocker(&mut self) {
+        self.unlocker = !self.unlocker;
+        let val = if self.unlocker { "1" } else { "0" };
+        if !cfg!(test) {
+            // SAFETY: single-key env update for F1 menu state.
+            unsafe {
+                std::env::set_var("VICTORY_DLSS_UNLOCKER", val);
+            }
+        }
+        self.note = if self.unlocker {
+            "DLSS UNLOCKER ON - CLICK APPLY & RESTART".to_owned()
+        } else {
+            "DLSS UNLOCKER OFF - CLICK APPLY & RESTART".to_owned()
+        };
+        self.changed = true;
+    }
+
     fn close_menu(&mut self) {
         crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        refresh_cursor();
         self.drag = Drag::None;
         self.capture = None;
         self.note.clear();
@@ -1312,15 +1500,6 @@ impl Menu {
             return;
         }
         let var = ITEMS[i].var;
-        let effective = if var == "VICTORY_REFLEX" {
-            let eff = crate::streamline::set_reflex_live(&self.values[i]);
-            if self.values[i] != eff {
-                self.values[i] = eff.to_owned();
-            }
-            Some(eff)
-        } else {
-            None
-        };
         let value = &self.values[i];
         // SAFETY: live variables are read on demand; Windows locks its env block.
         unsafe {
@@ -1330,9 +1509,7 @@ impl Menu {
                 std::env::set_var(var, value);
             }
         }
-        if effective.is_none() {
-            let _ = apply_live_var(var, value);
-        }
+        let _ = apply_live_var(var, value);
     }
 
     fn apply_recommended(&mut self) {
@@ -1344,6 +1521,50 @@ impl Menu {
             }
         }
         self.note = "APPLIED RECOMMENDED PROFILE FOR YOUR PC - CLICK APPLY TO SAVE".to_owned();
+    }
+
+    fn apply_preset(&mut self, p: usize) {
+        let Some(preset) = PRESETS.get(p) else { return };
+        if self.preset_backup.is_none() {
+            self.preset_backup = Some(self.values.clone());
+        }
+        for &(var, value) in preset.settings {
+            if let Some(i) = ITEMS.iter().position(|it| it.var == var)
+                && let Some(idx) = index_of(&ITEMS[i], value)
+            {
+                self.set_index(i, idx);
+            }
+        }
+        self.note = format!("APPLIED {} - CLICK [ UNDO PRESET ] TO REVERT OR [ APPLY ] TO SAVE", preset.name);
+        self.changed = true;
+    }
+
+    fn undo_preset(&mut self) {
+        let Some(prev) = self.preset_backup.take() else {
+            self.note = "NOTHING TO UNDO (NO PRESET APPLIED YET)".to_owned();
+            self.changed = true;
+            return;
+        };
+        for (i, val) in prev.into_iter().enumerate() {
+            if i < self.values.len() && self.values[i] != val {
+                self.values[i] = val;
+                if live(&ITEMS[i]) {
+                    self.apply_live(i);
+                }
+            }
+        }
+        self.note = "RESTORED PREVIOUS SETTINGS (BEFORE PRESET)".to_owned();
+        self.changed = true;
+    }
+
+    fn preset_matches(&self, p: usize) -> bool {
+        let Some(preset) = PRESETS.get(p) else { return false };
+        preset.settings.iter().all(|&(var, value)| {
+            ITEMS
+                .iter()
+                .position(|it| it.var == var)
+                .is_some_and(|i| self.values[i].eq_ignore_ascii_case(value))
+        })
     }
 
     // -- files
@@ -1405,6 +1626,13 @@ impl Menu {
                 kept.push((item.var.to_owned(), self.values[i].clone()));
             }
         }
+        if self.unlocker != self.unlocker_started {
+            kept.retain(|(k, _)| k != "VICTORY_DLSS_UNLOCKER");
+            kept.push((
+                "VICTORY_DLSS_UNLOCKER".to_owned(),
+                if self.unlocker { "1" } else { "0" }.to_owned(),
+            ));
+        }
         let mut text = String::from(
             "# Saved by the VIctory-Hydra F1 menu; loaded automatically at startup.\r\n",
         );
@@ -1419,6 +1647,7 @@ impl Menu {
             Ok(()) => {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
+                self.unlocker_started = self.unlocker;
                 self.note = "SAVED TO VICTORY-SETTINGS.TXT".to_owned();
                 true
             }
@@ -1432,10 +1661,12 @@ impl Menu {
 
     /// Applies the live changes and saves settings and controls without restarting.
     fn apply(&mut self) -> bool {
-        let restart_needed = ITEMS
-            .iter()
-            .enumerate()
-            .any(|(i, it)| self.values[i] != self.started[i] && !live(it));
+        let unlocker_restart = self.unlocker != self.unlocker_started;
+        let restart_needed = unlocker_restart
+            || ITEMS
+                .iter()
+                .enumerate()
+                .any(|(i, it)| self.values[i] != self.started[i] && !live(it));
         for i in 0..ITEMS.len() {
             if self.values[i] != self.started[i] && live(&ITEMS[i]) {
                 self.apply_live(i);
@@ -1628,6 +1859,12 @@ impl Menu {
         match all[row] {
             Row::Item(i) => {
                 let item = &ITEMS[i];
+                if item.var == "VICTORY_MENU_FG_TYPE"
+                    && self.show_unlocker_check()
+                    && R::new(REC_X - 6, ry + 1, LIST_R - (REC_X - 6) - 2, ROW_H - 2).has(lx, ly)
+                {
+                    return Some(Target::UnlockerCheck);
+                }
                 if is_bool(item) {
                     return (lx >= LABEL_X && lx < REC_X - 4).then_some(Target::Check(i));
                 }
@@ -1641,6 +1878,7 @@ impl Menu {
                     None
                 }
             }
+            Row::Preset(p) => (lx >= LIST_X && lx < LIST_R).then_some(Target::Preset(p)),
             Row::Action(a) => (0..2)
                 .find(|&slot| pill_rect(ry, slot).has(lx, ly))
                 .map(|slot| Target::Pill(a, slot)),
@@ -1671,6 +1909,7 @@ impl Menu {
                 }
             }
             Target::Foot(Foot::Default) => self.apply_recommended(),
+            Target::Foot(Foot::UndoPreset) => self.undo_preset(),
             Target::Foot(Foot::ResetKeys) => self.reset_keys(),
             Target::Tab(t) => self.switch_tab(t),
             Target::Check(i) | Target::Plus(i) => self.change(i, 1),
@@ -1679,6 +1918,8 @@ impl Menu {
                 self.set_index(i, idx);
                 self.drag = Drag::Slider(i);
             }
+            Target::Preset(p) => self.apply_preset(p),
+            Target::UnlockerCheck => self.toggle_unlocker(),
             Target::Pill(a, slot) => self.start_capture(a, slot),
             Target::Up => self.scroll(-1),
             Target::Down => self.scroll(1),
@@ -1779,10 +2020,15 @@ impl Menu {
             }
             VK_RETURN => match all.get(self.at) {
                 Some(&Row::Item(i)) => self.cycle(i),
+                Some(&Row::Preset(p)) => self.apply_preset(p),
                 Some(&Row::Action(a)) => self.start_capture(a, 0),
                 None => {}
             },
-            VK_TAB => self.switch_tab(if self.tab == Tab::Graphics { Tab::Controls } else { Tab::Graphics }),
+            VK_TAB => self.switch_tab(match self.tab {
+                Tab::Graphics => Tab::Presets,
+                Tab::Presets => Tab::Controls,
+                Tab::Controls => Tab::Graphics,
+            }),
             _ => {}
         }
         self.follow(total);
@@ -1809,6 +2055,7 @@ impl Menu {
             let open = Self::open();
             if vk == VK_F1 {
                 crate::SETTINGS_MENU_OPEN.store(!open, Ordering::Relaxed);
+                refresh_cursor();
                 self.drag = Drag::None;
                 self.capture = None;
                 self.note.clear();
@@ -1915,6 +2162,9 @@ impl Menu {
                 x = c.text(x, y2, "[RESTART]", AMBER_TEXT);
                 c.text(x, y2, " = NEXT LAUNCH", DIM);
             }
+            Tab::Presets => {
+                c.text(10, y2, "OPTIONAL GRAPHICS PRESETS - DOES NOT CHANGE YOUR SETTINGS UNLESS YOU CLICK ONE", GOLD);
+            }
             Tab::Controls => {
                 c.text(10, y2, "CLICK A KEY TO REBIND   RIGHT-CLICK = CLEAR   ESC = CANCEL   CHANGES SAVE AT ONCE", DIM);
             }
@@ -1934,6 +2184,7 @@ impl Menu {
             }
             match kind {
                 Row::Item(i) => self.paint_item(c, i, ry),
+                Row::Preset(p) => self.paint_preset(c, p, ry),
                 Row::Action(a) => self.paint_action(c, a, ry),
             }
         }
@@ -1944,6 +2195,7 @@ impl Menu {
         for (f, label, r) in foot_buttons(self.tab) {
             let (base, hot, ink) = match f {
                 Foot::Default | Foot::ResetKeys => (GOLD, 0xFBBF24, DARK),
+                Foot::UndoPreset => (RED, RED_HOT, WHITE),
                 Foot::Apply => (BLUE, 0x3B82F6, WHITE),
                 Foot::Restart => (AMBER, 0xF59E0B, WHITE),
             };
@@ -2005,7 +2257,34 @@ impl Menu {
             c.fill(pos(idx.unwrap_or(0)), ry + 2, THUMB_W, CHECK, ink);
             c.text(VALUE_X, ry + 4, &shown, TEXT);
         }
-        if let (Some(k), Some(_)) = (rec_idx, self.rec_for(item.var)) {
+        if item.var == "VICTORY_MENU_FG_TYPE" && self.show_unlocker_check() {
+            let ux = REC_X - 4;
+            let uy = ry + 3;
+            let box_sz = 9;
+            let hot = self.hover == Some(Target::UnlockerCheck);
+            let (edge, fill) = if self.unlocker {
+                (CYAN, GREEN)
+            } else if hot {
+                (CYAN, DARK)
+            } else {
+                (0x4B5B7A, DARK)
+            };
+            c.fill(ux, uy, box_sz, box_sz, edge);
+            c.fill(ux + 1, uy + 1, box_sz - 2, box_sz - 2, fill);
+            if self.unlocker {
+                for (dx, dy) in [
+                    (2, 4), (2, 5), (3, 5), (3, 6), (4, 6), (5, 5), (6, 4), (6, 3), (7, 3), (7, 2),
+                ] {
+                    c.dot(ux + dx, uy + dy, WHITE);
+                }
+            }
+            let lbl = if self.unlocker {
+                "RTX 20/30 UNLOCK (ON)"
+            } else {
+                "RTX 20/30 UNLOCK (6X)"
+            };
+            c.text(ux + box_sz + 4, ry + 4, lbl, if self.unlocker { GREEN_TEXT } else { CYAN });
+        } else if let (Some(k), Some(_)) = (rec_idx, self.rec_for(item.var)) {
             let tag = format!("* REC: {}", short_label(item.values[k].1));
             if idx == Some(k) {
                 c.pill(REC_X - 3, ry + 2, Canvas::text_width(&tag) + 7, BADGE_H, GOLD);
@@ -2014,6 +2293,23 @@ impl Menu {
                 c.text(REC_X, ry + 4, &tag, GOLD_DIM);
             }
         }
+    }
+
+    fn paint_preset(&self, c: &mut Canvas, p: usize, ry: i32) {
+        let preset = &PRESETS[p];
+        let active = self.preset_matches(p);
+        let hot = self.hover == Some(Target::Preset(p));
+        c.text(LABEL_X, ry + 4, preset.name, if active { GOLD } else { TEXT });
+        let (badge_bg, badge_fg, badge_txt) = if active {
+            (GREEN, WHITE, "ACTIVE")
+        } else if hot {
+            (BLUE, WHITE, "APPLY")
+        } else {
+            (BTN, CYAN, "APPLY")
+        };
+        c.pill(BADGE_X, ry + 2, BADGE_W, BADGE_H, badge_bg);
+        c.text_centred(BADGE_X, BADGE_W, ry + 4, badge_txt, badge_fg);
+        c.text(WIDGET_X, ry + 4, preset.summary, if active { TEXT } else { DIM });
     }
 
     fn paint_action(&self, c: &mut Canvas, a: usize, ry: i32) {
@@ -2150,10 +2446,13 @@ fn bindable(vk: u8) -> bool {
     !matches!(vk, 0x10..=0x12 | 0x15..=0x1B | 0x70 | 0xE5)
 }
 
+#[allow(dead_code)]
 const NOTICE_FOR: Duration = Duration::from_secs(20);
+#[allow(dead_code)]
 const NOTICE_COLUMNS: usize = 54;
 
 /// Top-center startup notice showing active GPU / Frame Generation engine for 20s.
+#[allow(dead_code)]
 pub(super) struct Notice {
     canvas: Canvas,
     since: Option<Instant>,
@@ -2162,9 +2461,10 @@ pub(super) struct Notice {
     done: bool,
 }
 
+#[allow(dead_code)]
 impl Notice {
     pub(super) fn new() -> Notice {
-        let lines: Vec<String> = crate::streamline::notice()
+        let lines: Vec<String> = crate::streamline::notice_at_start()
             .into_iter()
             .map(|l| clip(&l.to_ascii_uppercase(), NOTICE_COLUMNS))
             .collect();
@@ -2273,54 +2573,50 @@ fn write_settings_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result
 /// `Err("unknown-var")` for unrecognized variables.
 pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str> {
     match var {
-        "VICTORY_AMBIENT" => crate::ambient::set_live(value),
-        "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_specular_live(value),
-        "VICTORY_AMBIENT_SPECULAR_ALPHA" => {
-            crate::ambient::set_specular_alpha_live(value == "1")
-        }
-        "VICTORY_AMBIENT_ONCE" => crate::ambient::set_once_live(value == "1"),
-        "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
-        "VICTORY_AMBIENT_REFLECT" => crate::ambient::set_reflect_live(value),
-        "VICTORY_DLSS_PRESET" => crate::streamline::set_dlss_preset_live(value),
-        "VICTORY_REFLEX" => {
-            let _ = crate::streamline::set_reflex_live(value);
-        }
-        "VICTORY_MENU_FRAMEGEN" => {
-            crate::streamline::set_framegen(value.parse().unwrap_or(0));
-        }
         "VICTORY_MENU_FPS" => {
-            let ms = match value {
-                "30" => 33.333,
-                "60" => 16.667,
-                "120" => 8.333,
-                _ => 0.0,
-            };
+            let fps: f64 = value.trim().parse().unwrap_or(0.0);
+            let ms = if fps > 0.0 { 1000.0 / fps } else { 0.0 };
             crate::frame::set_interval_live(ms);
         }
+        "VICTORY_REFLEX" => {
+            if !crate::streamline::reflex_live() {
+                return Err("restart-only");
+            }
+            let _ = crate::streamline::set_reflex_live(value);
+        }
+        "VICTORY_MENU_DLSS" => {
+            if !crate::streamline::dlss_live() {
+                return Err("restart-only");
+            }
+            crate::streamline::set_dlss_mode_live(value);
+        }
+        "VICTORY_DLSS_PRESET" => {
+            if !crate::streamline::dlss_live() {
+                return Err("restart-only");
+            }
+            crate::streamline::set_dlss_preset_live(value);
+        }
+        "VICTORY_MENU_FRAMEGEN" => {
+            if !crate::streamline::framegen_live() {
+                return Err("restart-only");
+            }
+            crate::streamline::set_framegen(value.parse().unwrap_or(0));
+        }
+        "VICTORY_AMBIENT" => crate::ambient::set_live(value),
+        "VICTORY_AMBIENT_SPECULAR" => crate::ambient::set_specular_live(value),
+        "VICTORY_AMBIENT_SPECULAR_ALPHA" => crate::ambient::set_specular_alpha_live(value != "0"),
+        "VICTORY_AMBIENT_ONCE" => crate::ambient::set_once_live(value == "1"),
+        "VICTORY_AMBIENT_AIR" => crate::ambient::set_air_live(value),
+        "VICTORY_AMBIENT_CHROMA_SCRUB" => crate::ambient::set_chroma_scrub_live(value == "1"),
         "VICTORY_FPS_LINE" => {
             fps_line_on().store(value != "0", Ordering::Relaxed);
         }
         "VICTORY_PANEL" => {
             super::panel::shown().store(value == "1", Ordering::Relaxed);
         }
-        "VICTORY_ROOT_BIND_CACHE" => {
-            crate::draw::set_root_bind_cache_live(value == "1");
-        }
-        "VICTORY_WC_NO_BACK" => {
-            crate::shadow::set_wc_no_back_live(value == "1");
-        }
-        "VICTORY_TEXTURE_NO_WAIT" => {
-            crate::texture::set_no_wait_live(value == "1");
-        }
-        "VICTORY_GPU_DETILE" => {
-            crate::detile::set_live(value == "1");
-        }
-        "VICTORY_PIX" => {
-            crate::pix::set_live(value == "1");
-        }
-        "VICTORY_PROF" => {
-            crate::prof::set_live(value == "1");
-        }
+        "VICTORY_WC_NO_BACK" => crate::shadow::set_wc_no_back_live(value == "1"),
+        "VICTORY_TEXTURE_NO_WAIT" => crate::texture::set_no_wait_live(value == "1"),
+        "VICTORY_GPU_DETILE" => crate::gpudetile::set_live(value == "1"),
         "VICTORY_VRS" => {
             crate::vrs::set_live(value);
         }
@@ -2328,10 +2624,6 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
         "VICTORY_MOUSE_AUTOLOCK" => controls::set_mouse_auto_lock_live(value != "0"),
         "VICTORY_MOUSE_SENS" => controls::set_mouse_sens_live(value),
         "VICTORY_MOUSE_INVERT_Y" => controls::set_mouse_invert_y_live(value == "1"),
-        "VICTORY_HAIR" => crate::pipeline::set_hair_live(value != "0"),
-        "VICTORY_WATER_LIGHT" => crate::pipeline::set_water_light_live(value == "1"),
-        "VICTORY_LEAVE_OUT" => crate::pipeline::set_leave_out_live(value),
-        "VICTORY_SKIP_RT_TRACE" => crate::pipeline::set_skip_rt_trace_live(value == "1"),
         other => {
             if ITEMS.iter().any(|item| item.var == other)
                 || matches!(
@@ -2354,6 +2646,7 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
 }
 
 /// Lists all F1-tracked settings and whether each applies live without restart.
+#[allow(dead_code)]
 pub(crate) fn list_vars() -> Vec<(&'static str, bool)> {
     ITEMS.iter().map(|item| (item.var, live(item))).collect()
 }
@@ -2665,7 +2958,6 @@ mod tests {
             ("VICTORY_SMALL_CULL", "2.0"),
             ("VICTORY_VEHICLE_LOD_BIAS", "0.5"),
             ("VICTORY_AMBIENT", "0.8"),
-            ("VICTORY_AMBIENT_REFLECT", "1.0"),
             ("VICTORY_GPU_DETILE", "1"),
         ] {
             assert_eq!(rec(&rtx3060, var), Some(want), "{var}");
@@ -2694,7 +2986,6 @@ mod tests {
         assert_eq!(rec(&low, "VICTORY_LOW_SHADOWS"), Some("2"));
         assert_eq!(rec(&low, "VICTORY_LOD_SCALE"), Some("0.25"));
         assert_eq!(rec(&low, "VICTORY_SMALL_CULL"), Some("3.0"));
-        assert_eq!(rec(&low, "VICTORY_HAIR"), Some("0"));
         assert_eq!(rec(&low, "VICTORY_MENU_DLSS"), Some("performance"));
         assert!(matches!(rec(&low, "VICTORY_MENU_OUTPUT"), Some("1280x720" | "1920x1080")));
 
@@ -2711,6 +3002,33 @@ mod tests {
     }
 
     #[test]
+    fn dlss_unlocker_checkbox_only_shows_for_dlss_on_rtx_20_30() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        let rtx3060: &'static HwProfile = Box::leak(Box::new(HwProfile::new(
+            "NVIDIA GeForce RTX 3060",
+            Vendor::Nvidia,
+            12288,
+            12,
+            32,
+        )));
+        m.set_hw(rtx3060);
+        let fg_i = ITEMS.iter().position(|it| it.var == "VICTORY_MENU_FG_TYPE").unwrap();
+        m.values[fg_i] = "fsr".to_owned();
+        assert!(!m.show_unlocker_check(), "hidden when FSR is chosen");
+        m.values[fg_i] = "auto".to_owned();
+        assert!(!m.show_unlocker_check(), "hidden when Auto is chosen");
+        m.values[fg_i] = "dlss".to_owned();
+        assert!(m.show_unlocker_check(), "visible when DLSS is chosen on RTX 3060");
+        m.toggle_unlocker();
+        assert!(m.unlocker);
+        assert!(m.save());
+        let saved = std::fs::read_to_string(dir.path().join("victory-settings.txt")).unwrap();
+        assert!(saved.contains("VICTORY_DLSS_UNLOCKER=1"));
+    }
+
+    #[test]
     fn every_item_var_is_listed_and_live_vars_are_wired() {
         let vars = list_vars();
         for item in ITEMS {
@@ -2721,17 +3039,37 @@ mod tests {
             "VICTORY_MOUSE_AUTOLOCK",
             "VICTORY_MOUSE_SENS",
             "VICTORY_MOUSE_INVERT_Y",
-            "VICTORY_HAIR",
-            "VICTORY_WATER_LIGHT",
-            "VICTORY_LEAVE_OUT",
-            "VICTORY_SKIP_RT_TRACE",
+            "VICTORY_MENU_FPS",
+            "VICTORY_VRS",
+            "VICTORY_AMBIENT",
+            "VICTORY_AMBIENT_SPECULAR",
+            "VICTORY_AMBIENT_SPECULAR_ALPHA",
+            "VICTORY_AMBIENT_ONCE",
+            "VICTORY_AMBIENT_AIR",
+            "VICTORY_AMBIENT_CHROMA_SCRUB",
+            "VICTORY_FPS_LINE",
+            "VICTORY_PANEL",
+            "VICTORY_WC_NO_BACK",
+            "VICTORY_TEXTURE_NO_WAIT",
+            "VICTORY_GPU_DETILE",
         ] {
             assert!(vars.iter().any(|(v, live)| *v == var && *live), "{var}");
+        }
+        for var in [
+            "VICTORY_MENU_DLSS",
+            "VICTORY_MENU_OUTPUT",
+            "VICTORY_LOW_SHADOWS",
+            "VICTORY_WATER_LIGHT",
+            "VICTORY_LEAVE_OUT",
+            "VICTORY_RT_SKIP_DEAD",
+            "VICTORY_EARLY_DEPTH",
+        ] {
+            assert!(vars.iter().any(|(v, live)| *v == var && !*live), "{var} must be restart-only");
         }
         let sens = ITEMS.iter().find(|i| i.var == "VICTORY_MOUSE_SENS").unwrap();
         assert_eq!(
             sens.values.iter().map(|v| v.0).collect::<Vec<_>>(),
-            ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"]
+            ["0.2", "0.3", "0.4", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"]
         );
     }
 }

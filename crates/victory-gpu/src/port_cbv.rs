@@ -22,10 +22,6 @@
 //! of its bytes too (it was a constant buffer view: a raw read through one
 //! on AMD has no end).
 //!
-//! Where the host has no twins (`raw_views` 0, NVIDIA: [`raw_in_slot`]) the
-//! slot itself holds that raw view, bounded as the constant buffer view was
-//! (the bytes' end, 64 KiB at most), or a null raw one: shaders read the slot.
-//!
 //! What it assumes: what the card reads of a constant buffer at a draw is
 //! what the title's CPU wrote before it submitted, as for every other title
 //! buffer in place (renderer port 1): before, the copy at submission was
@@ -39,24 +35,6 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 /// same switch.
 pub(crate) fn on() -> bool {
     victory_shader::emit::constants_raw()
-}
-
-#[cfg(test)]
-thread_local! {
-    /// For a test's thread alone: [`raw_in_slot`] (the switches it reads are the process's).
-    pub(crate) static RAW_IN_SLOT_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether the host keeps constant buffers' raw views in their own slots, where it has no
-/// raw twins of slots to keep them in (`victory_shader::emit::CbvMode::RawInSlot`: port 5 on and
-/// `raw_views` 0, as on NVIDIA). Not to be asked before the host heaps are made, which is when
-/// `raw_views` is known.
-pub(crate) fn raw_in_slot() -> bool {
-    #[cfg(test)]
-    if let Some(on) = RAW_IN_SLOT_HERE.get() {
-        return on;
-    }
-    victory_shader::emit::cbv_mode() == victory_shader::emit::CbvMode::RawInSlot
 }
 
 /// Whether a table's constant buffer in title memory in place is given to the

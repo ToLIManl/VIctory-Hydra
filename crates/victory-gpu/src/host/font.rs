@@ -87,6 +87,19 @@ pub(super) fn known(c: u8) -> bool {
 pub(super) const ADVANCE: i32 = 6;
 
 /// How many bytes one pixel of a swap chain's format takes, if the menu can paint it.
+/// The bytes of a black and a white pixel of a swap chain's format (used by `panel.rs`).
+pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+    Some(match format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
+        DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],
+        DXGI_FORMAT_R16G16B16A16_FLOAT => [
+            &[0, 0, 0, 0, 0, 0, 0, 0x3C],
+            &[0, 0x3C, 0, 0x3C, 0, 0x3C, 0, 0x3C],
+        ],
+        _ => return None,
+    })
+}
+
 pub(super) fn bytes_per_pixel(format: DXGI_FORMAT) -> Option<usize> {
     match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_R10G10B10A2_UNORM => Some(4),

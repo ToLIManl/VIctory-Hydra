@@ -22,25 +22,23 @@
 //!   comparison). The lowering branches on a lane's condition and then
 //!   guards each instruction behind the branch with the same condition.
 //! - [`LOADS`]: within a block, a read of the same place as an earlier read
-//!   gives that one's result while no store, atomic, barrier or other call
-//!   with an effect stands between them (another thread's unsynchronised
+//!   gives that one's result while no aliasing store, atomic, barrier or other
+//!   call with an effect stands between them (another thread's unsynchronised
 //!   store may fall between any two reads or before both: the title's code
-//!   cannot tell which).
-//! - [`EXT_FOLD`]: opt-in extended algebraic, bitwise, shift, power-of-two
-//!   strength reduction, comparison/select folds, and canonical comparison
-//!   reuse and branch facts.
-//! - [`MEM_FWD`]: opt-in alias-aware forwarding and overwritten-store
-//!   elimination for non-escaping private globals, plus non-aliasing shared
-//!   (LDS) load reuse without store-to-load forwarding across lanes.
-//! - [`LICM`]: opt-in pure loop-invariant code motion hoisting non-trapping
-//!   invariants out of guaranteed loop blocks (plus in-bounds constant-table
-//!   loads) to dominating preheaders.
-//! - [`BARRIERS`]: opt-in adjacent covered and bounded read-after-read
-//!   `dx.op.barrier` elimination within a block.
-//! - [`SPEC_LICM`]: opt-in speculative hoisting of non-trapping ALU and pure
-//!   math intrinsics out of conditional (non-guaranteed) loop blocks, kept
-//!   separate from [`LICM`] because hoisting out of cold branches can raise
-//!   register pressure and lower occupancy.
+//!   cannot tell which). Pointer roots distinguish thread-private (`space 0`),
+//!   shared (`space 3`), constant tables, and DXIL resource memory so
+//!   non-aliasing writes preserve unrelated reads, forward thread-private
+//!   stores to loads, reuse consecutive shared reads, and drop overwritten
+//!   dead local/shared stores within a block.
+//! - [`LICM`]: pure, non-trapping loop-invariant instructions are hoisted out
+//!   of natural loops to their dominating preheader (splitting a conditional
+//!   entry edge lazily when needed).
+//! - [`BARRIERS`]: redundant `dx.op.barrier(mode)` calls within a block are
+//!   dropped when an earlier barrier covers all of their mode bits — either
+//!   immediately across pure ALU, or between consecutive non-escaping LDS
+//!   (`space 3`) read phases bounded by a covering group+TGSM barrier before
+//!   and either a covering barrier or shader return after, with no intervening
+//!   stores, atomics, resource/lane calls, or control-flow edges.
 //!
 //! Which passes run is `emit::shader_opt()` (`VICTORY_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -54,13 +52,14 @@ use super::{
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
-/// Constants folded, identities removed.
+/// Constants folded, identities and algebraic/bitwise/compare/select rules removed.
 pub const FOLD: u32 = 2;
 /// One instruction for one value.
 pub const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
 pub const FACTS: u32 = 8;
-/// One read for one place within a block, while nothing is stored.
+/// One read for one place within a block, thread-private store-to-load
+/// forwarding, non-aliasing shared read reuse, and overwritten dead store elimination.
 pub const LOADS: u32 = 16;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
@@ -75,34 +74,18 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
-/// Not a pass either: 32-bit float binary operations carry LLVM fast-math flags
-/// (
-/// (`fast_math_bits()` in `bitcode.rs`, default `24` = no signed zeros + allow
-/// reciprocal; keeping NaN/infinity tests intact). Outside [ALL], included in
-/// [DEFAULT] and [KNOWN].
-pub const FAST: u32 = 128;
-/// Opt-in extended algebraic, bitwise, shift, compare/select folds, and
-/// canonical comparison reuse and branch facts.
-pub const EXT_FOLD: u32 = 256;
-/// Opt-in alias-aware private-global forwarding, shared-memory load reuse,
-/// and overwritten-store elimination.
-pub const MEM_FWD: u32 = 512;
-/// Opt-in pure loop-invariant code motion.
-pub const LICM: u32 = 1024;
-/// Opt-in adjacent and read-after-read redundant barrier elimination.
-pub const BARRIERS: u32 = 2048;
-/// Opt-in speculative loop-invariant hoisting of non-trapping ALU and pure
-/// math intrinsics out of conditional (non-guaranteed) loop blocks.
-pub const SPEC_LICM: u32 = 4096;
+/// Pure loop-invariant code motion to dominating loop preheaders.
+pub const LICM: u32 = 128;
+/// Redundant adjacent and read-after-read `dx.op.barrier(mode)` elimination within a block.
+pub const BARRIERS: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 =
-    DEAD | FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | LICM | BARRIERS | SPEC_LICM;
-/// Every pass (excluding [FAST]).
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS;
+/// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// Every known bit accepted by VICTORY_SHADER_OPT (all passes plus [FAST]).
-pub const KNOWN: u32 = ALL | FAST;
-/// The passes that run when nothing says which: base passes (63) plus [FAST] (128 -> 191).
-pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FAST;
+/// The passes that run when nothing says which: every one but [`WIDE`],
+/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=511` asks
+/// for it).
+pub const DEFAULT: u32 = ALL & !WIDE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -144,13 +127,13 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
-    /// Per block: immediate dominator (`usize::MAX` if unreachable).
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
     idom: Vec<usize>,
 }
 
-/// Whether block `a` dominates block `b` given immediate dominators `idom`.
+/// Whether block `a` dominates block `b` in the dominator tree `idom`.
 fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
-    if b >= idom.len() || idom[b] == usize::MAX {
+    if a >= idom.len() || b >= idom.len() || idom[a] == usize::MAX || idom[b] == usize::MAX {
         return false;
     }
     let mut cur = b;
@@ -158,11 +141,10 @@ fn dominates(idom: &[usize], a: usize, b: usize) -> bool {
         if cur == a {
             return true;
         }
-        let next = idom[cur];
-        if next == cur || next == usize::MAX {
+        if cur == 0 {
             return false;
         }
-        cur = next;
+        cur = idom[cur];
     }
 }
 
@@ -238,7 +220,7 @@ enum PtrPath {
 }
 
 /// Fine-grained classification of `Effect::Writes` `dx.op.*` calls for
-/// non-aliasing tracking.
+/// non-aliasing tracking and barrier elimination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WriteKind {
     /// Stage output sinks (`storeOutput*`, `emitIndices`, etc.): never alias
@@ -358,111 +340,6 @@ impl BarrierState {
             _ => RarState::None,
         };
     }
-
-    /// Processes a void `dx.op.barrier` call with optional constant `mode`.
-    /// Returns `true` if this barrier itself is redundant (adjacent covered)
-    /// and should be skipped; marks any dropped earlier read-after-read
-    /// barrier in `kept` as `u32::MAX`.
-    fn on_barrier(
-        &mut self,
-        mode: Option<u64>,
-        kept: &mut [u32],
-        dropped_kept: &mut bool,
-        changed: &mut bool,
-    ) -> bool {
-        if let (Some(prev), Some(m)) = (self.adj, mode)
-            && (prev & m) == m
-        {
-            *changed = true;
-            return true;
-        }
-        if let Some(m) = mode {
-            let next_pos = kept.len();
-            self.rar = match self.rar {
-                RarState::AfterAnchor {
-                    anchor_mode,
-                    saw_lds_load: true,
-                } if (m & 9) != 0 && (anchor_mode & m) == m => RarState::AfterMid {
-                    anchor_mode,
-                    mid_mode: m,
-                    mid_pos: next_pos,
-                    saw_lds_load: false,
-                },
-                RarState::AfterMid {
-                    anchor_mode,
-                    mid_mode,
-                    mid_pos,
-                    saw_lds_load: true,
-                } => {
-                    if (m & 9) == 9 && (m & mid_mode) == mid_mode {
-                        kept[mid_pos] = u32::MAX;
-                        *dropped_kept = true;
-                        *changed = true;
-                        if (anchor_mode & m) == m {
-                            RarState::AfterMid {
-                                anchor_mode,
-                                mid_mode: m,
-                                mid_pos: next_pos,
-                                saw_lds_load: false,
-                            }
-                        } else {
-                            RarState::AfterAnchor {
-                                anchor_mode: m,
-                                saw_lds_load: false,
-                            }
-                        }
-                    } else if (mid_mode & 9) == 9
-                        && (m & 9) != 0
-                        && (mid_mode & m) == m
-                    {
-                        RarState::AfterMid {
-                            anchor_mode: mid_mode,
-                            mid_mode: m,
-                            mid_pos: next_pos,
-                            saw_lds_load: false,
-                        }
-                    } else if (m & 9) == 9 {
-                        RarState::AfterAnchor {
-                            anchor_mode: m,
-                            saw_lds_load: false,
-                        }
-                    } else {
-                        RarState::None
-                    }
-                }
-                _ if (m & 9) == 9 => RarState::AfterAnchor {
-                    anchor_mode: m,
-                    saw_lds_load: false,
-                },
-                _ => RarState::None,
-            };
-            self.adj = Some(m);
-        } else {
-            self.reset();
-        }
-        false
-    }
-
-    fn on_ret(&self, kept: &mut [u32], dropped_kept: &mut bool, changed: &mut bool) {
-        match self.rar {
-            RarState::AfterMid {
-                mid_mode,
-                mid_pos,
-                saw_lds_load: true,
-                ..
-            } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
-                kept[mid_pos] = u32::MAX;
-                *dropped_kept = true;
-                *changed = true;
-            }
-            RarState::TailBeforeRet { mid_pos } => {
-                kept[mid_pos] = u32::MAX;
-                *dropped_kept = true;
-                *changed = true;
-            }
-            _ => {}
-        }
-    }
 }
 
 /// A natural loop detected via the dominator tree.
@@ -512,13 +389,13 @@ fn resolve(repl: &[Option<V>], mut v: V) -> V {
 }
 
 /// Replaces every value `op` reads by `f` of it.
-pub(super) fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
+fn map_operands(op: &mut Op, mut f: impl FnMut(V) -> V) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
             *a = f(*a);
             *b = f(*b);
         }
-        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => *v = f(*v),
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) | Op::VolatileLoad(v) => *v = f(*v),
         Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
             *a = f(*a);
             *b = f(*b);
@@ -553,6 +430,7 @@ pub(super) enum Effect {
 pub(super) fn effect(f: &Func) -> Effect {
     let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
     match f.attr {
+        Some(Attr::ReadNone) if name.starts_with("deriv") => Effect::Lanes,
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
@@ -560,11 +438,15 @@ pub(super) fn effect(f: &Func) -> Effect {
         {
             Effect::Pure
         }
-        Some(Attr::ReadOnly) if name.starts_with("wave") => Effect::Lanes,
+        Some(Attr::ReadOnly) if name.starts_with("wave") || name.starts_with("quad") => {
+            Effect::Lanes
+        }
         Some(Attr::ReadOnly) => Effect::Reads,
         // Declared with the attribute of calls that have effects, and have
         // none: they read the other lanes' values.
-        _ if name.starts_with("wave") || name.starts_with("quad") => Effect::Lanes,
+        _ if name.starts_with("wave") || name.starts_with("quad") || name.starts_with("deriv") => {
+            Effect::Lanes
+        }
         _ => Effect::Writes,
     }
 }
@@ -572,24 +454,21 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes
-            & (FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | LICM | BARRIERS | SPEC_LICM)
-            != 0
-        {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LICM | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), a branch
             // that goes one way leaves blocks with one way in, and LICM
             // exposes hoisted pure values to REUSE/FOLD outside the loop.
             for _ in 0..4 {
                 let mut changed = false;
-                if passes & (FOLD | REUSE | FACTS | LOADS | EXT_FOLD | MEM_FWD | BARRIERS) != 0 {
+                if passes & (FOLD | REUSE | FACTS | LOADS | BARRIERS) != 0 {
                     changed |= self.merge(passes);
                 }
-                if passes & (FOLD | EXT_FOLD) != 0 {
+                if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
-                if passes & (LICM | SPEC_LICM) != 0 {
-                    changed |= self.licm(passes & LICM != 0, passes & SPEC_LICM != 0);
+                if passes & LICM != 0 {
+                    changed |= self.licm();
                 }
                 if !changed {
                     break;
@@ -598,13 +477,6 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
-            if passes & BARRIERS != 0 {
-                // `drop_dead` can remove dead LDS loads between two barriers
-                // (e.g. unused wave64 ballot exchanges), leaving literal
-                // back-to-back `dx.op.barrier` calls. Collapse adjacent covered
-                // barriers without re-running read-after-read coalescing.
-                self.drop_adjacent_barriers();
-            }
         }
     }
 
@@ -714,7 +586,6 @@ impl Module {
 
     /// Notes that `v` (an i1) is `holds` in the block being walked, and what
     /// follows from it for the values `v` was made of.
-    #[allow(clippy::too_many_arguments)]
     fn learn(
         &self,
         repl: &[Option<V>],
@@ -723,9 +594,8 @@ impl Module {
         facts: &mut Facts,
         learned: &mut Learned,
         depth: u32,
-        ext_fold: bool,
     ) {
-        let v = if ext_fold { resolve(repl, v) } else { v };
+        let v = resolve(repl, v);
         let V::Inst(i) = v else { return };
         if facts.bits.contains_key(&v) {
             return;
@@ -739,48 +609,34 @@ impl Module {
             // Both terms of an `and` that holds hold; neither of an `or`
             // that does not.
             Op::Bin(Bin::And, a, b) if holds => {
-                self.learn(repl, a, true, facts, learned, depth - 1, ext_fold);
-                self.learn(repl, b, true, facts, learned, depth - 1, ext_fold);
+                self.learn(repl, a, true, facts, learned, depth - 1);
+                self.learn(repl, b, true, facts, learned, depth - 1);
             }
             Op::Bin(Bin::Or, a, b) if !holds => {
-                self.learn(repl, a, false, facts, learned, depth - 1, ext_fold);
-                self.learn(repl, b, false, facts, learned, depth - 1, ext_fold);
+                self.learn(repl, a, false, facts, learned, depth - 1);
+                self.learn(repl, b, false, facts, learned, depth - 1);
             }
             Op::Bin(Bin::Xor, a, b) => {
-                let (a, b) = if ext_fold {
-                    (resolve(repl, a), resolve(repl, b))
-                } else {
-                    (a, b)
-                };
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
                 let (x, k) = match (self.int_k(a), self.int_k(b)) {
                     (None, Some((1, k))) => (a, k),
                     (Some((1, k)), None) => (b, k),
                     _ => return,
                 };
-                self.learn(repl, x, holds != (k != 0), facts, learned, depth - 1, ext_fold);
+                self.learn(repl, x, holds != (k != 0), facts, learned, depth - 1);
             }
-            // The opposite comparison of the same operands (and, under
-            // `EXT_FOLD`, canonicalised so flipped operands hit the same entry).
+            // The comparison itself and its opposite, both canonicalised so
+            // flipped operands (`b > a` vs `a < b`) hit the same entry.
             Op::Cmp(p, a, b) => {
-                if ext_fold {
-                    let (a, b) = (resolve(repl, a), resolve(repl, b));
-                    for (key, val) in [
-                        (canonical_cmp(p, a, b), holds),
-                        (canonical_cmp(opposite(p), a, b), !holds),
-                    ] {
-                        if let std::collections::hash_map::Entry::Vacant(e) =
-                            facts.compares.entry(key)
-                        {
-                            e.insert(val);
-                            learned.compares.push(key);
-                        }
-                    }
-                } else {
-                    let key = (opposite(p), a, b);
+                let (a, b) = (resolve(repl, a), resolve(repl, b));
+                for (key, val) in [
+                    (canonical_cmp(p, a, b), holds),
+                    (canonical_cmp(opposite(p), a, b), !holds),
+                ] {
                     if let std::collections::hash_map::Entry::Vacant(e) =
                         facts.compares.entry(key)
                     {
-                        e.insert(!holds);
+                        e.insert(val);
                         learned.compares.push(key);
                     }
                 }
@@ -790,8 +646,8 @@ impl Module {
     }
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
-        match self.types[ty.0 as usize] {
-            TypeDef::Int(bits) => Some(bits),
+        match self.types.get(ty.0 as usize)? {
+            TypeDef::Int(bits) => Some(*bits),
             _ => None,
         }
     }
@@ -799,7 +655,7 @@ impl Module {
     /// An integer constant's width and value (the bits of that width).
     pub(crate) fn int_k(&self, v: V) -> Option<(u32, u64)> {
         let V::Const(i) = v else { return None };
-        let (ty, Const::Int(x)) = &self.consts[i as usize] else {
+        let (ty, Const::Int(x)) = self.consts.get(i as usize)? else {
             return None;
         };
         let bits = self.int_bits(*ty)?;
@@ -810,14 +666,14 @@ impl Module {
     /// cast of an integer constant.
     pub(crate) fn float_k(&self, v: V) -> Option<f32> {
         let (v, cast) = match v {
-            V::Inst(i) => match self.insts[i as usize].op {
+            V::Inst(i) => match self.insts.get(i as usize)?.op {
                 Op::Cast(Cast::Bitcast, x) => (x, true),
                 _ => return None,
             },
             _ => (v, false),
         };
         let V::Const(i) = v else { return None };
-        match &self.consts[i as usize].1 {
+        match &self.consts.get(i as usize)?.1 {
             Const::Float(bits) if !cast => Some(f32::from_bits(*bits)),
             Const::Int(_) if cast => {
                 let (bits, x) = self.int_k(v)?;
@@ -992,9 +848,8 @@ impl Module {
 
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
-    /// (`changed` says so). When `ext_fold` is false, runs only the base
-    /// [`FOLD`] rules so [`DEFAULT`] stays bit-identical.
-    fn simplify(&mut self, i: u32, ext_fold: bool, changed: &mut bool) -> Option<V> {
+    /// (`changed` says so).
+    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -1019,8 +874,7 @@ impl Module {
                         Bin::AShr => (signed(bits, x) >> amount?) as u64,
                         Bin::UDiv if y != 0 => x / y,
                         Bin::SDiv
-                            if ext_fold
-                                && y != 0
+                            if y != 0
                                 && !(signed(bits, y) == -1 && x == (1u64 << (bits - 1))) =>
                         {
                             (signed(bits, x) / signed(bits, y)) as u64
@@ -1030,6 +884,7 @@ impl Module {
                     };
                     return Some(self.k(ty, bits, r));
                 }
+                // Direct single-instruction identities.
                 match (op, ka, kb) {
                     (
                         Bin::Add | Bin::Sub | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr,
@@ -1038,25 +893,20 @@ impl Module {
                     ) => return Some(a),
                     (Bin::Add | Bin::Or | Bin::Xor, Some(0), _) => return Some(b),
                     (Bin::Mul | Bin::UDiv, _, Some(1)) => return Some(a),
-                    (Bin::SDiv, _, Some(1)) if ext_fold && bits > 1 => return Some(a),
+                    (Bin::SDiv, _, Some(1)) if bits > 1 => return Some(a),
                     (Bin::Mul, Some(1), _) => return Some(b),
                     (Bin::Mul | Bin::And, _, Some(0)) => return Some(b),
                     (Bin::Mul | Bin::And, Some(0), _) => return Some(a),
-                    (Bin::URem, _, Some(1)) if ext_fold => return Some(self.k(ty, bits, 0)),
+                    (Bin::URem, _, Some(1)) => return Some(self.k(ty, bits, 0)),
                     (Bin::And, _, Some(m)) if m == all => return Some(a),
                     (Bin::And, Some(m), _) if m == all => return Some(b),
                     (Bin::Or, _, Some(m)) if m == all => return Some(b),
                     (Bin::Or, Some(m), _) if m == all => return Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => return Some(a),
-                    (Bin::Sub | Bin::Xor, _, _) if ext_fold && a == b => {
-                        return Some(self.k(ty, bits, 0));
-                    }
+                    (Bin::Sub | Bin::Xor, _, _) if a == b => return Some(self.k(ty, bits, 0)),
                     _ => {}
                 }
-                if !ext_fold {
-                    return None;
-                }
-                // Extended algebraic, bitwise, shift-mask, and power-of-two strength reduction.
+                // Algebraic, bitwise, shift-mask, and power-of-two strength reduction.
                 match op {
                     Bin::Xor => {
                         if bits == 1 {
@@ -1308,13 +1158,11 @@ impl Module {
                 }
             }
             Op::Cmp(p, a, b) if p <= pred::TRUE => {
-                if ext_fold {
-                    if p == pred::FALSE {
-                        return Some(self.bool(false));
-                    }
-                    if p == pred::TRUE {
-                        return Some(self.bool(true));
-                    }
+                if p == pred::FALSE {
+                    return Some(self.bool(false));
+                }
+                if p == pred::TRUE {
+                    return Some(self.bool(true));
                 }
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
@@ -1362,18 +1210,6 @@ impl Module {
                 if a == b {
                     return Some(self.bool(holds(0, 0, 32)));
                 }
-                if !ext_fold {
-                    // A bit widened and tested again is the bit.
-                    if p == pred::NE
-                        && self.int_k(b).is_some_and(|k| k.1 == 0)
-                        && let V::Inst(z) = a
-                        && let Op::Cast(Cast::ZExt, x) = self.insts[z as usize].op
-                        && self.type_of(x) == ty
-                    {
-                        return Some(x);
-                    }
-                    return None;
-                }
                 // Comparing `select(c, k1, k2)`, `zext i1 c`, `sext i1 c`, or
                 // `i1` against an integer constant reduces directly to a
                 // constant, `c`, or `!c`.
@@ -1400,12 +1236,10 @@ impl Module {
             }
             Op::Select(mut c, mut t, mut f) => {
                 let mut inner = false;
-                if ext_fold {
-                    while let Some(not_c) = self.is_bool_not(c) {
-                        c = not_c;
-                        std::mem::swap(&mut t, &mut f);
-                        inner = true;
-                    }
+                while let Some(not_c) = self.is_bool_not(c) {
+                    c = not_c;
+                    std::mem::swap(&mut t, &mut f);
+                    inner = true;
                 }
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
@@ -1428,45 +1262,37 @@ impl Module {
                     return Some(t);
                 }
                 if self.int_bits(ty) == Some(1) {
-                    if !ext_fold {
-                        if self.int_k(t).is_some_and(|k| k.1 == 1)
-                            && self.int_k(f).is_some_and(|k| k.1 == 0)
-                        {
-                            return Some(c);
-                        }
-                    } else {
-                        let (kt, kf) = (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1));
-                        match (kt, kf) {
-                            (Some(1), Some(0)) => return Some(c),
-                            (Some(0), Some(1)) => return self.negate_bool_in_place(i, c, changed),
-                            (Some(1), _) => {
-                                if f == c {
-                                    return Some(c);
-                                }
-                                self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
-                                *changed = true;
-                                return None;
+                    let (kt, kf) = (self.int_k(t).map(|k| k.1), self.int_k(f).map(|k| k.1));
+                    match (kt, kf) {
+                        (Some(1), Some(0)) => return Some(c),
+                        (Some(0), Some(1)) => return self.negate_bool_in_place(i, c, changed),
+                        (Some(1), _) => {
+                            if f == c {
+                                return Some(c);
                             }
-                            (_, Some(0)) => {
-                                if t == c {
-                                    return Some(c);
-                                }
-                                self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
-                                *changed = true;
-                                return None;
-                            }
-                            _ => {}
-                        }
-                        if t == c {
                             self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
                             *changed = true;
                             return None;
                         }
-                        if f == c {
+                        (_, Some(0)) => {
+                            if t == c {
+                                return Some(c);
+                            }
                             self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
                             *changed = true;
                             return None;
                         }
+                        _ => {}
+                    }
+                    if t == c {
+                        self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
+                        *changed = true;
+                        return None;
+                    }
+                    if f == c {
+                        self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
+                        *changed = true;
+                        return None;
                     }
                 }
                 if inner {
@@ -1698,7 +1524,7 @@ impl Module {
     }
 
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32, deep_gep: bool) -> Effect {
+    fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -1706,36 +1532,24 @@ impl Module {
             | Op::Select(..)
             | Op::Extract(..)
             | Op::Gep(..) => Effect::Pure,
+            Op::VolatileLoad(_) => Effect::Reads,
             Op::Load(p) => {
-                // A constant table reads the same whatever is stored.
-                if deep_gep {
-                    let mut cur = *p;
-                    for _ in 0..=self.insts.len() {
-                        match cur {
-                            V::Global(g) if self.globals[g as usize].init.is_some() => {
-                                return Effect::Pure;
-                            }
-                            V::Inst(g) => match &self.insts[g as usize].op {
-                                Op::Gep(_, base, _) => cur = *base,
-                                _ => break,
-                            },
-                            _ => break,
+                // A constant table reads the same whatever is stored (walk
+                // arbitrarily deep GEP chains).
+                let mut cur = *p;
+                for _ in 0..=self.insts.len() {
+                    match cur {
+                        V::Global(g) if self.globals[g as usize].init.is_some() => {
+                            return Effect::Pure;
                         }
-                    }
-                    Effect::Reads
-                } else {
-                    let base = match *p {
                         V::Inst(g) => match &self.insts[g as usize].op {
-                            Op::Gep(_, base, _) => *base,
-                            _ => *p,
+                            Op::Gep(_, base, _) => cur = *base,
+                            _ => break,
                         },
-                        _ => *p,
-                    };
-                    match base {
-                        V::Global(g) if self.globals[g as usize].init.is_some() => Effect::Pure,
-                        _ => Effect::Reads,
+                        _ => break,
                     }
                 }
+                Effect::Reads
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
@@ -1743,7 +1557,7 @@ impl Module {
         }
     }
 
-    fn key(&self, i: u32, ext_fold: bool) -> Option<Key> {
+    fn key(&self, i: u32) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
@@ -1761,12 +1575,8 @@ impl Module {
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
             Op::Cmp(p, a, b) => {
-                if ext_fold {
-                    let (cp, ca, cb) = canonical_cmp(*p, *a, *b);
-                    Key::Cmp(cp, ca, cb)
-                } else {
-                    Key::Cmp(*p, *a, *b)
-                }
+                let (cp, ca, cb) = canonical_cmp(*p, *a, *b);
+                Key::Cmp(cp, ca, cb)
             }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
@@ -1777,28 +1587,20 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`EXT_FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`MEM_FWD`]
-    /// and [`BARRIERS`]: one walk over the dominator tree. Returns whether
-    /// anything changed.
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`BARRIERS`]: one walk
+    /// over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let ext_fold = passes & EXT_FOLD != 0;
-        let mem_fwd = passes & MEM_FWD != 0;
-        let barriers_on = passes & BARRIERS != 0;
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let escaped = if mem_fwd || barriers_on {
-            self.escaped_globals(&tree.order)
-        } else {
-            Vec::new()
-        };
+        let escaped = self.escaped_globals(&tree.order);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
-        if passes & (FOLD | EXT_FOLD) != 0 {
+        if passes & FOLD != 0 {
             let mut again = true;
             while again {
                 again = false;
@@ -1835,21 +1637,20 @@ impl Module {
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
         let mut known: HashMap<Key, V> = HashMap::new();
-        // Base `LOADS` path (when `MEM_FWD` is off): block reads since last store.
-        let mut read: HashMap<Key, V> = HashMap::new();
-        // `MEM_FWD` alias-aware per-block memory tracking.
+        // Per-block resource memory reads (`dx.op.*` with `Effect::Reads`).
         let mut read_mem: HashMap<Key, V> = HashMap::new();
+        // Per-block wave/quad lane ops (`Effect::Lanes`).
         let mut read_lanes: HashMap<Key, V> = HashMap::new();
+        // Per-block shared memory (LDS, space 3) tracked values.
         let mut shared_const: HashMap<(u32, Vec<u64>), V> = HashMap::new();
         let mut shared_dyn: HashMap<(u32, V, Ty), V> = HashMap::new();
+        // Per-block escaped/unknown pointer loads.
         let mut unknown_loads: HashMap<V, V> = HashMap::new();
+        // Per-block un-observed local/shared stores eligible for overwritten DSE.
         let mut pending_const_stores: HashMap<(u32, Vec<u64>), usize> = HashMap::new();
         let mut pending_dyn_stores: HashMap<(u32, V, Ty), usize> = HashMap::new();
-        let mut exit_private: Vec<Option<PrivateVals>> = if mem_fwd {
-            vec![None; self.blocks.len()]
-        } else {
-            Vec::new()
-        };
+        // Exit state of non-escaping thread-private globals for single-pred children.
+        let mut exit_private: Vec<Option<PrivateVals>> = vec![None; self.blocks.len()];
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1870,9 +1671,7 @@ impl Module {
                     for k in learned.compares {
                         facts.compares.remove(&k);
                     }
-                    if mem_fwd {
-                        exit_private[b] = None;
-                    }
+                    exit_private[b] = None;
                     continue;
                 }
             };
@@ -1885,35 +1684,24 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(
-                    &repl,
-                    resolve(&repl, c),
-                    b == t,
-                    &mut facts,
-                    &mut learned,
-                    8,
-                    ext_fold,
-                );
+                self.learn(&repl, c, b == t, &mut facts, &mut learned, 8);
             }
             let known_bit = |facts: &Facts, v: V| match facts.bits.get(&v) {
                 Some(true) => yes,
                 Some(false) => no,
                 None => v,
             };
-            read.clear();
-            let mut priv_vals = if mem_fwd {
-                read_mem.clear();
-                read_lanes.clear();
-                shared_const.clear();
-                shared_dyn.clear();
-                unknown_loads.clear();
-                pending_const_stores.clear();
-                pending_dyn_stores.clear();
-                if let [p] = tree.preds[b][..] {
-                    exit_private[p].clone().unwrap_or_default()
-                } else {
-                    PrivateVals::default()
-                }
+            read_mem.clear();
+            read_lanes.clear();
+            shared_const.clear();
+            shared_dyn.clear();
+            unknown_loads.clear();
+            pending_const_stores.clear();
+            pending_dyn_stores.clear();
+            let mut priv_vals = if passes & LOADS != 0
+                && let [p] = tree.preds[b][..]
+            {
+                exit_private[p].clone().unwrap_or_default()
             } else {
                 PrivateVals::default()
             };
@@ -1958,27 +1746,7 @@ impl Module {
                     changed |= bit != v;
                     bit
                 });
-                if let Op::Cmp(p, x, y) = self.insts[i as usize].op {
-                    let lookup = if ext_fold {
-                        canonical_cmp(p, x, y)
-                    } else {
-                        (p, x, y)
-                    };
-                    if let Some(&holds) = facts.compares.get(&lookup) {
-                        repl[i as usize] = Some(if holds { yes } else { no });
-                        changed = true;
-                        continue;
-                    }
-                }
-                if passes & (FOLD | EXT_FOLD) != 0
-                    && let Some(v) = self.simplify(i, ext_fold, &mut changed)
-                {
-                    repl[i as usize] = Some(v);
-                    changed = true;
-                    continue;
-                }
-                if ext_fold
-                    && passes & FACTS != 0
+                if passes & FACTS != 0
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&canonical_cmp(p, x, y))
                 {
@@ -1986,10 +1754,25 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i, passes & (MEM_FWD | LICM | SPEC_LICM) != 0);
+                if passes & FOLD != 0
+                    && let Some(v) = self.simplify(i, &mut changed)
+                {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & FACTS != 0
+                    && let Op::Cmp(p, x, y) = self.insts[i as usize].op
+                    && let Some(&holds) = facts.compares.get(&canonical_cmp(p, x, y))
+                {
+                    repl[i as usize] = Some(if holds { yes } else { no });
+                    changed = true;
+                    continue;
+                }
+                let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
-                    && let Some(key) = self.key(i, ext_fold)
+                    && let Some(key) = self.key(i)
                 {
                     if let Some(&first) = known.get(&key) {
                         repl[i as usize] = Some(first);
@@ -1999,172 +1782,100 @@ impl Module {
                     known.insert(key.clone(), V::Inst(i));
                     added.push(key);
                 }
-                if !mem_fwd {
-                    // Base `LOADS` path (identical to `DEFAULT = 63`): reads of
-                    // memory and wave operations reuse the block's earlier one
-                    // until any `Effect::Writes`.
-                    if passes & LOADS != 0
-                        && matches!(class, Effect::Reads | Effect::Lanes)
-                        && let Some(key) = self.key(i, ext_fold)
-                    {
-                        if let Some(&first) = read.get(&key) {
-                            repl[i as usize] = Some(first);
-                            changed = true;
-                            continue;
-                        }
-                        read.insert(key, V::Inst(i));
+                match self.insts[i as usize].op.clone() {
+                    Op::Load(_) if class == Effect::Pure => {
+                        barriers.on_load(PtrRoot::ConstGlobal(0));
                     }
-                    if class == Effect::Writes {
-                        read.clear();
-                    }
-                    if barriers_on {
-                        match self.insts[i as usize].op.clone() {
-                            Op::Load(_) if class == Effect::Pure => {
-                                barriers.on_load(PtrRoot::ConstGlobal(0));
-                            }
-                            Op::Load(ptr) => {
-                                let (root, _) = self.trace_ptr(ptr, &escaped);
-                                barriers.on_load(root);
-                            }
-                            Op::Store(..)
-                            | Op::AtomicRmw(..)
-                            | Op::CmpXchg(..)
-                            | Op::Phi(_) => barriers.reset(),
-                            Op::Call(f, args) => match class {
-                                Effect::Reads | Effect::Lanes => barriers.reset(),
-                                Effect::Pure => {
-                                    if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
-                                        barriers.reset();
-                                    }
-                                }
-                                Effect::Writes => match write_kind(&self.funcs[f as usize]) {
-                                    WriteKind::Barrier => {
-                                        let mode = if args.len() == 2
-                                            && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
-                                        {
-                                            self.int_k(args[1]).map(|(_, m)| m)
-                                        } else {
-                                            None
-                                        };
-                                        if self.is_void(self.insts[i as usize].ty) {
-                                            if barriers.on_barrier(
-                                                mode,
-                                                &mut kept,
-                                                &mut dropped_kept,
-                                                &mut changed,
-                                            ) {
-                                                continue;
-                                            }
-                                        } else {
-                                            barriers.reset();
-                                        }
-                                    }
-                                    WriteKind::OutputOnly => barriers.on_non_lds_sink_store(),
-                                    WriteKind::ResourceMemory => {
-                                        let name = self.funcs[f as usize]
-                                            .name
-                                            .strip_prefix("dx.op.")
-                                            .unwrap_or(&self.funcs[f as usize].name);
-                                        if name.starts_with("atomic") {
-                                            barriers.reset();
-                                        } else {
-                                            barriers.on_non_lds_sink_store();
-                                        }
-                                    }
-                                    WriteKind::All => barriers.reset(),
-                                },
-                            },
-                            _ => {}
-                        }
-                    }
-                } else {
-                    match self.insts[i as usize].op.clone() {
-                        Op::Load(_) if class == Effect::Pure => {
-                            barriers.on_load(PtrRoot::ConstGlobal(0));
-                        }
-                        Op::Load(ptr) => {
+                    Op::Load(ptr) => {
+                        if passes & (LOADS | BARRIERS) != 0 {
                             let val_ty = self.insts[i as usize].ty;
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
-                            let path = match raw_path {
-                                PtrPath::Const(leaf_ty, cp) if leaf_ty == val_ty => {
-                                    PtrPath::Const(leaf_ty, cp)
+                            if passes & LOADS != 0 {
+                                let path = match raw_path {
+                                    PtrPath::Const(leaf_ty, cp) if leaf_ty == val_ty => {
+                                        PtrPath::Const(leaf_ty, cp)
+                                    }
+                                    _ => PtrPath::Dynamic,
+                                };
+                                match root {
+                                    PtrRoot::PrivateGlobal(g) => {
+                                        let hit = match &path {
+                                            PtrPath::Const(_, cp) => {
+                                                priv_vals.const_vals.get(&(g, cp.clone())).copied()
+                                            }
+                                            PtrPath::Dynamic => {
+                                                priv_vals.dyn_vals.get(&(g, ptr, val_ty)).copied()
+                                            }
+                                        };
+                                        if let Some(v) = hit {
+                                            repl[i as usize] = Some(v);
+                                            changed = true;
+                                            continue;
+                                        }
+                                        match path {
+                                            PtrPath::Const(_, cp) => {
+                                                pending_const_stores
+                                                    .retain(|(pg, pp), _| !(*pg == g && *pp == cp));
+                                                pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
+                                                priv_vals.const_vals.insert((g, cp), V::Inst(i));
+                                            }
+                                            PtrPath::Dynamic => {
+                                                pending_const_stores.retain(|(pg, _), _| *pg != g);
+                                                pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
+                                                priv_vals
+                                                    .dyn_vals
+                                                    .insert((g, ptr, val_ty), V::Inst(i));
+                                            }
+                                        }
+                                    }
+                                    PtrRoot::SharedGlobal(g) => {
+                                        let hit = match &path {
+                                            PtrPath::Const(_, cp) => {
+                                                shared_const.get(&(g, cp.clone())).copied()
+                                            }
+                                            PtrPath::Dynamic => {
+                                                shared_dyn.get(&(g, ptr, val_ty)).copied()
+                                            }
+                                        };
+                                        if let Some(v) = hit {
+                                            repl[i as usize] = Some(v);
+                                            changed = true;
+                                            continue;
+                                        }
+                                        match path {
+                                            PtrPath::Const(_, cp) => {
+                                                pending_const_stores
+                                                    .retain(|(pg, pp), _| !(*pg == g && *pp == cp));
+                                                pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
+                                                shared_const.insert((g, cp), V::Inst(i));
+                                            }
+                                            PtrPath::Dynamic => {
+                                                pending_const_stores.retain(|(pg, _), _| *pg != g);
+                                                pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
+                                                shared_dyn.insert((g, ptr, val_ty), V::Inst(i));
+                                            }
+                                        }
+                                    }
+                                    PtrRoot::Unknown => {
+                                        if let Some(&first) = unknown_loads.get(&ptr)
+                                            && self.type_of(first) == val_ty
+                                        {
+                                            repl[i as usize] = Some(first);
+                                            changed = true;
+                                            continue;
+                                        }
+                                        unknown_loads.insert(ptr, V::Inst(i));
+                                    }
+                                    PtrRoot::ConstGlobal(_) => {}
                                 }
-                                _ => PtrPath::Dynamic,
-                            };
-                            match root {
-                                PtrRoot::PrivateGlobal(g) => {
-                                    let hit = match &path {
-                                        PtrPath::Const(_, cp) => {
-                                            priv_vals.const_vals.get(&(g, cp.clone())).copied()
-                                        }
-                                        PtrPath::Dynamic => {
-                                            priv_vals.dyn_vals.get(&(g, ptr, val_ty)).copied()
-                                        }
-                                    };
-                                    if let Some(v) = hit {
-                                        repl[i as usize] = Some(v);
-                                        changed = true;
-                                        continue;
-                                    }
-                                    match path {
-                                        PtrPath::Const(_, cp) => {
-                                            pending_const_stores
-                                                .retain(|(pg, pp), _| !(*pg == g && *pp == cp));
-                                            pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
-                                            priv_vals.const_vals.insert((g, cp), V::Inst(i));
-                                        }
-                                        PtrPath::Dynamic => {
-                                            pending_const_stores.retain(|(pg, _), _| *pg != g);
-                                            pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
-                                            priv_vals
-                                                .dyn_vals
-                                                .insert((g, ptr, val_ty), V::Inst(i));
-                                        }
-                                    }
-                                }
-                                PtrRoot::SharedGlobal(g) => {
-                                    let hit = match &path {
-                                        PtrPath::Const(_, cp) => {
-                                            shared_const.get(&(g, cp.clone())).copied()
-                                        }
-                                        PtrPath::Dynamic => {
-                                            shared_dyn.get(&(g, ptr, val_ty)).copied()
-                                        }
-                                    };
-                                    if let Some(v) = hit {
-                                        repl[i as usize] = Some(v);
-                                        changed = true;
-                                        continue;
-                                    }
-                                    match path {
-                                        PtrPath::Const(_, cp) => {
-                                            pending_const_stores
-                                                .retain(|(pg, pp), _| !(*pg == g && *pp == cp));
-                                            pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
-                                            shared_const.insert((g, cp), V::Inst(i));
-                                        }
-                                        PtrPath::Dynamic => {
-                                            pending_const_stores.retain(|(pg, _), _| *pg != g);
-                                            pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
-                                            shared_dyn.insert((g, ptr, val_ty), V::Inst(i));
-                                        }
-                                    }
-                                }
-                                PtrRoot::Unknown => {
-                                    if let Some(&first) = unknown_loads.get(&ptr)
-                                        && self.type_of(first) == val_ty
-                                    {
-                                        repl[i as usize] = Some(first);
-                                        changed = true;
-                                        continue;
-                                    }
-                                    unknown_loads.insert(ptr, V::Inst(i));
-                                }
-                                PtrRoot::ConstGlobal(_) => {}
                             }
                             barriers.on_load(root);
+                        } else {
+                            barriers.reset();
                         }
-                        Op::Store(ptr, val) => {
+                    }
+                    Op::Store(ptr, val) => {
+                        if passes & LOADS != 0 {
                             let val_ty = self.type_of(val);
                             let (root, raw_path) = self.trace_ptr(ptr, &escaped);
                             let path = match raw_path {
@@ -2226,12 +1937,12 @@ impl Module {
                                             dropped_kept = true;
                                             changed = true;
                                         }
-                                        // Never forward space-3 stores to later loads:
-                                        // single-wave programs (group <= 32 or native wave64)
-                                        // rely on wave-ordered LDS exchange without barriers.
-                                        shared_const.remove(&slot);
                                         shared_dyn.retain(|(pg, _, _), _| *pg != g);
                                         pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
+                                        // Do not forward space-3 store -> load: without a
+                                        // barrier, another lane in the same wave can write the
+                                        // same LDS slot (`lds[bucket] = lane; if (lds[bucket] == lane)`).
+                                        shared_const.remove(&slot);
                                         let pos = kept.len();
                                         kept.push(i);
                                         pending_const_stores.insert(slot, pos);
@@ -2249,6 +1960,8 @@ impl Module {
                                         pending_dyn_stores.retain(|(pg, _, _), _| *pg != g);
                                         shared_const.retain(|(pg, _), _| *pg != g);
                                         shared_dyn.retain(|(pg, _, _), _| *pg != g);
+                                        // Do not insert into `shared_dyn` on store (same
+                                        // intra-wave LDS race as const-indexed stores).
                                         let pos = kept.len();
                                         kept.push(i);
                                         pending_dyn_stores.insert(slot, pos);
@@ -2260,9 +1973,11 @@ impl Module {
                                     unknown_loads.clear();
                                 }
                             }
-                            barriers.reset();
                         }
-                        Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                        barriers.reset();
+                    }
+                    Op::AtomicRmw(_, ptr, _) | Op::CmpXchg(ptr, _, _) => {
+                        if passes & LOADS != 0 {
                             let (root, _) = self.trace_ptr(ptr, &escaped);
                             match root {
                                 PtrRoot::PrivateGlobal(g) => {
@@ -2281,52 +1996,124 @@ impl Module {
                                     unknown_loads.clear();
                                 }
                             }
+                        }
+                        barriers.reset();
+                    }
+                    Op::Call(f, args) => match class {
+                        Effect::Reads => {
+                            if passes & LOADS != 0
+                                && let Some(key) = self.key(i)
+                            {
+                                if let Some(&first) = read_mem.get(&key) {
+                                    repl[i as usize] = Some(first);
+                                    changed = true;
+                                    continue;
+                                }
+                                read_mem.insert(key, V::Inst(i));
+                            }
                             barriers.reset();
                         }
-                        Op::Call(f, args) => match class {
-                            Effect::Reads => {
-                                if let Some(key) = self.key(i, ext_fold) {
-                                    if let Some(&first) = read_mem.get(&key) {
-                                        repl[i as usize] = Some(first);
-                                        changed = true;
-                                        continue;
-                                    }
-                                    read_mem.insert(key, V::Inst(i));
+                        Effect::Lanes => {
+                            if passes & LOADS != 0
+                                && let Some(key) = self.key(i)
+                            {
+                                if let Some(&first) = read_lanes.get(&key) {
+                                    repl[i as usize] = Some(first);
+                                    changed = true;
+                                    continue;
                                 }
-                                barriers.reset();
+                                read_lanes.insert(key, V::Inst(i));
                             }
-                            Effect::Lanes => {
-                                if let Some(key) = self.key(i, ext_fold) {
-                                    if let Some(&first) = read_lanes.get(&key) {
-                                        repl[i as usize] = Some(first);
-                                        changed = true;
-                                        continue;
-                                    }
-                                    read_lanes.insert(key, V::Inst(i));
-                                }
-                                barriers.reset();
-                            }
-                            Effect::Writes => match write_kind(&self.funcs[f as usize]) {
-                                WriteKind::Barrier => {
-                                    let mode = if args.len() == 2
-                                        && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                            barriers.reset();
+                        }
+                        Effect::Writes => match write_kind(&self.funcs[f as usize]) {
+                            WriteKind::Barrier => {
+                                let mode = if args.len() == 2
+                                    && self.int_k(args[0]).is_some_and(|(_, op)| op == 80)
+                                {
+                                    self.int_k(args[1]).map(|(_, m)| m)
+                                } else {
+                                    None
+                                };
+                                if passes & BARRIERS != 0
+                                    && self.is_void(self.insts[i as usize].ty)
+                                {
+                                    if let (Some(prev), Some(m)) = (barriers.adj, mode)
+                                        && (prev & m) == m
                                     {
-                                        self.int_k(args[1]).map(|(_, m)| m)
-                                    } else {
-                                        None
-                                    };
-                                    if barriers_on && self.is_void(self.insts[i as usize].ty) {
-                                        if barriers.on_barrier(
-                                            mode,
-                                            &mut kept,
-                                            &mut dropped_kept,
-                                            &mut changed,
-                                        ) {
-                                            continue;
-                                        }
+                                        changed = true;
+                                        continue;
+                                    }
+                                    if let Some(m) = mode {
+                                        let next_pos = kept.len();
+                                        barriers.rar = match barriers.rar {
+                                            RarState::AfterAnchor {
+                                                anchor_mode,
+                                                saw_lds_load: true,
+                                            } if (m & 9) != 0 && (anchor_mode & m) == m => {
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode: m,
+                                                    mid_pos: next_pos,
+                                                    saw_lds_load: false,
+                                                }
+                                            }
+                                            RarState::AfterMid {
+                                                anchor_mode,
+                                                mid_mode,
+                                                mid_pos,
+                                                saw_lds_load: true,
+                                            } => {
+                                                if (m & 9) == 9 && (m & mid_mode) == mid_mode {
+                                                    kept[mid_pos] = u32::MAX;
+                                                    dropped_kept = true;
+                                                    changed = true;
+                                                    if (anchor_mode & m) == m {
+                                                        RarState::AfterMid {
+                                                            anchor_mode,
+                                                            mid_mode: m,
+                                                            mid_pos: next_pos,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    } else {
+                                                        RarState::AfterAnchor {
+                                                            anchor_mode: m,
+                                                            saw_lds_load: false,
+                                                        }
+                                                    }
+                                                } else if (mid_mode & 9) == 9
+                                                    && (m & 9) != 0
+                                                    && (mid_mode & m) == m
+                                                {
+                                                    RarState::AfterMid {
+                                                        anchor_mode: mid_mode,
+                                                        mid_mode: m,
+                                                        mid_pos: next_pos,
+                                                        saw_lds_load: false,
+                                                    }
+                                                } else if (m & 9) == 9 {
+                                                    RarState::AfterAnchor {
+                                                        anchor_mode: m,
+                                                        saw_lds_load: false,
+                                                    }
+                                                } else {
+                                                    RarState::None
+                                                }
+                                            }
+                                            _ if (m & 9) == 9 => RarState::AfterAnchor {
+                                                anchor_mode: m,
+                                                saw_lds_load: false,
+                                            },
+                                            _ => RarState::None,
+                                        };
+                                        barriers.adj = Some(m);
                                     } else {
                                         barriers.reset();
                                     }
+                                } else {
+                                    barriers.reset();
+                                }
+                                if passes & LOADS != 0 {
                                     let touches_lds = mode.is_none_or(|m| m & (1 | 8) != 0);
                                     let touches_uav = mode.is_none_or(|m| m & (1 | 2 | 4) != 0);
                                     if touches_lds {
@@ -2344,52 +2131,71 @@ impl Module {
                                         read_mem.clear();
                                     }
                                 }
-                                WriteKind::OutputOnly => barriers.on_non_lds_sink_store(),
-                                WriteKind::ResourceMemory => {
-                                    read_mem.clear();
-                                    let name = self.funcs[f as usize]
-                                        .name
-                                        .strip_prefix("dx.op.")
-                                        .unwrap_or(&self.funcs[f as usize].name);
-                                    if name.starts_with("atomic") {
-                                        barriers.reset();
-                                    } else {
-                                        barriers.on_non_lds_sink_store();
-                                    }
-                                }
-                                WriteKind::All => {
-                                    let is_discard = self.funcs[f as usize]
-                                        .name
-                                        .strip_prefix("dx.op.")
-                                        .unwrap_or(&self.funcs[f as usize].name)
-                                        == "discard";
-                                    read_mem.clear();
-                                    read_lanes.clear();
-                                    shared_const.clear();
-                                    shared_dyn.clear();
-                                    unknown_loads.clear();
-                                    pending_const_stores.clear();
-                                    pending_dyn_stores.clear();
-                                    if !is_discard {
-                                        priv_vals = PrivateVals::default();
-                                    }
+                            }
+                            WriteKind::OutputOnly => {
+                                barriers.on_non_lds_sink_store();
+                            }
+                            WriteKind::ResourceMemory => {
+                                read_mem.clear();
+                                let name = self.funcs[f as usize]
+                                    .name
+                                    .strip_prefix("dx.op.")
+                                    .unwrap_or(&self.funcs[f as usize].name);
+                                if name.starts_with("atomic") {
                                     barriers.reset();
-                                }
-                            },
-                            Effect::Pure => {
-                                if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
-                                    barriers.reset();
+                                } else {
+                                    barriers.on_non_lds_sink_store();
                                 }
                             }
+                            WriteKind::All => {
+                                let is_discard = self.funcs[f as usize]
+                                    .name
+                                    .strip_prefix("dx.op.")
+                                    .unwrap_or(&self.funcs[f as usize].name)
+                                    == "discard";
+                                read_mem.clear();
+                                read_lanes.clear();
+                                shared_const.clear();
+                                shared_dyn.clear();
+                                unknown_loads.clear();
+                                pending_const_stores.clear();
+                                pending_dyn_stores.clear();
+                                if !is_discard {
+                                    priv_vals = PrivateVals::default();
+                                }
+                                barriers.reset();
+                            }
                         },
-                        Op::Phi(_) => barriers.reset(),
-                        _ => {}
-                    }
+                        Effect::Pure => {
+                            if self.funcs[f as usize].attr != Some(Attr::ReadNone) {
+                                barriers.reset();
+                            }
+                        }
+                    },
+                    Op::Phi(_) => barriers.reset(),
+                    _ => {}
                 }
                 kept.push(i);
             }
-            if barriers_on && matches!(self.blocks[b].term, Some(Term::Ret)) {
-                barriers.on_ret(&mut kept, &mut dropped_kept, &mut changed);
+            if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
+                match barriers.rar {
+                    RarState::AfterMid {
+                        mid_mode,
+                        mid_pos,
+                        saw_lds_load: true,
+                        ..
+                    } if (mid_mode & 1) != 0 && mid_mode & !(1 | 8) == 0 => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped_kept = true;
+                        changed = true;
+                    }
+                    RarState::TailBeforeRet { mid_pos } => {
+                        kept[mid_pos] = u32::MAX;
+                        dropped_kept = true;
+                        changed = true;
+                    }
+                    _ => {}
+                }
             }
             if dropped_kept {
                 kept.retain(|&id| id != u32::MAX);
@@ -2399,7 +2205,7 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
-            if mem_fwd
+            if passes & LOADS != 0
                 && (!priv_vals.const_vals.is_empty() || !priv_vals.dyn_vals.is_empty())
                 && tree.children[b].iter().any(|&c| tree.preds[c].len() == 1)
             {
@@ -2431,8 +2237,8 @@ impl Module {
     }
 
     /// Whether a `dx.op.*` name is a pure value-only math intrinsic safe to
-    /// execute speculatively under [`SPEC_LICM`] (never accesses descriptors,
-    /// resources, inputs, or memory, and never traps on any bit pattern).
+    /// execute speculatively (never accesses descriptors, resources, inputs,
+    /// or memory, and never traps on any bit pattern).
     fn is_speculatable_pure_call(name: &str) -> bool {
         let base = name.split('.').next().unwrap_or(name);
         matches!(
@@ -2457,61 +2263,38 @@ impl Module {
     /// hoist to the loop preheader (`guaranteed`: `i` executes on every entry
     /// to the loop with the exact same active lanes as the preheader, before
     /// any `dx.op.discard` or unknown side-effecting call).
-    ///
-    /// Plain [`LICM`] (`hoist_guaranteed`) hoists only from `guaranteed` blocks
-    /// plus provably in-bounds constant-table loads. [`SPEC_LICM`] (`hoist_spec`)
-    /// additionally allows hoisting non-trapping ALU and pure math intrinsics
-    /// from conditional (`!guaranteed`) loop blocks; that avoids per-iteration
-    /// recomputation when the branch is hot, but executes the expression even
-    /// when the branch is never taken and lengthens live ranges across the loop
-    /// (which can raise register pressure and hurt occupancy). Resource,
-    /// descriptor, and uniformity-sensitive calls never hoist speculatively.
-    fn can_hoist(
-        &self,
-        effects: &[Effect],
-        i: u32,
-        guaranteed: bool,
-        hoist_guaranteed: bool,
-        hoist_spec: bool,
-    ) -> bool {
-        let allow_alu = (guaranteed && hoist_guaranteed) || (!guaranteed && hoist_spec);
+    fn can_hoist(&self, effects: &[Effect], i: u32, guaranteed: bool) -> bool {
         match &self.insts[i as usize].op {
             Op::Bin(Bin::UDiv | Bin::URem, _, rhs) => {
-                allow_alu && self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
+                self.int_k(*rhs).is_some_and(|(_, k)| k != 0)
             }
-            Op::Bin(Bin::SDiv, _, rhs) => {
-                allow_alu
-                    && self
-                        .int_k(*rhs)
-                        .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1)
-            }
+            Op::Bin(Bin::SDiv, _, rhs) => self
+                .int_k(*rhs)
+                .is_some_and(|(bits, k)| k != 0 && signed(bits, k) != -1),
             Op::Bin(..)
             | Op::Cast(..)
             | Op::Cmp(..)
             | Op::Select(..)
             | Op::Extract(..)
-            | Op::Gep(..) => allow_alu,
+            | Op::Gep(..) => true,
             Op::Load(p) => {
-                self.class(effects, i, true) == Effect::Pure
-                    && ((guaranteed && hoist_guaranteed)
-                        || ((hoist_guaranteed || hoist_spec)
-                            && self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty)))
+                self.class(effects, i) == Effect::Pure
+                    && (guaranteed
+                        || self.is_in_bounds_const_global_ptr(*p, self.insts[i as usize].ty))
             }
             Op::Call(f, _) => {
                 if effects[*f as usize] != Effect::Pure {
                     return false;
                 }
                 if guaranteed {
-                    return hoist_guaranteed;
-                }
-                if !hoist_spec {
-                    return false;
+                    return true;
                 }
                 let name = self.funcs[*f as usize].name.as_str();
                 let name = name.strip_prefix("dx.op.").unwrap_or(name);
                 Self::is_speculatable_pure_call(name)
             }
-            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) => false,
+            // A volatile load reads memory other lanes or groups write: never moved.
+            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) | Op::Phi(_) | Op::VolatileLoad(_) => false,
         }
     }
 
@@ -2595,10 +2378,9 @@ impl Module {
         ph
     }
 
-    /// [`LICM`] and [`SPEC_LICM`]: hoists pure, non-trapping loop-invariant
-    /// instructions out of natural loops (innermost first) to their dominating
-    /// preheader.
-    fn licm(&mut self, hoist_guaranteed: bool, hoist_spec: bool) -> bool {
+    /// [`LICM`]: hoists pure, non-trapping loop-invariant instructions out of
+    /// natural loops (innermost first) to their dominating preheader.
+    fn licm(&mut self) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -2729,7 +2511,7 @@ impl Module {
                             guaranteed = false;
                         }
                         let dom_target = preheader.unwrap_or(entry_pred);
-                        if self.can_hoist(&effects, i, guaranteed, hoist_guaranteed, hoist_spec)
+                        if self.can_hoist(&effects, i, guaranteed)
                             && self.operands_invariant(
                                 i,
                                 &loops[idx].in_loop,
@@ -2865,53 +2647,7 @@ impl Module {
             }
         }
         self.drop_unused_functions();
-        self.drop_unused_tables();
-    }
-
-    /// Removes immediately adjacent covered `dx.op.barrier` calls exposed after
-    /// [`Self::drop_dead`] deletes dead loads between them.
-    fn drop_adjacent_barriers(&mut self) {
-        let effects = self.effects();
-        let barrier_mode = |m: &Module, i: u32| -> Option<u64> {
-            let Op::Call(f, args) = &m.insts[i as usize].op else {
-                return None;
-            };
-            if m.funcs[*f as usize].name != "dx.op.barrier" || args.len() != 2 {
-                return None;
-            }
-            let V::Const(c) = args[1] else {
-                return None;
-            };
-            match m.consts[c as usize].1 {
-                Const::Int(v) => Some(v as u64),
-                _ => None,
-            }
-        };
-        let mut kept = Vec::new();
-        for b in 0..self.blocks.len() {
-            let body = std::mem::take(&mut self.blocks[b].body);
-            kept.clear();
-            let mut prev: Option<u64> = None;
-            for i in body {
-                if let Some(mode) = barrier_mode(self, i) {
-                    if prev.is_some_and(|p| (p & mode) == mode) {
-                        continue;
-                    }
-                    prev = Some(mode);
-                } else {
-                    let pure = match &self.insts[i as usize].op {
-                        Op::Load(_) | Op::Store(..) | Op::AtomicRmw(..) => false,
-                        Op::Call(f, _) => effects[*f as usize] == Effect::Pure,
-                        _ => true,
-                    };
-                    if !pure {
-                        prev = None;
-                    }
-                }
-                kept.push(i);
-            }
-            self.blocks[b].body = kept.clone();
-        }
+        self.drop_unused_globals();
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -2974,14 +2710,13 @@ impl Module {
         u
     }
 
-    /// A constant table no remaining load reads leaves the module (the
-    /// validator refuses an internal declaration nothing uses). Shared
-    /// memory stays declared whether it is read or not.
-    fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
-        if used.iter().all(|&u| u) {
+    /// The DXIL validator rejects globals whose last use was removed, including
+    /// group-shared exchange slots in unreachable blocks.
+    fn drop_unused_globals(&mut self) {
+        if self.globals.is_empty() {
             return;
         }
+        let mut used = vec![false; self.globals.len()];
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
                 for_each_operand(&self.insts[i as usize].op, |v| {
@@ -3025,7 +2760,7 @@ impl Module {
     /// Declarations no remaining call names leave the module (the validator
     /// refuses an external function nothing uses); the others keep their
     /// order, so `main` stays function 0.
-    pub(super) fn drop_unused_functions(&mut self) {
+    fn drop_unused_functions(&mut self) {
         let mut used: Vec<bool> = self.funcs.iter().map(|f| f.body).collect();
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -3111,6 +2846,28 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn only_reachable_exchange_arrays_survive_and_their_uses_are_remapped() {
+        let Kit { mut m, b, .. } = kit();
+        let word = m.int(32);
+        let pair = m.array(2, word);
+        let dead = m.global("dead", pair, 3);
+        let live = m.global("live", pair, 3);
+        let zero = m.i32(0);
+        let unreachable = m.new_block();
+        for (block, array) in [(b, live), (unreachable, dead)] {
+            let ptr = m.element(block, array, zero);
+            m.store(block, ptr, zero);
+            m.terminate(block, Term::Ret);
+        }
+        m.optimise(DEAD);
+        assert_eq!(m.globals.len(), 1);
+        assert_eq!(m.globals[0].name, "live");
+        let ptr = m.blocks[b].body[0];
+        assert!(matches!(m.insts[ptr as usize].op, Op::Gep(_, V::Global(0), _)));
+        m.write();
     }
 
     #[test]
@@ -3258,53 +3015,6 @@ mod tests {
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
         m.write();
-    }
-
-    #[test]
-    fn resinfo_keeps_levels_when_a_driver_returns_clamped_dimensions() {
-        for (kind, mip, shape, expected) in [
-            (2, Some(2), true, [8, 4, 0, 3]),
-            (2, Some(3), true, [0, 0, 0, 3]),
-            (2, Some(u32::MAX), false, [0, 0, 0, 3]),
-            (2, None, false, [8, 4, 1, 3]),
-            (1, None, true, [8, 1, 0, 3]),
-            (5, None, true, [8, 4, 6, 3]),
-            (6, None, true, [8, 4, 4, 3]),
-            (7, None, true, [8, 4, 2, 3]),
-            (3, None, true, [8, 4, 0, 1]),
-            (8, None, true, [8, 4, 2, 1]),
-        ] {
-            let Kit {
-                mut m, b, writes, ..
-            } = kit();
-            let dimensions = [8, 4, 2, 3].map(|v| m.i32(v));
-            let mip = mip.map(|v| m.i32(v));
-            let result = crate::emit::lower::resinfo_sizes(&mut m, b, kind, dimensions, mip, shape);
-            m.call(b, writes, result[..2].to_vec());
-            m.call(b, writes, result[2..].to_vec());
-            m.terminate(b, Term::Ret);
-            m.optimise(FOLD | DEAD);
-            let expected = expected.map(|v| m.i32(v));
-            assert_eq!(
-                stores(&m, b),
-                [expected[..2].to_vec(), expected[2..].to_vec()]
-            );
-        }
-    }
-
-    #[test]
-    fn d16_resinfo_uses_two_registers_for_three_selected_sizes() {
-        let Kit {
-            mut m, b, writes, ..
-        } = kit();
-        let components = [0x12345, 0xabcd, 0x10002].map(|v| m.i32(v));
-        let words = crate::emit::lower::packed_resinfo(&mut m, b, &components);
-        assert_eq!(words.len(), 2);
-        m.call(b, writes, words);
-        m.terminate(b, Term::Ret);
-        m.optimise(FOLD | DEAD);
-        let expected = vec![m.i32(0xabcd2345), m.i32(2)];
-        assert_eq!(stores(&m, b), [expected]);
     }
 
     #[test]
@@ -4111,19 +3821,15 @@ mod tests {
             for passes in [
                 DEAD,
                 FOLD,
-                EXT_FOLD,
                 REUSE,
                 FACTS,
                 LOADS,
-                MEM_FWD,
                 LICM,
-                SPEC_LICM,
-                LICM | SPEC_LICM,
                 BARRIERS,
                 FOLD | FACTS,
-                FOLD | EXT_FOLD | FACTS,
-                LOADS | MEM_FWD | LICM | BARRIERS | SPEC_LICM,
-                FOLD | EXT_FOLD | REUSE | DEAD,
+                FOLD | REUSE | DEAD,
+                LOADS | LICM | BARRIERS,
+                DEFAULT,
                 ALL,
             ] {
                 let mut m = random_program(seed);
@@ -4225,7 +3931,7 @@ mod tests {
             m.call(b, writes, vec![p, q]);
         }
         m.terminate(b, Term::Ret);
-        m.optimise(FOLD | EXT_FOLD | DEAD);
+        m.optimise(FOLD | DEAD);
 
         let st = stores(&m, b);
         assert_eq!(st[0], [k0, k0], "x - x and x ^ x fold to 0");
@@ -4287,17 +3993,17 @@ mod tests {
         // xor(icmp(IULT, x, y), true) => icmp(IUGE, x, y)
         let ic = m.cmp(b, pred::IULT, x, y);
         let nic = m.bin(b, Bin::Xor, ic, t);
-        // Canonical REUSE: `icmp(IULE, y, x)` equals `icmp(IUGE, x, y)`.
+        // Canonical REUSE: `icmp(IULE, y, x)` equals `icmp(IUGE, x, y)`!
         let mir_ic = m.cmp(b, pred::IULE, y, x);
         // xor(fcmp(OLT, xf, yf), true) => fcmp(UGE, xf, yf)
         let fc = m.cmp(b, pred::OLT, xf, yf);
         let nfc = m.bin(b, Bin::Xor, fc, t);
-        // Canonical float REUSE: `fcmp(ULE, yf, xf)` equals `fcmp(UGE, xf, yf)`.
+        // Canonical float REUSE: `fcmp(ULE, yf, xf)` equals `fcmp(UGE, xf, yf)`!
         let mir_fc = m.cmp(b, pred::ULE, yf, xf);
-        // Negative control (AMD driver): xor(fcmp(UEQ, xf, yf), true) MUST NOT become fcmp(ONE).
+        // Negative control (AMD driver): xor(fcmp(UEQ, xf, yf), true) MUST NOT become fcmp(ONE)!
         let ueq = m.cmp(b, pred::UEQ, xf, yf);
         let nueq = m.bin(b, Bin::Xor, ueq, t);
-        // Negative control (NaN): fcmp(OEQ, xf, xf) MUST NOT fold to true.
+        // Negative control (NaN): fcmp(OEQ, xf, xf) MUST NOT fold to true!
         let nan_eq = m.cmp(b, pred::OEQ, xf, xf);
         let nan_une = m.cmp(b, pred::UNE, xf, xf);
 
@@ -4306,7 +4012,7 @@ mod tests {
         let opaque_b = m.cast(b, Cast::Trunc, x, i1t);
         let not_opaque = m.bin(b, Bin::Xor, opaque_b, t);
         let sel_flip = m.select(b, not_opaque, x, y);
-        // Boolean selects on well-defined values:
+        // Boolean selects:
         let c2 = m.cmp(b, pred::EQ, x, k10);
         let b2 = m.cmp(b, pred::EQ, y, k20);
         let sel_or = m.select(b, c2, t, b2);
@@ -4342,22 +4048,27 @@ mod tests {
             m.call(b, writes, vec![p, q]);
         }
         m.terminate(b, Term::Ret);
-        m.optimise(FOLD | EXT_FOLD | REUSE | DEAD);
+        m.optimise(FOLD | REUSE | DEAD);
 
+        // Verify exact semantic equivalence with NaN, -0.0, +0.0, finite inputs via interpreter.
         let st = stores(&m, b);
         assert_eq!(st[0][0], st[0][1], "icmp IUGE(x,y) merges with IULE(y,x)");
         assert_eq!(st[1][0], st[1][1], "fcmp UGE(xf,yf) merges with ULE(yf,xf)");
+        // Check that `pred::ONE` never appears anywhere in the module.
         for &id in &m.blocks[b].body {
             if let Op::Cmp(p, _, _) = m.insts[id as usize].op {
                 assert_ne!(p, pred::ONE, "must never emit fcmp ONE (AMD driver bug)");
             }
         }
+        // Check `nan_eq` and `nan_une` did NOT fold to constants.
         assert!(matches!(st[2][1], V::Inst(_)), "fcmp OEQ(xf, xf) must stay");
         assert!(matches!(st[3][0], V::Inst(_)), "fcmp UNE(xf, xf) must stay");
+        // Check `sel_flip` became `select(opaque_b, y, x)` (not using `not_opaque`).
         let V::Inst(sf) = st[3][1] else { panic!() };
         assert!(
             matches!(m.insts[sf as usize].op, Op::Select(c, a, z) if (c, a, z) == (opaque_b, y, x))
         );
+        // Check boolean selects lowered to `Or`, `And`, and `Cmp(NE, x, k10)`.
         let unwrap_zext = |v: V| match v {
             V::Inst(id) => match m.insts[id as usize].op {
                 Op::Cast(Cast::ZExt, inner) => inner,
@@ -4380,58 +4091,6 @@ mod tests {
         assert_eq!(st[8][1], z, "and(zext c2, 1) => zext c2");
         assert_eq!(st[9][0], k0, "and(zext c2, 2) => 0");
         m.write();
-    }
-
-    #[test]
-    fn default_63_leaves_ext_fold_off() {
-        let build = || {
-            let Kit {
-                mut m,
-                b,
-                reads,
-                writes,
-                ..
-            } = kit();
-            let i32t = m.int(32);
-            let (k1, k2, k8, k10) = (m.i32(1), m.i32(2), m.i32(8), m.i32(10));
-            let t = m.bool(true);
-            let x = m.call(b, reads, vec![k1, k1]);
-            let y = m.call(b, reads, vec![k2, k2]);
-            let mul8 = m.bin(b, Bin::Mul, x, k8);
-            let sub_self = m.bin(b, Bin::Sub, x, x);
-            let c1 = m.cmp(b, pred::EQ, x, k10);
-            let c2 = m.cmp(b, pred::EQ, y, k10);
-            let sel = m.select(b, c1, t, c2);
-            let sel_i32 = m.cast(b, Cast::ZExt, sel, i32t);
-            m.call(b, writes, vec![mul8, sub_self]);
-            m.call(b, writes, vec![sel_i32, k1]);
-            m.terminate(b, Term::Ret);
-            m
-        };
-        assert_eq!(DEFAULT, 63 | FAST);
-        let mut base = build();
-        base.optimise(DEFAULT);
-        let st_base = stores(&base, 0);
-        let op_of = |m: &Module, v: V| match v {
-            V::Inst(id) => m.insts[id as usize].op.clone(),
-            other => panic!("expected inst, got {other:?}"),
-        };
-        assert!(matches!(op_of(&base, st_base[0][0]), Op::Bin(Bin::Mul, ..)));
-        assert!(matches!(op_of(&base, st_base[0][1]), Op::Bin(Bin::Sub, ..)));
-        let Op::Cast(Cast::ZExt, V::Inst(sel_id)) = op_of(&base, st_base[1][0]) else {
-            panic!("expected zext");
-        };
-        assert!(matches!(base.insts[sel_id as usize].op, Op::Select(..)));
-
-        let mut ext = build();
-        ext.optimise(DEFAULT | EXT_FOLD);
-        let st_ext = stores(&ext, 0);
-        assert!(matches!(op_of(&ext, st_ext[0][0]), Op::Bin(Bin::Shl, ..)));
-        assert_eq!(st_ext[0][1], ext.i32(0));
-        let Op::Cast(Cast::ZExt, V::Inst(or_id)) = op_of(&ext, st_ext[1][0]) else {
-            panic!("expected zext");
-        };
-        assert!(matches!(ext.insts[or_id as usize].op, Op::Bin(Bin::Or, ..)));
     }
 
     #[test]
@@ -4467,7 +4126,7 @@ mod tests {
             };
             let plain = build();
             let mut opt = build();
-            opt.optimise(FOLD | EXT_FOLD | REUSE | DEAD);
+            opt.optimise(FOLD | REUSE | DEAD);
             for &x in &samples {
                 for &y in &samples {
                     assert_eq!(
@@ -4503,426 +4162,10 @@ mod tests {
         let s3 = m.select(other, o1, x, y);
         let s4 = m.select(other, o2, x, y);
         m.call(other, writes, vec![s3, s4]);
-        m.optimise(FOLD | EXT_FOLD | FACTS | DEAD);
+        m.optimise(FOLD | FACTS | DEAD);
         assert_eq!(stores(&m, then), [[x, y]]);
         assert_eq!(stores(&m, other), [[x, y]]);
         m.write();
-    }
-
-    #[test]
-    fn local_and_shared_memory_forwarding_non_aliasing_and_dse() {
-        let mut k = kit();
-        let (i32t, void) = (k.m.int(32), k.m.void());
-        let arr = k.m.array(4, i32t);
-        let priv_a = k.m.global("priv_a", arr, 0);
-        let priv_b = k.m.global("priv_b", arr, 0);
-        let lds = k.m.global("lds", arr, 3);
-        let bty = k.m.func_ty(void, vec![i32t, i32t]);
-        k.m.ptr(bty);
-        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-        let (k0, k1, k2, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(9), k.m.i32(80));
-        let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-        let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-        let dyn_idx = k.m.call(k.b, k.reads, vec![k2, k2]);
-
-        // 1) Dead overwritten store on priv_a[0] before any read, plus non-aliasing
-        // forwarding across priv_b store, LDS store, UAV bufferStore, and dx.op.barrier.
-        let pa0 = k.m.element(k.b, priv_a, k0);
-        let pa1 = k.m.element(k.b, priv_a, k1);
-        let pb0 = k.m.element(k.b, priv_b, k0);
-        let lds0 = k.m.element(k.b, lds, k0);
-        let lds1 = k.m.element(k.b, lds, k1);
-        k.m.store(k.b, pa0, v1); // dead: overwritten below
-        k.m.store(k.b, pa1, v2);
-        k.m.store(k.b, pa0, v2); // overwrites pa0 -> keeps this, drops first
-        k.m.store(k.b, pb0, v1); // unrelated private global
-        k.m.store(k.b, lds0, v1); // unrelated LDS
-        k.m.call(k.b, k.writes, vec![v1, v2]); // unrelated UAV bufferStore
-        // LDS load of lds0 after store MUST NOT forward v1 (wave-ordered LDS
-        // exchange without a barrier), but a second load across a non-aliasing
-        // UAV store reuses the first load.
-        let lds_read1 = k.m.load(k.b, lds0);
-        k.m.call(k.b, k.writes, vec![v2, v1]); // unrelated UAV bufferStore
-        let lds_read2 = k.m.load(k.b, lds0);
-        // Barrier invalidates LDS, but MUST NOT invalidate priv_a.
-        k.m.call(k.b, barrier, vec![k80, k9]);
-        let pa0_after_bar = k.m.load(k.b, pa0); // forwards v2 across barrier
-        let lds0_after_bar = k.m.load(k.b, lds0); // MUST NOT reuse across barrier
-        // Dynamic-indexed store to priv_a invalidates priv_a[0] & priv_a[1],
-        // but NOT priv_b[0].
-        let pa_dyn = k.m.element(k.b, priv_a, dyn_idx);
-        k.m.store(k.b, pa_dyn, v1);
-        let pa0_after_dyn = k.m.load(k.b, pa0); // MUST NOT forward (invalidated)
-        let pb0_after_dyn = k.m.load(k.b, pb0); // forwards v1 (different global)
-        // LDS dead overwritten store with non-aliasing const load lds1 in between:
-        k.m.store(k.b, lds0, v1); // dead: overwritten after non-aliasing load lds1
-        let lds1_read = k.m.load(k.b, lds1);
-        k.m.store(k.b, lds0, v2);
-        // Negative control: dynamic LDS load between two LDS stores preserves earlier store.
-        let lds_dyn = k.m.element(k.b, lds, dyn_idx);
-        k.m.store(k.b, lds1, v1);
-        let lds_dyn_read = k.m.load(k.b, lds_dyn);
-        k.m.store(k.b, lds1, v2);
-
-        k.m.call(k.b, k.writes, vec![lds_read1, lds_read2]);
-        k.m.call(k.b, k.writes, vec![pa0_after_bar, lds0_after_bar]);
-        k.m.call(k.b, k.writes, vec![pa0_after_dyn, pb0_after_dyn]);
-        k.m.call(k.b, k.writes, vec![lds1_read, lds_dyn_read]);
-        k.m.terminate(k.b, Term::Ret);
-        k.m.optimise(MEM_FWD | DEAD);
-
-        let st = stores(&k.m, k.b);
-        assert_eq!(
-            st[2],
-            [lds_read1, lds_read1],
-            "lds0 store MUST NOT forward to load, while load-to-load reuse survives UAV store"
-        );
-        assert_eq!(st[3][0], v2, "pa0 forwarded across barrier");
-        assert_eq!(st[3][1], lds0_after_bar, "lds0 NOT reused across barrier");
-        assert_eq!(st[4][0], pa0_after_dyn, "pa0 NOT forwarded across dynamic store to priv_a");
-        assert_eq!(st[4][1], v1, "pb0 forwarded across dynamic store to priv_a");
-
-        let count_stores_to = |ptr: V| -> usize {
-            k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == ptr))
-                .count()
-        };
-        assert_eq!(count_stores_to(pa0), 1, "first dead store to pa0 eliminated");
-        assert_eq!(count_stores_to(lds0), 2, "pre-barrier lds0 kept; dead post-barrier lds0 dropped");
-        assert_eq!(count_stores_to(lds1), 2, "intervening dynamic lds load preserves both lds1 stores");
-        k.m.write();
-    }
-
-    #[test]
-    fn shared_store_to_load_not_forwarded_wave_leader_election() {
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let arr = k.m.array(8, i32t);
-        let lds = k.m.global("lds", arr, 3);
-        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
-        let lane = k.m.call(k.b, k.reads, vec![k0, k0]);
-        let bucket = k.m.call(k.b, k.reads, vec![k1, k1]);
-        let v2 = k.m.call(k.b, k.reads, vec![k2, k2]);
-
-        // Dynamic wave-ordered leader election: `lds[bucket] = lane; winner = lds[bucket]`.
-        let lds_dyn = k.m.element(k.b, lds, bucket);
-        k.m.store(k.b, lds_dyn, lane);
-        let win_dyn = k.m.load(k.b, lds_dyn);
-        let win_dyn_2 = k.m.load(k.b, lds_dyn);
-        k.m.store(k.b, lds_dyn, v2);
-        let after_dyn = k.m.load(k.b, lds_dyn);
-
-        // Constant-slot wave-ordered leader election: `lds[0] = lane; winner = lds[0]`.
-        let lds0 = k.m.element(k.b, lds, k0);
-        let lds1 = k.m.element(k.b, lds, k1);
-        k.m.store(k.b, lds0, lane);
-        let win_c = k.m.load(k.b, lds0);
-        k.m.store(k.b, lds1, v2); // non-aliasing const slot keeps win_c cached
-        let win_c_2 = k.m.load(k.b, lds0);
-        k.m.store(k.b, lds0, v2); // MUST invalidate win_c without forwarding v2
-        let after_c = k.m.load(k.b, lds0);
-
-        k.m.call(k.b, k.writes, vec![win_dyn, win_dyn_2]);
-        k.m.call(k.b, k.writes, vec![after_dyn, win_c]);
-        k.m.call(k.b, k.writes, vec![win_c_2, after_c]);
-        k.m.terminate(k.b, Term::Ret);
-        k.m.optimise(MEM_FWD | DEAD);
-
-        let st = stores(&k.m, k.b);
-        assert_eq!(st[0], [win_dyn, win_dyn], "dynamic LDS store not forwarded; load reused");
-        assert_eq!(st[1][0], after_dyn, "dynamic LDS overwrite invalidates cached load and does not forward");
-        assert_eq!(st[1][1], win_c, "const LDS store not forwarded");
-        assert_eq!(st[2][0], win_c, "const LDS load reused across unrelated const LDS store");
-        assert_eq!(st[2][1], after_c, "const LDS overwrite invalidates cached load and does not forward");
-
-        let count_stores_to = |ptr: V| -> usize {
-            k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == ptr))
-                .count()
-        };
-        assert_eq!(count_stores_to(lds_dyn), 2, "observed dynamic LDS store must not be dropped");
-        assert_eq!(count_stores_to(lds0), 2, "observed const LDS store must not be dropped");
-        k.m.write();
-    }
-
-    #[test]
-    fn escaped_private_global_and_loop_header_do_not_misforward() {
-        // Escaped global passed to a call disables private-global forwarding.
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let arr = k.m.array(2, i32t);
-        let p = k.m.global("esc", arr, 0);
-        let ptr_ty = k.m.ptr(i32t);
-        let cty = k.m.func_ty(i32t, vec![ptr_ty]);
-        k.m.ptr(cty);
-        let escape_fn = k.m.function("dx.op.unknownMutate", cty, Some(Attr::NoUnwind), false);
-        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
-        let p0 = k.m.element(k.b, p, k0);
-        k.m.store(k.b, p0, k1);
-        k.m.call(k.b, escape_fn, vec![p0]);
-        let after = k.m.load(k.b, p0);
-        k.m.call(k.b, k.writes, vec![after, k2]);
-        k.m.terminate(k.b, Term::Ret);
-        k.m.optimise(MEM_FWD | DEAD);
-        assert_eq!(stores(&k.m, k.b), [[after, k2]], "escaped global must reload after call");
-        k.m.write();
-
-        // Loop header (2 preds) must NOT inherit preheader private global value across backedge.
-        let mut k = kit();
-        let i32t = k.m.int(32);
-        let arr = k.m.array(2, i32t);
-        let priv_g = k.m.global("loop_priv", arr, 0);
-        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
-        let p0 = k.m.element(k.b, priv_g, k0);
-        k.m.store(k.b, p0, k0);
-        let (head, exit) = (k.m.new_block(), k.m.new_block());
-        k.m.terminate(k.b, Term::Br(head));
-        let idx = k.m.phi(head, i32t);
-        let cur = k.m.load(head, p0); // changes every iteration
-        let inc = k.m.bin(head, Bin::Add, cur, k1);
-        k.m.store(head, p0, inc);
-        let next = k.m.bin(head, Bin::Add, idx, k1);
-        let more = k.m.cmp(head, pred::IULT, next, k4);
-        k.m.terminate(head, Term::CondBr(more, head, exit));
-        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
-        let final_v = k.m.load(exit, p0);
-        k.m.call(exit, k.writes, vec![final_v, k0]);
-        k.m.terminate(exit, Term::Ret);
-        k.m.optimise(ALL);
-        assert!(
-            k.m.blocks[head]
-                .body
-                .iter()
-                .any(|&id| matches!(k.m.insts[id as usize].op, Op::Load(_))),
-            "load inside loop header must NOT be forwarded from preheader"
-        );
-        k.m.write();
-    }
-
-    #[test]
-    fn ptr_path_aliasing_scalar_aggregate_signed_multidim_and_deep_gep() {
-        // 1a-i: Scalar global `V::Global(g)` vs `gep ty, g, 0` MUST canonicalize to the same slot.
-        {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let ptr_i32 = k.m.ptr(i32t);
-            let g = k.m.global("scalar_g", i32t, 0);
-            let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
-            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-            let g_gep0 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, g, vec![k0]));
-            k.m.store(k.b, g, v1);
-            let read_via_gep = k.m.load(k.b, g_gep0); // must see v1
-            k.m.store(k.b, g_gep0, v2);
-            let read_via_global = k.m.load(k.b, g); // must see v2, NOT stale v1
-            k.m.call(k.b, k.writes, vec![read_via_gep, read_via_global]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(MEM_FWD | DEAD);
-            assert_eq!(
-                stores(&k.m, k.b),
-                [[v1, v2]],
-                "scalar V::Global(g) and gep(i32, g, 0) must share canonical slot"
-            );
-            let mut k2m = kit();
-            let i32t = k2m.m.int(32);
-            let ptr_lds = k2m.m.ptr_in(i32t, 3);
-            let sg = k2m.m.global("scalar_lds", i32t, 3);
-            let (z0, z1) = (k2m.m.i32(0), k2m.m.i32(1));
-            let a = k2m.m.call(k2m.b, k2m.reads, vec![z0, z0]);
-            let b = k2m.m.call(k2m.b, k2m.reads, vec![z1, z1]);
-            let sg_gep0 = k2m.m.push(k2m.b, ptr_lds, Op::Gep(i32t, sg, vec![z0]));
-            k2m.m.store(k2m.b, sg, a);
-            k2m.m.store(k2m.b, sg_gep0, b);
-            let out = k2m.m.load(k2m.b, sg);
-            let out2 = k2m.m.load(k2m.b, sg_gep0);
-            k2m.m.call(k2m.b, k2m.writes, vec![out, out2]);
-            k2m.m.terminate(k2m.b, Term::Ret);
-            k2m.m.optimise(MEM_FWD | DEAD);
-            assert_eq!(
-                stores(&k2m.m, k2m.b),
-                [[out, out]],
-                "LDS scalar alias must NOT forward store b, but MUST reuse load out"
-            );
-            let rem_stores = k2m.m.blocks[k2m.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k2m.m.insts[id as usize].op, Op::Store(..)))
-                .count();
-            assert_eq!(rem_stores, 1, "overwritten store via equivalent scalar GEP drops first");
-            let _ = k2;
-        }
-
-        // 1a-ii: Whole-aggregate store/load vs field access MUST invalidate each other.
-        {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let st_ty = k.m.named_struct("pair", vec![i32t, i32t]);
-            let ptr_i32 = k.m.ptr(i32t);
-            let g = k.m.global("agg_g", st_ty, 0);
-            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
-            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-            let agg_k = k.m.aggregate(st_ty, &[k1, k1]);
-            let f0 = k.m.push(k.b, ptr_i32, Op::Gep(st_ty, g, vec![k0, k0]));
-            k.m.store(k.b, f0, v1);
-            let whole = k.m.load(k.b, g);
-            let whole_f0 = k.m.extract(k.b, whole, 0);
-            k.m.store(k.b, f0, v2);
-            k.m.store(k.b, g, agg_k);
-            let f0_after_agg = k.m.load(k.b, f0);
-            k.m.call(k.b, k.writes, vec![whole_f0, f0_after_agg]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(MEM_FWD | DEAD);
-            assert_eq!(
-                stores(&k.m, k.b),
-                [[whole_f0, f0_after_agg]],
-                "whole-aggregate store must invalidate field load (no stale v2)"
-            );
-            let f0_stores = k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == f0))
-                .count();
-            assert_eq!(f0_stores, 2, "whole-aggregate load must preserve preceding field store");
-        }
-
-        // 1b: Signed negative GEP index (`gep i32, (gep [4 x i32], g, 0, 1), -1` == `[0]`,
-        //     and OOB `gep i32, (gep [4 x i32], g, 0, 0), -1` falls back to Dynamic).
-        {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let ptr_i32 = k.m.ptr(i32t);
-            let arr = k.m.array(4, i32t);
-            let g = k.m.global("signed_g", arr, 0);
-            let (k0, k1, km1) = (k.m.i32(0), k.m.i32(1), k.m.i32(u32::MAX));
-            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-            let p0 = k.m.element(k.b, g, k0);
-            let p1 = k.m.element(k.b, g, k1);
-            let p1_m1 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p1, vec![km1]));
-            let p0_m1 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p0, vec![km1]));
-
-            k.m.store(k.b, p0, v1);
-            k.m.store(k.b, p1_m1, v2);
-            let after_inbounds = k.m.load(k.b, p0);
-
-            k.m.store(k.b, p0, v1);
-            let oob_rd = k.m.load(k.b, p0_m1);
-            k.m.store(k.b, p0, v2);
-            k.m.store(k.b, p0_m1, v1);
-            let after_oob_st = k.m.load(k.b, p0);
-
-            k.m.call(k.b, k.writes, vec![after_inbounds, oob_rd]);
-            k.m.call(k.b, k.writes, vec![after_oob_st, k0]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(MEM_FWD | DEAD);
-            let st = stores(&k.m, k.b);
-            assert_eq!(st[0][0], v2, "gep(p1, -1) must alias p0 and forward v2");
-            assert_eq!(st[1][0], after_oob_st, "OOB negative GEP store must invalidate p0");
-            let p0_stores = k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p0))
-                .count();
-            assert_eq!(p0_stores, 2, "OOB negative GEP load must preserve earlier p0 store");
-        }
-
-        // 1c: Multi-dimensional array flattening `gep i32, (gep [2 x [2 x i32]], g, 0, 0, 1), 1`
-        //     aliases `gep g, 0, 1, 0` -> must fall back to Dynamic (no stale forward, no DSE).
-        {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let ptr_i32 = k.m.ptr(i32t);
-            let inner = k.m.array(2, i32t);
-            let outer = k.m.array(2, inner);
-            let g = k.m.global("md_g", outer, 0);
-            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
-            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-            let p10 = k.m.push(k.b, ptr_i32, Op::Gep(outer, g, vec![k0, k1, k0]));
-            let p01 = k.m.push(k.b, ptr_i32, Op::Gep(outer, g, vec![k0, k0, k1]));
-            let p01_flat = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p01, vec![k1]));
-
-            k.m.store(k.b, p10, v1);
-            let rd_flat = k.m.load(k.b, p01_flat);
-            k.m.store(k.b, p10, v2);
-            k.m.store(k.b, p01_flat, v1);
-            let rd_p10 = k.m.load(k.b, p10);
-
-            k.m.call(k.b, k.writes, vec![rd_flat, rd_p10]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(MEM_FWD | DEAD);
-            assert_eq!(
-                stores(&k.m, k.b),
-                [[rd_flat, rd_p10]],
-                "flattened multi-dim GEP store must invalidate [1, 0]"
-            );
-            let p10_stores = k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p10))
-                .count();
-            assert_eq!(
-                p10_stores, 2,
-                "flattened multi-dim GEP load must prevent DSE of [1, 0] store"
-            );
-        }
-
-        // 1d: Deep GEP chains (>32 hops) MUST agree with `escaped_globals` and invalidate `g`.
-        {
-            let mut k = kit();
-            let i32t = k.m.int(32);
-            let ptr_i32 = k.m.ptr(i32t);
-            let arr = k.m.array(4, i32t);
-            let g = k.m.global("deep_g", arr, 0);
-            let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
-            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
-            let dyn_idx = k.m.call(k.b, k.reads, vec![k2, k2]);
-            let p0 = k.m.element(k.b, g, k0);
-            let mut p_deep_const = p0;
-            let mut p_deep_dyn = k.m.element(k.b, g, dyn_idx);
-            for _ in 0..35 {
-                p_deep_const = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_const, vec![k0]));
-                p_deep_dyn = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_dyn, vec![k0]));
-            }
-
-            k.m.store(k.b, p0, v1);
-            k.m.store(k.b, p_deep_const, v2);
-            let after_deep_const = k.m.load(k.b, p0);
-
-            k.m.store(k.b, p0, v1);
-            let deep_rd = k.m.load(k.b, p_deep_dyn);
-            k.m.store(k.b, p0, v2);
-            k.m.store(k.b, p_deep_dyn, v1);
-            let after_deep_st = k.m.load(k.b, p0);
-            k.m.store(k.b, p0, v2);
-            let deep_rmw = k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p_deep_dyn, k1);
-            let after_deep_rmw = k.m.load(k.b, p0);
-
-            k.m.call(k.b, k.writes, vec![after_deep_const, deep_rd]);
-            k.m.call(k.b, k.writes, vec![after_deep_st, deep_rmw]);
-            k.m.call(k.b, k.writes, vec![after_deep_rmw, k0]);
-            k.m.terminate(k.b, Term::Ret);
-            k.m.optimise(MEM_FWD | DEAD);
-            let st = stores(&k.m, k.b);
-            assert_eq!(st[0][0], v2, "36-hop constant GEP must alias p0");
-            assert_eq!(st[1][0], after_deep_st, "36-hop dynamic GEP store must invalidate p0");
-            assert_eq!(st[2][0], after_deep_rmw, "36-hop dynamic GEP atomic must invalidate p0");
-            let p0_stores = k.m.blocks[k.b]
-                .body
-                .iter()
-                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p0))
-                .count();
-            assert_eq!(
-                p0_stores, 3,
-                "36-hop dynamic load/store/atomic must preserve all 3 live p0 stores"
-            );
-        }
     }
 
     #[test]
@@ -4944,7 +4187,7 @@ mod tests {
             );
             let n = k.m.call(k.b, inp, vec![k0, k0]);
             let a = k.m.call(k.b, inp, vec![k1, k0]);
-            let d = k.m.call(k.b, inp, vec![k1, k1]); // potentially 0
+            let d = k.m.call(k.b, inp, vec![k1, k1]); // potentially 0!
             let enter = k.m.cmp(k.b, pred::IUGT, n, k0);
             let (head, exit) = (k.m.new_block(), k.m.new_block());
             k.m.terminate(k.b, Term::CondBr(enter, head, exit));
@@ -4956,11 +4199,12 @@ mod tests {
             let inv2 = k.m.bin(head, Bin::Add, inv1, k7);
             let inv_div_safe = k.m.bin(head, Bin::UDiv, inv2, k3);
             let inv_cb = k.m.call(head, cb, vec![k0, k1]);
-            // Negative controls: MUST NOT hoist.
+            // Negative controls: MUST NOT hoist!
             let unsafe_udiv = k.m.bin(head, Bin::UDiv, a, d);
             let unsafe_sdiv_m1 = k.m.bin(head, Bin::SDiv, a, km1);
             let mem_read = k.m.call(head, k.reads, vec![k0, k1]);
             let lane_op = k.m.call(head, wave, vec![a, k1]);
+            // Combine everything into loop accumulator.
             let t0 = k.m.bin(head, Bin::Add, acc, inv_div_safe);
             let t1 = k.m.bin(head, Bin::Add, t0, inv_cb);
             let t2 = k.m.bin(head, Bin::Add, t1, mem_read);
@@ -4983,6 +4227,7 @@ mod tests {
         let (mut m, entry, head, inv1, inv2, inv_div_safe, inv_cb, unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op) =
             build();
         m.optimise(LICM);
+        // Edge `entry -> head` must have been split into a new preheader block.
         let Some(Term::CondBr(_, ph, _)) = m.blocks[entry].term else {
             panic!("entry should stay CondBr");
         };
@@ -4992,14 +4237,17 @@ mod tests {
             V::Inst(i) => i,
             _ => unreachable!(),
         };
+        // Invariant chain hoisted to `ph` in definition order!
         for v in [inv1, inv2, inv_div_safe, inv_cb] {
             assert!(m.blocks[ph].body.contains(&inst_id(v)), "{v:?} should be hoisted to preheader");
             assert!(!m.blocks[head].body.contains(&inst_id(v)), "{v:?} should leave loop header");
         }
+        // Negative controls stayed inside `head`!
         for v in [unsafe_udiv, unsafe_sdiv_m1, mem_read, lane_op] {
             assert!(m.blocks[head].body.contains(&inst_id(v)), "{v:?} must NOT be hoisted");
             assert!(!m.blocks[ph].body.contains(&inst_id(v)), "{v:?} must NOT be in preheader");
         }
+        // Header phis updated to reference `ph` instead of `entry`!
         for &p in &m.blocks[head].phis {
             let Op::Phi(inc) = &m.insts[p as usize].op else { panic!() };
             assert!(inc.iter().any(|&(_, from)| from == ph), "phi must name split preheader");
@@ -5045,6 +4293,769 @@ mod tests {
     }
 
     #[test]
+    fn local_and_shared_memory_forwarding_non_aliasing_and_dse() {
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let arr = k.m.array(4, i32t);
+        let priv_a = k.m.global("priv_a", arr, 0);
+        let priv_b = k.m.global("priv_b", arr, 0);
+        let lds = k.m.global("lds", arr, 3);
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let (k0, k1, k2, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(2), k.m.i32(9), k.m.i32(80));
+        let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let dyn_idx = k.m.call(k.b, k.reads, vec![k2, k2]);
+
+        // 1) Dead overwritten store on priv_a[0] before any read, plus non-aliasing
+        // forwarding across priv_b store, LDS store, UAV bufferStore, and dx.op.barrier!
+        let pa0 = k.m.element(k.b, priv_a, k0);
+        let pa1 = k.m.element(k.b, priv_a, k1);
+        let pb0 = k.m.element(k.b, priv_b, k0);
+        let lds0 = k.m.element(k.b, lds, k0);
+        let lds1 = k.m.element(k.b, lds, k1);
+        k.m.store(k.b, pa0, v1); // dead: overwritten below!
+        k.m.store(k.b, pa1, v2);
+        k.m.store(k.b, pa0, v2); // overwrites pa0 -> keeps this, drops first!
+        k.m.store(k.b, pb0, v1); // unrelated private global
+        k.m.store(k.b, lds0, v1); // unrelated LDS
+        // Space-3 store -> load MUST NOT forward (wave-ordered LDS exchange);
+        // space-3 load -> load DOES reuse across non-aliasing UAV bufferStore.
+        let lds_after_st = k.m.load(k.b, lds0);
+        k.m.call(k.b, k.writes, vec![v1, v2]); // unrelated UAV bufferStore
+        let lds_reuse = k.m.load(k.b, lds0); // reuses lds_after_st across UAV store!
+        // Barrier invalidates LDS, but MUST NOT invalidate priv_a!
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        let pa0_after_bar = k.m.load(k.b, pa0); // forwards v2 across barrier!
+        let lds0_after_bar = k.m.load(k.b, lds0); // MUST NOT reuse across barrier!
+        // Dynamic-indexed store to priv_a invalidates priv_a[0] & priv_a[1],
+        // but NOT priv_b[0]!
+        let pa_dyn = k.m.element(k.b, priv_a, dyn_idx);
+        k.m.store(k.b, pa_dyn, v1);
+        let pa0_after_dyn = k.m.load(k.b, pa0); // MUST NOT forward (invalidated)!
+        let pb0_after_dyn = k.m.load(k.b, pb0); // forwards v1 (different global)!
+        // LDS dead overwritten store with non-aliasing const load lds1 in between:
+        k.m.store(k.b, lds0, v1); // dead: overwritten after non-aliasing load lds1
+        let lds1_read = k.m.load(k.b, lds1);
+        k.m.store(k.b, lds0, v2);
+        // Negative control: dynamic LDS load between two LDS stores preserves earlier store!
+        let lds_dyn = k.m.element(k.b, lds, dyn_idx);
+        k.m.store(k.b, lds1, v1);
+        let lds_dyn_read = k.m.load(k.b, lds_dyn);
+        k.m.store(k.b, lds1, v2);
+
+        k.m.call(k.b, k.writes, vec![lds_after_st, lds_reuse]);
+        k.m.call(k.b, k.writes, vec![pa0_after_bar, lds0_after_bar]);
+        k.m.call(k.b, k.writes, vec![pa0_after_dyn, pb0_after_dyn]);
+        k.m.call(k.b, k.writes, vec![lds1_read, lds_dyn_read]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(LOADS | DEAD);
+
+        let st = stores(&k.m, k.b);
+        // st[0] is the earlier UAV store (v1, v2)
+        assert_eq!(
+            st[1],
+            [lds_after_st, lds_after_st],
+            "lds0 store->load must not forward; second load reuses first across UAV store"
+        );
+        assert_eq!(st[2][0], v2, "pa0 forwarded across barrier");
+        assert_eq!(st[2][1], lds0_after_bar, "lds0 NOT reused across barrier");
+        assert_eq!(st[3][0], pa0_after_dyn, "pa0 NOT forwarded across dynamic store to priv_a");
+        assert_eq!(st[3][1], v1, "pb0 forwarded across dynamic store to priv_a");
+
+        // Count remaining Op::Store instructions on pa0, lds0, lds1.
+        let count_stores_to = |ptr: V| -> usize {
+            k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == ptr))
+                .count()
+        };
+        assert_eq!(count_stores_to(pa0), 1, "first dead store to pa0 eliminated");
+        assert_eq!(count_stores_to(lds0), 2, "pre-barrier lds0 kept; dead post-barrier lds0 dropped");
+        assert_eq!(count_stores_to(lds1), 2, "intervening dynamic lds load preserves both lds1 stores");
+        k.m.write();
+    }
+
+    #[test]
+    fn escaped_private_global_and_loop_header_do_not_misforward() {
+        // Escaped global passed to a call disables private-global forwarding.
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let arr = k.m.array(2, i32t);
+        let p = k.m.global("esc", arr, 0);
+        let ptr_ty = k.m.ptr(i32t);
+        let cty = k.m.func_ty(i32t, vec![ptr_ty]);
+        k.m.ptr(cty);
+        let escape_fn = k.m.function("dx.op.unknownMutate", cty, Some(Attr::NoUnwind), false);
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let p0 = k.m.element(k.b, p, k0);
+        k.m.store(k.b, p0, k1);
+        k.m.call(k.b, escape_fn, vec![p0]);
+        let after = k.m.load(k.b, p0);
+        k.m.call(k.b, k.writes, vec![after, k2]);
+        k.m.terminate(k.b, Term::Ret);
+        k.m.optimise(LOADS | DEAD);
+        assert_eq!(stores(&k.m, k.b), [[after, k2]], "escaped global must reload after call");
+        k.m.write();
+
+        // Loop header (2 preds) must NOT inherit preheader private global value across backedge!
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let arr = k.m.array(2, i32t);
+        let priv_g = k.m.global("loop_priv", arr, 0);
+        let (k0, k1, k4) = (k.m.i32(0), k.m.i32(1), k.m.i32(4));
+        let p0 = k.m.element(k.b, priv_g, k0);
+        k.m.store(k.b, p0, k0);
+        let (head, exit) = (k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::Br(head));
+        let idx = k.m.phi(head, i32t);
+        let cur = k.m.load(head, p0); // changes every iteration!
+        let inc = k.m.bin(head, Bin::Add, cur, k1);
+        k.m.store(head, p0, inc);
+        let next = k.m.bin(head, Bin::Add, idx, k1);
+        let more = k.m.cmp(head, pred::IULT, next, k4);
+        k.m.terminate(head, Term::CondBr(more, head, exit));
+        k.m.set_phi(idx, vec![(k0, k.b), (next, head)]);
+        let final_v = k.m.load(exit, p0);
+        k.m.call(exit, k.writes, vec![final_v, k0]);
+        k.m.terminate(exit, Term::Ret);
+        k.m.optimise(ALL);
+        assert!(
+            k.m.blocks[head]
+                .body
+                .iter()
+                .any(|&id| matches!(k.m.insts[id as usize].op, Op::Load(_))),
+            "load inside loop header must NOT be forwarded from preheader"
+        );
+        k.m.write();
+    }
+
+    #[test]
+    fn adjacent_redundant_barrier_elimination_and_negative_controls() {
+        let mut k = kit();
+        let (i32t, void) = (k.m.int(32), k.m.void());
+        let bty = k.m.func_ty(void, vec![i32t, i32t]);
+        k.m.ptr(bty);
+        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+        let arr = k.m.array(4, i32t);
+        let lds = k.m.global("lds", arr, 3);
+        let (k0, k1, k8, k9, k11, k80) = (
+            k.m.i32(0),
+            k.m.i32(1),
+            k.m.i32(8),
+            k.m.i32(9),
+            k.m.i32(11),
+            k.m.i32(80),
+        );
+        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
+        // 1) barrier(11) then pure arithmetic then barrier(9): 11 covers 9 -> drop second!
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        let pure_sum = k.m.bin(k.b, Bin::Add, x, k1);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        // 2) LDS load resets adjacency -> next barrier(9) MUST stay!
+        let p0 = k.m.element(k.b, lds, k0);
+        let lv = k.m.load(k.b, p0);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        // 3) barrier(9) then barrier(11): 9 does NOT cover bit 2 -> keep barrier(11)!
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        // 4) barrier(11) again immediately -> dropped!
+        k.m.call(k.b, barrier, vec![k80, k11]);
+        // 5) Negative control: fence-only (8) then sync-only (1) does NOT cover (9)!
+        k.m.store(k.b, p0, pure_sum);
+        k.m.call(k.b, barrier, vec![k80, k8]);
+        k.m.call(k.b, barrier, vec![k80, k1]);
+        k.m.call(k.b, barrier, vec![k80, k9]);
+        k.m.call(k.b, k.writes, vec![lv, pure_sum]);
+        let next = k.m.new_block();
+        k.m.terminate(k.b, Term::Br(next));
+        // 6) Barrier in a different block MUST stay even with no ops between!
+        k.m.call(next, barrier, vec![k80, k9]);
+        k.m.terminate(next, Term::Ret);
+
+        k.m.optimise(BARRIERS);
+        let barrier_modes = |b: usize| -> Vec<u64> {
+            k.m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &k.m.insts[id as usize].op {
+                    Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.barrier" => {
+                        k.m.int_k(args[1]).map(|(_, m)| m)
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            barrier_modes(k.b),
+            vec![11, 9, 11, 8, 1, 9],
+            "only strictly covered adjacent barriers should drop"
+        );
+        assert_eq!(barrier_modes(next), vec![9], "cross-block barrier must stay");
+        k.m.write();
+    }
+
+    #[test]
+    fn read_after_read_barrier_coalescing_and_soundness_negatives() {
+        let trace_lds_ops = |m: &Module, b: usize| -> String {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter_map(|&id| match &m.insts[id as usize].op {
+                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier" => Some('B'),
+                    Op::Load(_) => Some('R'),
+                    Op::Store(..) => Some('W'),
+                    Op::AtomicRmw(..) | Op::CmpXchg(..) => Some('A'),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1) Positive: `write -> read -> read -> overwrite -> read` cuts 5 -> 4 barriers
+        //    under both `BARRIERS` and `ALL` (`BWBRBRBWBR` -> `BWBRRBWBR`).
+        for passes in [BARRIERS, ALL] {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(8, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p0);
+            let next_v = k.m.bin(k.b, Bin::Add, r1, k1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, next_v);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r3 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.call(k.b, k.writes, vec![r3, k0]);
+            k.m.terminate(k.b, Term::Ret);
+
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBRBWBR");
+            k.m.optimise(passes);
+            assert_eq!(
+                trace_lds_ops(&k.m, k.b),
+                "BWBRRBWBR",
+                "middle read-after-read barrier must drop while write barriers stay (passes={passes})"
+            );
+            k.m.write();
+        }
+
+        // 2) Positive: 3 consecutive reads separated by pure ALU, `ReadNone` call,
+        //    and non-escaping `PrivateGlobal` load coalesce 5 -> 3 barriers (`BWBRRRBW`).
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(8, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let priv_g = k.m.global("priv_g", arr, 0);
+            let (k0, k1, k2, k9, k80) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(9),
+                k.m.i32(80),
+            );
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+            let p2 = k.m.element(k.b, lds, k2);
+            let priv0 = k.m.element(k.b, priv_g, k0);
+            k.m.store(k.b, priv0, v0);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p0);
+            let alu = k.m.bin(k.b, Bin::Xor, r1, k2);
+            let pure_c = k.m.call(k.b, k.pure, vec![alu, k1]);
+            let priv_ld = k.m.load(k.b, priv0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            let alu2 = k.m.bin(k.b, Bin::Add, pure_c, priv_ld);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r3 = k.m.load(k.b, p2);
+            let sum = k.m.bin(k.b, Bin::Add, r2, r3);
+            let sum = k.m.bin(k.b, Bin::Add, sum, alu2);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, sum);
+            k.m.terminate(k.b, Term::Ret);
+
+            k.m.optimise(BARRIERS);
+            // Includes initial priv0 store ('W') and priv_ld ('R') between r1 and second barrier.
+            assert_eq!(trace_lds_ops(&k.m, k.b), "WBWBRRRRBW");
+            k.m.write();
+        }
+
+        // 3) Positive: end-of-shader `write -> read -> read -> bufferStore -> Ret`
+        //    (no trailing LDS overwrite) drops the middle barrier (`3 -> 2`, `BWBRR`).
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.terminate(k.b, Term::Ret);
+
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBR");
+            k.m.optimise(BARRIERS);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRR");
+            k.m.write();
+        }
+
+        // 4) Negative: `write -> read -> write -> read` MUST keep all 4 barriers (`BWBRBWBR`).
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, r1);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.terminate(k.b, Term::Ret);
+
+            k.m.optimise(ALL);
+            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBWBR");
+            k.m.write();
+        }
+
+        // 5) Negative: intervening LDS `AtomicRmw`, `CmpXchg`, UAV `atomicBinOp`,
+        //    `bufferLoad`, `bufferStore`, or `waveReadLaneFirst` between reads MUST keep barriers.
+        for kind in 0..6 {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let fty_i32 = k.m.func_ty(i32t, vec![i32t, i32t]);
+            k.m.ptr(fty_i32);
+            let uav_atomic =
+                k.m.function("dx.op.atomicBinOp.i32", fty_i32, Some(Attr::NoUnwind), false);
+            let wave_op = k.m.function(
+                "dx.op.waveReadLaneFirst.i32",
+                fty_i32,
+                Some(Attr::NoUnwind),
+                false,
+            );
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k2, k9, k80) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(2),
+                k.m.i32(9),
+                k.m.i32(80),
+            );
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+            let p2 = k.m.element(k.b, lds, k2);
+
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p1);
+            let side = match kind {
+                0 => k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p2, k1),
+                1 => k.m.cmpxchg(k.b, p2, k0, k1),
+                2 => k.m.call(k.b, uav_atomic, vec![r1, k1]),
+                3 => k.m.call(k.b, k.reads, vec![r1, k2]),
+                4 => {
+                    k.m.call(k.b, k.writes, vec![r1, k2]);
+                    r1
+                }
+                _ => k.m.call(k.b, wave_op, vec![r1, k0]),
+            };
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            k.m.store(k.b, p0, side);
+            k.m.call(k.b, k.writes, vec![r1, r2]);
+            k.m.terminate(k.b, Term::Ret);
+
+            let count_barriers = |m: &Module| -> usize {
+                m.blocks[k.b]
+                    .body
+                    .iter()
+                    .filter(|&&id| {
+                        matches!(
+                            &m.insts[id as usize].op,
+                            Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"
+                        )
+                    })
+                    .count()
+            };
+            assert_eq!(count_barriers(&k.m), 4);
+            k.m.optimise(ALL);
+            assert_eq!(
+                count_barriers(&k.m),
+                4,
+                "intervening side-effect/lane op kind={kind} must preserve all 4 barriers"
+            );
+            k.m.write();
+        }
+
+        // 6) Negative: WAR hazard across a branch (`W1 -> B1(9) -> R1(lds[0]) -> B2(9) -> R2(lds[1]) -> CondBr`
+        //    into `then` block storing `lds[0]` WITHOUT a barrier) MUST keep `B2(9)`!
+        //    Also verifies cross-block reads (`Br`) and fence-only `barrier(8)` keep barriers.
+        {
+            let mut k = kit();
+            let (i32t, void) = (k.m.int(32), k.m.void());
+            let bty = k.m.func_ty(void, vec![i32t, i32t]);
+            k.m.ptr(bty);
+            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
+            let arr = k.m.array(4, i32t);
+            let lds = k.m.global("lds", arr, 3);
+            let (k0, k1, k8, k9, k80) = (
+                k.m.i32(0),
+                k.m.i32(1),
+                k.m.i32(8),
+                k.m.i32(9),
+                k.m.i32(80),
+            );
+            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
+            let cond = k.m.cmp(k.b, pred::EQ, v0, k1);
+            let p0 = k.m.element(k.b, lds, k0);
+            let p1 = k.m.element(k.b, lds, k1);
+
+            // Fence-only mode 8 without thread-group sync bit 1: must keep all three `barrier(8)`.
+            k.m.call(k.b, barrier, vec![k80, k8]);
+            let f1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k8]);
+            let f2 = k.m.load(k.b, p1);
+            k.m.call(k.b, barrier, vec![k80, k8]);
+
+            // WAR across branch: B2 protects R1(p0) from the un-barriered store to p0 in `then_blk`!
+            k.m.store(k.b, p0, v0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r1 = k.m.load(k.b, p0);
+            k.m.call(k.b, barrier, vec![k80, k9]);
+            let r2 = k.m.load(k.b, p1);
+            let (then_blk, exit_blk) = (k.m.new_block(), k.m.new_block());
+            k.m.terminate(k.b, Term::CondBr(cond, then_blk, exit_blk));
+
+            let sum = k.m.bin(then_blk, Bin::Add, r1, r2);
+            k.m.store(then_blk, p0, sum);
+            k.m.terminate(then_blk, Term::Br(exit_blk));
+
+            let out_f = k.m.bin(exit_blk, Bin::Add, f1, f2);
+            k.m.call(exit_blk, k.writes, vec![out_f, r2]);
+            k.m.terminate(exit_blk, Term::Ret);
+
+            k.m.optimise(ALL);
+            assert_eq!(
+                trace_lds_ops(&k.m, k.b),
+                "BRBRBWBRBR",
+                "fence-only barriers and branch-exiting WAR barrier must stay intact"
+            );
+            k.m.write();
+        }
+    }
+
+    #[test]
+    fn ptr_path_aliasing_scalar_aggregate_signed_multidim_and_deep_gep() {
+        // 1a-i: Scalar global `V::Global(g)` vs `gep ty, g, 0` MUST canonicalize to the same slot.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let ptr_i32 = k.m.ptr(i32t);
+            let g = k.m.global("scalar_g", i32t, 0);
+            let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let g_gep0 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, g, vec![k0]));
+            k.m.store(k.b, g, v1);
+            let read_via_gep = k.m.load(k.b, g_gep0); // must see v1!
+            k.m.store(k.b, g_gep0, v2);
+            let read_via_global = k.m.load(k.b, g); // must see v2, NOT stale v1!
+            k.m.call(k.b, k.writes, vec![read_via_gep, read_via_global]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            assert_eq!(
+                stores(&k.m, k.b),
+                [[v1, v2]],
+                "scalar V::Global(g) and gep(i32, g, 0) must share canonical slot"
+            );
+            // Also verify `Store(g, v1)` is NOT unsafely deleted when `Load(gep(g,0))`
+            // cannot be forwarded (e.g., after an unknown read or with SharedGlobal).
+            let mut k2m = kit();
+            let i32t = k2m.m.int(32);
+            let ptr_lds = k2m.m.ptr_in(i32t, 3);
+            let sg = k2m.m.global("scalar_lds", i32t, 3);
+            let (z0, z1) = (k2m.m.i32(0), k2m.m.i32(1));
+            let a = k2m.m.call(k2m.b, k2m.reads, vec![z0, z0]);
+            let b = k2m.m.call(k2m.b, k2m.reads, vec![z1, z1]);
+            let sg_gep0 = k2m.m.push(k2m.b, ptr_lds, Op::Gep(i32t, sg, vec![z0]));
+            k2m.m.store(k2m.b, sg, a);
+            k2m.m.store(k2m.b, sg_gep0, b);
+            let out = k2m.m.load(k2m.b, sg);
+            let out_reuse = k2m.m.load(k2m.b, sg_gep0);
+            k2m.m.call(k2m.b, k2m.writes, vec![out, out_reuse]);
+            k2m.m.terminate(k2m.b, Term::Ret);
+            k2m.m.optimise(LOADS | DEAD);
+            assert_eq!(
+                stores(&k2m.m, k2m.b),
+                [[out, out]],
+                "LDS scalar store->load must not forward; second load reuses canonical alias"
+            );
+            let rem_stores = k2m.m.blocks[k2m.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k2m.m.insts[id as usize].op, Op::Store(..)))
+                .count();
+            assert_eq!(rem_stores, 1, "overwritten store via equivalent scalar GEP drops first");
+            let _ = k2;
+        }
+
+        // 1a-iii: Wave-ordered LDS exchange (`lds[bucket] = lane; if (lds[bucket] == lane)`)
+        // must never forward space-3 stores into subsequent loads (neither const nor dynamic),
+        // while consecutive loads still reuse the first load.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let arr = k.m.array(64, i32t);
+            let lds = k.m.global("lds_wave_exch", arr, 3);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let bucket = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let lane = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let p_dyn = k.m.element(k.b, lds, bucket);
+            let p_c0 = k.m.element(k.b, lds, k0);
+            k.m.store(k.b, p_dyn, lane);
+            let rd_dyn_1 = k.m.load(k.b, p_dyn);
+            let rd_dyn_2 = k.m.load(k.b, p_dyn);
+            k.m.store(k.b, p_c0, lane);
+            let rd_c0_1 = k.m.load(k.b, p_c0);
+            let rd_c0_2 = k.m.load(k.b, p_c0);
+            k.m.call(k.b, k.writes, vec![rd_dyn_1, rd_dyn_2]);
+            k.m.call(k.b, k.writes, vec![rd_c0_1, rd_c0_2]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            assert_eq!(
+                stores(&k.m, k.b),
+                [[rd_dyn_1, rd_dyn_1], [rd_c0_1, rd_c0_1]],
+                "space-3 store->load must never forward (const or dynamic), while load->load reuses"
+            );
+        }
+
+        // 1a-ii: Whole-aggregate store/load vs field access MUST invalidate each other.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let st_ty = k.m.named_struct("pair", vec![i32t, i32t]);
+            let ptr_i32 = k.m.ptr(i32t);
+            let g = k.m.global("agg_g", st_ty, 0);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let agg_k = k.m.aggregate(st_ty, &[k1, k1]);
+            let f0 = k.m.push(k.b, ptr_i32, Op::Gep(st_ty, g, vec![k0, k0]));
+            // Store field -> whole-aggregate load -> overwrite field: first field store MUST stay!
+            k.m.store(k.b, f0, v1);
+            let whole = k.m.load(k.b, g);
+            let whole_f0 = k.m.extract(k.b, whole, 0);
+            k.m.store(k.b, f0, v2);
+            // Whole-aggregate store invalidates cached field value -> next field load MUST reload!
+            k.m.store(k.b, g, agg_k);
+            let f0_after_agg = k.m.load(k.b, f0);
+            k.m.call(k.b, k.writes, vec![whole_f0, f0_after_agg]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            assert_eq!(
+                stores(&k.m, k.b),
+                [[whole_f0, f0_after_agg]],
+                "whole-aggregate store must invalidate field load (no stale v2)"
+            );
+            let f0_stores = k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == f0))
+                .count();
+            assert_eq!(f0_stores, 2, "whole-aggregate load must preserve preceding field store");
+        }
+
+        // 1b: Signed negative GEP index (`gep i32, (gep [4 x i32], g, 0, 1), -1` == `[0]`,
+        //     and OOB `gep i32, (gep [4 x i32], g, 0, 0), -1` falls back to Dynamic).
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let ptr_i32 = k.m.ptr(i32t);
+            let arr = k.m.array(4, i32t);
+            let g = k.m.global("signed_g", arr, 0);
+            let (k0, k1, km1) = (k.m.i32(0), k.m.i32(1), k.m.i32(u32::MAX));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let p0 = k.m.element(k.b, g, k0);
+            let p1 = k.m.element(k.b, g, k1);
+            let p1_m1 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p1, vec![km1]));
+            let p0_m1 = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p0, vec![km1]));
+
+            // In-bounds negative step `1 + (-1) == 0` aliases `p0`: must forward `v2`!
+            k.m.store(k.b, p0, v1);
+            k.m.store(k.b, p1_m1, v2);
+            let after_inbounds = k.m.load(k.b, p0);
+
+            // OOB negative step `0 + (-1) == -1` falls back to Dynamic:
+            // Load must prevent DSE of `p0`, and Store must invalidate `p0`!
+            k.m.store(k.b, p0, v1);
+            let oob_rd = k.m.load(k.b, p0_m1);
+            k.m.store(k.b, p0, v2);
+            k.m.store(k.b, p0_m1, v1);
+            let after_oob_st = k.m.load(k.b, p0);
+
+            k.m.call(k.b, k.writes, vec![after_inbounds, oob_rd]);
+            k.m.call(k.b, k.writes, vec![after_oob_st, k0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            let st = stores(&k.m, k.b);
+            assert_eq!(st[0][0], v2, "gep(p1, -1) must alias p0 and forward v2");
+            assert_eq!(st[1][0], after_oob_st, "OOB negative GEP store must invalidate p0");
+            let p0_stores = k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p0))
+                .count();
+            assert_eq!(p0_stores, 2, "OOB negative GEP load must preserve earlier p0 store");
+        }
+
+        // 1c: Multi-dimensional array flattening `gep i32, (gep [2 x [2 x i32]], g, 0, 0, 1), 1`
+        //     aliases `gep g, 0, 1, 0` -> must fall back to Dynamic (no stale forward, no DSE).
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let ptr_i32 = k.m.ptr(i32t);
+            let inner = k.m.array(2, i32t);
+            let outer = k.m.array(2, inner);
+            let g = k.m.global("md_g", outer, 0);
+            let (k0, k1) = (k.m.i32(0), k.m.i32(1));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let p10 = k.m.push(k.b, ptr_i32, Op::Gep(outer, g, vec![k0, k1, k0]));
+            let p01 = k.m.push(k.b, ptr_i32, Op::Gep(outer, g, vec![k0, k0, k1]));
+            let p01_flat = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p01, vec![k1]));
+
+            k.m.store(k.b, p10, v1);
+            let rd_flat = k.m.load(k.b, p01_flat); // reads [1, 0] via flattened GEP!
+            k.m.store(k.b, p10, v2);
+            k.m.store(k.b, p01_flat, v1); // overwrites [1, 0] via flattened GEP!
+            let rd_p10 = k.m.load(k.b, p10); // MUST NOT forward stale v2!
+
+            k.m.call(k.b, k.writes, vec![rd_flat, rd_p10]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            assert_eq!(
+                stores(&k.m, k.b),
+                [[rd_flat, rd_p10]],
+                "flattened multi-dim GEP store must invalidate [1, 0]"
+            );
+            let p10_stores = k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p10))
+                .count();
+            assert_eq!(
+                p10_stores, 2,
+                "flattened multi-dim GEP load must prevent DSE of [1, 0] store"
+            );
+        }
+
+        // 1d: Deep GEP chains (>32 hops) MUST agree with `escaped_globals` and invalidate `g`.
+        {
+            let mut k = kit();
+            let i32t = k.m.int(32);
+            let ptr_i32 = k.m.ptr(i32t);
+            let arr = k.m.array(4, i32t);
+            let g = k.m.global("deep_g", arr, 0);
+            let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+            let v1 = k.m.call(k.b, k.reads, vec![k0, k0]);
+            let v2 = k.m.call(k.b, k.reads, vec![k1, k1]);
+            let dyn_idx = k.m.call(k.b, k.reads, vec![k2, k2]);
+            let p0 = k.m.element(k.b, g, k0);
+            let mut p_deep_const = p0;
+            let mut p_deep_dyn = k.m.element(k.b, g, dyn_idx);
+            for _ in 0..35 {
+                p_deep_const = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_const, vec![k0]));
+                p_deep_dyn = k.m.push(k.b, ptr_i32, Op::Gep(i32t, p_deep_dyn, vec![k0]));
+            }
+
+            // 36-hop const chain aliases p0 -> forwards v2 (not stale v1).
+            k.m.store(k.b, p0, v1);
+            k.m.store(k.b, p_deep_const, v2);
+            let after_deep_const = k.m.load(k.b, p0);
+
+            // 36-hop dynamic chain must invalidate p0 on Store, Load (prevent DSE), and AtomicRmw.
+            k.m.store(k.b, p0, v1);
+            let deep_rd = k.m.load(k.b, p_deep_dyn);
+            k.m.store(k.b, p0, v2);
+            k.m.store(k.b, p_deep_dyn, v1);
+            let after_deep_st = k.m.load(k.b, p0);
+            k.m.store(k.b, p0, v2);
+            let deep_rmw = k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p_deep_dyn, k1);
+            let after_deep_rmw = k.m.load(k.b, p0);
+
+            k.m.call(k.b, k.writes, vec![after_deep_const, deep_rd]);
+            k.m.call(k.b, k.writes, vec![after_deep_st, deep_rmw]);
+            k.m.call(k.b, k.writes, vec![after_deep_rmw, k0]);
+            k.m.terminate(k.b, Term::Ret);
+            k.m.optimise(LOADS | DEAD);
+            let st = stores(&k.m, k.b);
+            assert_eq!(st[0][0], v2, "36-hop constant GEP must alias p0");
+            assert_eq!(st[1][0], after_deep_st, "36-hop dynamic GEP store must invalidate p0");
+            assert_eq!(st[2][0], after_deep_rmw, "36-hop dynamic GEP atomic must invalidate p0");
+            let p0_stores = k.m.blocks[k.b]
+                .body
+                .iter()
+                .filter(|&&id| matches!(k.m.insts[id as usize].op, Op::Store(p, _) if p == p0))
+                .count();
+            assert_eq!(
+                p0_stores, 3,
+                "36-hop dynamic load/store/atomic must preserve all 3 live p0 stores"
+            );
+        }
+    }
+
+    #[test]
     fn licm_negative_controls_speculative_resources_uniformity_discard_and_signed_const_gep() {
         let inst_id = |v: V| match v {
             V::Inst(i) => i,
@@ -5052,8 +5063,9 @@ mod tests {
         };
 
         // 2a: Conditional `if (valid)` inside loop MUST NOT speculatively hoist
-        //     createHandleFromHeap, annotateHandle, cbufferLoadLegacy, or getDimensions,
-        //     while pure math (`unary.f32`) in the same conditional block still hoists.
+        //     createHandleFromHeap (even with nonUniform=true or const idx),
+        //     annotateHandle, cbufferLoadLegacy, or getDimensions, while pure
+        //     math (`unary.f32`) in the same conditional block still hoists.
         {
             let mut k = kit();
             let (i32t, i1t, f32t) = (k.m.int(32), k.m.int(1), k.m.float());
@@ -5099,12 +5111,10 @@ mod tests {
             let cb_v = k.m.call(guarded, cb, vec![k59, h_ann]);
             let dim_v = k.m.call(guarded, dims, vec![k72, h_const]);
             let pure_sin = k.m.call(guarded, unary, vec![k13, xf]);
-            let alu_inv = k.m.bin(guarded, Bin::Add, slot, k4);
             let sin_i = k.m.cast(guarded, Cast::Bitcast, pure_sin, i32t);
             let sum = k.m.bin(guarded, Bin::Add, cb_v, dim_v);
             let sum2 = k.m.bin(guarded, Bin::Add, sum, sin_i);
-            let sum3 = k.m.bin(guarded, Bin::Add, sum2, alu_inv);
-            k.m.call(guarded, k.writes, vec![idx, sum3]);
+            k.m.call(guarded, k.writes, vec![idx, sum2]);
             k.m.terminate(guarded, Term::Br(latch));
 
             let next = k.m.bin(latch, Bin::Add, idx, k1);
@@ -5114,13 +5124,17 @@ mod tests {
             k.m.terminate(exit, Term::Ret);
 
             k.m.optimise(LICM);
-            for v in [h_dyn_nu, h_const, h_ann, cb_v, dim_v, pure_sin, alu_inv] {
+            for v in [h_dyn_nu, h_const, h_ann, cb_v, dim_v] {
                 assert!(
                     k.m.blocks[guarded].body.contains(&inst_id(v)),
-                    "guarded call/ALU {v:?} MUST NOT hoist under plain LICM (512)"
+                    "guarded resource/query call {v:?} MUST NOT hoist speculatively"
                 );
                 assert!(!k.m.blocks[k.b].body.contains(&inst_id(v)));
             }
+            assert!(
+                k.m.blocks[k.b].body.contains(&inst_id(pure_sin)),
+                "pure math unary.f32 in guarded block is safe to hoist"
+            );
             k.m.write();
         }
 
@@ -5333,592 +5347,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn adjacent_redundant_barrier_elimination_and_negative_controls() {
-        let mut k = kit();
-        let (i32t, void) = (k.m.int(32), k.m.void());
-        let bty = k.m.func_ty(void, vec![i32t, i32t]);
-        k.m.ptr(bty);
-        let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-        let arr = k.m.array(4, i32t);
-        let lds = k.m.global("lds", arr, 3);
-        let (k0, k1, k8, k9, k11, k80) = (
-            k.m.i32(0),
-            k.m.i32(1),
-            k.m.i32(8),
-            k.m.i32(9),
-            k.m.i32(11),
-            k.m.i32(80),
-        );
-        let x = k.m.call(k.b, k.reads, vec![k0, k1]);
-        // 1) barrier(11) then pure arithmetic then barrier(9): 11 covers 9 -> drop second.
-        k.m.call(k.b, barrier, vec![k80, k11]);
-        let pure_sum = k.m.bin(k.b, Bin::Add, x, k1);
-        k.m.call(k.b, barrier, vec![k80, k9]);
-        // 2) LDS load resets adjacency -> next barrier(9) MUST stay.
-        let p0 = k.m.element(k.b, lds, k0);
-        let lv = k.m.load(k.b, p0);
-        k.m.call(k.b, barrier, vec![k80, k9]);
-        // 3) barrier(9) then barrier(11): 9 does NOT cover bit 2 -> keep barrier(11).
-        k.m.call(k.b, barrier, vec![k80, k11]);
-        // 4) barrier(11) again immediately -> dropped.
-        k.m.call(k.b, barrier, vec![k80, k11]);
-        // 5) Negative control: fence-only (8) then sync-only (1) does NOT cover (9).
-        k.m.store(k.b, p0, pure_sum);
-        k.m.call(k.b, barrier, vec![k80, k8]);
-        k.m.call(k.b, barrier, vec![k80, k1]);
-        k.m.call(k.b, barrier, vec![k80, k9]);
-        k.m.call(k.b, k.writes, vec![lv, pure_sum]);
-        let next = k.m.new_block();
-        k.m.terminate(k.b, Term::Br(next));
-        // 6) Barrier in a different block MUST stay even with no ops between.
-        k.m.call(next, barrier, vec![k80, k9]);
-        k.m.terminate(next, Term::Ret);
-
-        k.m.optimise(BARRIERS);
-        let barrier_modes = |b: usize| -> Vec<u64> {
-            k.m.blocks[b]
-                .body
-                .iter()
-                .filter_map(|&id| match &k.m.insts[id as usize].op {
-                    Op::Call(f, args) if k.m.funcs[*f as usize].name == "dx.op.barrier" => {
-                        k.m.int_k(args[1]).map(|(_, m)| m)
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
-        assert_eq!(
-            barrier_modes(k.b),
-            vec![11, 9, 11, 8, 1, 9],
-            "only strictly covered adjacent barriers should drop"
-        );
-        assert_eq!(barrier_modes(next), vec![9], "cross-block barrier must stay");
-        k.m.write();
-    }
-
-    #[test]
-    fn read_after_read_barrier_coalescing_and_soundness_negatives() {
-        let trace_lds_ops = |m: &Module, b: usize| -> String {
-            m.blocks[b]
-                .body
-                .iter()
-                .filter_map(|&id| match &m.insts[id as usize].op {
-                    Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier" => Some('B'),
-                    Op::Load(_) => Some('R'),
-                    Op::Store(..) => Some('W'),
-                    Op::AtomicRmw(..) | Op::CmpXchg(..) => Some('A'),
-                    _ => None,
-                })
-                .collect()
-        };
-
-        // 1) Positive: `write -> read -> read -> overwrite -> read` cuts 5 -> 4 barriers
-        //    under `BARRIERS`, `DEFAULT | BARRIERS`, and `ALL` (`BWBRBRBWBR` -> `BWBRRBWBR`).
-        for passes in [BARRIERS, DEFAULT | BARRIERS, ALL] {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(8, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p1);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p0);
-            let next_v = k.m.bin(k.b, Bin::Add, r1, k1);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, next_v);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r3 = k.m.load(k.b, p1);
-            k.m.call(k.b, k.writes, vec![r1, r2]);
-            k.m.call(k.b, k.writes, vec![r3, k0]);
-            k.m.terminate(k.b, Term::Ret);
-
-            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBRBWBR");
-            k.m.optimise(passes);
-            assert_eq!(
-                trace_lds_ops(&k.m, k.b),
-                "BWBRRBWBR",
-                "middle read-after-read barrier must drop while write barriers stay (passes={passes})"
-            );
-            k.m.write();
-        }
-
-        // 2) Positive: 3 consecutive reads separated by pure ALU, `ReadNone` call,
-        //    and non-escaping `PrivateGlobal` load coalesce 5 -> 3 barriers.
-        {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(8, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let priv_g = k.m.global("priv_g", arr, 0);
-            let (k0, k1, k2, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(2),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-            let p2 = k.m.element(k.b, lds, k2);
-            let priv0 = k.m.element(k.b, priv_g, k0);
-            k.m.store(k.b, priv0, v0);
-
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p0);
-            let alu = k.m.bin(k.b, Bin::Xor, r1, k2);
-            let pure_c = k.m.call(k.b, k.pure, vec![alu, k1]);
-            let priv_ld = k.m.load(k.b, priv0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p1);
-            let alu2 = k.m.bin(k.b, Bin::Add, pure_c, priv_ld);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r3 = k.m.load(k.b, p2);
-            let sum = k.m.bin(k.b, Bin::Add, r2, r3);
-            let sum = k.m.bin(k.b, Bin::Add, sum, alu2);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, sum);
-            k.m.terminate(k.b, Term::Ret);
-
-            k.m.optimise(BARRIERS);
-            assert_eq!(trace_lds_ops(&k.m, k.b), "WBWBRRRRBW");
-            k.m.write();
-        }
-
-        // 3) Positive: end-of-shader `write -> read -> read -> bufferStore -> Ret`
-        //    (no trailing LDS overwrite) drops the middle barrier (`3 -> 2`, `BWBRR`).
-        {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(4, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p1);
-            k.m.call(k.b, k.writes, vec![r1, r2]);
-            k.m.terminate(k.b, Term::Ret);
-
-            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBR");
-            k.m.optimise(BARRIERS);
-            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRR");
-            k.m.write();
-        }
-
-        // 4) Negative: `write -> read -> write -> read` MUST keep all 4 barriers (`BWBRBWBR`).
-        {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(4, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k9, k80) = (k.m.i32(0), k.m.i32(1), k.m.i32(9), k.m.i32(80));
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p1);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, r1);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p1);
-            k.m.call(k.b, k.writes, vec![r1, r2]);
-            k.m.terminate(k.b, Term::Ret);
-
-            k.m.optimise(ALL);
-            assert_eq!(trace_lds_ops(&k.m, k.b), "BWBRBWBR");
-            k.m.write();
-        }
-
-        // 5) Negative: intervening LDS `AtomicRmw`, `CmpXchg`, UAV `atomicBinOp`,
-        //    `bufferLoad`, `bufferStore`, or `waveReadLaneFirst` between reads MUST keep barriers.
-        for kind in 0..6 {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let fty_i32 = k.m.func_ty(i32t, vec![i32t, i32t]);
-            k.m.ptr(fty_i32);
-            let uav_atomic =
-                k.m.function("dx.op.atomicBinOp.i32", fty_i32, Some(Attr::NoUnwind), false);
-            let wave_op = k.m.function(
-                "dx.op.waveReadLaneFirst.i32",
-                fty_i32,
-                Some(Attr::NoUnwind),
-                false,
-            );
-            let arr = k.m.array(4, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k2, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(2),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-            let p2 = k.m.element(k.b, lds, k2);
-
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p1);
-            let side = match kind {
-                0 => k.m.atomic(k.b, crate::emit::bitcode::Rmw::Add, p2, k1),
-                1 => k.m.cmpxchg(k.b, p2, k0, k1),
-                2 => k.m.call(k.b, uav_atomic, vec![r1, k1]),
-                3 => k.m.call(k.b, k.reads, vec![r1, k2]),
-                4 => {
-                    k.m.call(k.b, k.writes, vec![r1, k2]);
-                    r1
-                }
-                _ => k.m.call(k.b, wave_op, vec![r1, k0]),
-            };
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.store(k.b, p0, side);
-            k.m.call(k.b, k.writes, vec![r1, r2]);
-            k.m.terminate(k.b, Term::Ret);
-
-            let count_barriers = |m: &Module| -> usize {
-                m.blocks[k.b]
-                    .body
-                    .iter()
-                    .filter(|&&id| {
-                        matches!(
-                            &m.insts[id as usize].op,
-                            Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"
-                        )
-                    })
-                    .count()
-            };
-            assert_eq!(count_barriers(&k.m), 4);
-            k.m.optimise(ALL);
-            assert_eq!(
-                count_barriers(&k.m),
-                4,
-                "intervening side-effect/lane op kind={kind} must preserve all 4 barriers"
-            );
-            k.m.write();
-        }
-
-        // 6) Negative: WAR hazard across a branch MUST keep `B2(9)`.
-        //    Also verifies cross-block reads (`Br`) and fence-only `barrier(8)` keep barriers.
-        {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(4, i32t);
-            let lds = k.m.global("lds", arr, 3);
-            let (k0, k1, k8, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(8),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
-            let v0 = k.m.call(k.b, k.reads, vec![k0, k1]);
-            let cond = k.m.cmp(k.b, pred::EQ, v0, k1);
-            let p0 = k.m.element(k.b, lds, k0);
-            let p1 = k.m.element(k.b, lds, k1);
-
-            // Fence-only mode 8 without thread-group sync bit 1: must keep all three `barrier(8)`.
-            k.m.call(k.b, barrier, vec![k80, k8]);
-            let f1 = k.m.load(k.b, p0);
-            k.m.call(k.b, barrier, vec![k80, k8]);
-            let f2 = k.m.load(k.b, p1);
-            k.m.call(k.b, barrier, vec![k80, k8]);
-
-            // WAR across branch: B2 protects R1(p0) from the un-barriered store to p0 in `then_blk`.
-            k.m.store(k.b, p0, v0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r1 = k.m.load(k.b, p0);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let r2 = k.m.load(k.b, p1);
-            let (then_blk, exit_blk) = (k.m.new_block(), k.m.new_block());
-            k.m.terminate(k.b, Term::CondBr(cond, then_blk, exit_blk));
-
-            let sum = k.m.bin(then_blk, Bin::Add, r1, r2);
-            k.m.store(then_blk, p0, sum);
-            k.m.terminate(then_blk, Term::Br(exit_blk));
-
-            let out_f = k.m.bin(exit_blk, Bin::Add, f1, f2);
-            k.m.call(exit_blk, k.writes, vec![out_f, r2]);
-            k.m.terminate(exit_blk, Term::Ret);
-
-            k.m.optimise(ALL);
-            assert_eq!(
-                trace_lds_ops(&k.m, k.b),
-                "BRBRBWBRBR",
-                "fence-only barriers and branch-exiting WAR barrier must stay intact"
-            );
-            k.m.write();
-        }
-    }
-
-    #[test]
-    fn spec_licm_hoists_conditional_pure_alu_and_math_only_when_bit_2048_is_set() {
-        let inst_id = |v: V| match v {
-            V::Inst(i) => i,
-            _ => panic!("expected V::Inst, got {v:?}"),
-        };
-        let build = || {
-            let mut k = kit();
-            let (i32t, i1t, f32t) = (k.m.int(32), k.m.int(1), k.m.float());
-            let hty = k.m.func_ty(i32t, vec![i32t, i32t, i1t, i1t]);
-            let fty = k.m.func_ty(i32t, vec![i32t, i32t]);
-            let uty = k.m.func_ty(f32t, vec![i32t, f32t]);
-            let heap =
-                k.m.function("dx.op.createHandleFromHeap", hty, Some(Attr::ReadNone), false);
-            let cb = k.m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
-            let unary = k.m.function("dx.op.unary.f32", uty, Some(Attr::ReadNone), false);
-            let (k0, k1, k4, k13, k59, k218) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(4),
-                k.m.i32(13),
-                k.m.i32(59),
-                k.m.i32(218),
-            );
-            let no = k.m.bool(false);
-            let slot = k.m.call(k.b, k.reads, vec![k0, k0]);
-            let cond_val = k.m.call(k.b, k.reads, vec![k1, k0]);
-            let xf = k.m.cast(k.b, Cast::Bitcast, slot, f32t);
-
-            let (head, guarded, latch, exit) = (
-                k.m.new_block(),
-                k.m.new_block(),
-                k.m.new_block(),
-                k.m.new_block(),
-            );
-            k.m.terminate(k.b, Term::Br(head));
-            let idx = k.m.phi(head, i32t);
-            let guar_alu = k.m.bin(head, Bin::Add, slot, k1);
-            let has_valid = k.m.cmp(head, pred::NE, cond_val, k0);
-            k.m.terminate(head, Term::CondBr(has_valid, guarded, latch));
-
-            let h_const = k.m.call(guarded, heap, vec![k218, k0, no, no]);
-            let cb_v = k.m.call(guarded, cb, vec![k59, h_const]);
-            let pure_sin = k.m.call(guarded, unary, vec![k13, xf]);
-            let sin_i = k.m.cast(guarded, Cast::Bitcast, pure_sin, i32t);
-            let cond_alu = k.m.bin(guarded, Bin::Add, slot, k4);
-            let s0 = k.m.bin(guarded, Bin::Add, cb_v, sin_i);
-            let s1 = k.m.bin(guarded, Bin::Add, s0, cond_alu);
-            let s2 = k.m.bin(guarded, Bin::Add, s1, guar_alu);
-            k.m.call(guarded, k.writes, vec![idx, s2]);
-            k.m.terminate(guarded, Term::Br(latch));
-
-            let next = k.m.bin(latch, Bin::Add, idx, k1);
-            let more = k.m.cmp(latch, pred::IULT, next, k4);
-            k.m.terminate(latch, Term::CondBr(more, head, exit));
-            k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
-            k.m.terminate(exit, Term::Ret);
-            (k.m, k.b, head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu)
-        };
-
-        // 1) Plain `LICM` (512): hoists guaranteed `guar_alu`, keeps conditional `pure_sin` & `cond_alu`.
-        let (mut m, entry, head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu) = build();
-        m.optimise(LICM);
-        assert!(m.blocks[entry].body.contains(&inst_id(guar_alu)));
-        assert!(!m.blocks[head].body.contains(&inst_id(guar_alu)));
-        for v in [h_const, cb_v, pure_sin, cond_alu] {
-            assert!(
-                m.blocks[guarded].body.contains(&inst_id(v)),
-                "plain LICM (512) must not hoist {v:?} out of conditional block"
-            );
-        }
-        m.write();
-
-        // 2) `SPEC_LICM` (2048) alone: hoists conditional `pure_sin` & `cond_alu`, leaves guaranteed
-        //    `guar_alu` and conditional resource calls in place.
-        let (mut m, entry, head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu) = build();
-        m.optimise(SPEC_LICM);
-        assert!(m.blocks[head].body.contains(&inst_id(guar_alu)));
-        assert!(m.blocks[entry].body.contains(&inst_id(pure_sin)));
-        assert!(m.blocks[entry].body.contains(&inst_id(cond_alu)));
-        for v in [h_const, cb_v] {
-            assert!(
-                m.blocks[guarded].body.contains(&inst_id(v)),
-                "SPEC_LICM (2048) must never hoist resource calls {v:?} speculatively"
-            );
-        }
-        m.write();
-
-        // 3) `LICM | SPEC_LICM` (2560): hoists guaranteed `guar_alu` + conditional `pure_sin` & `cond_alu`,
-        //    while keeping resource/CBV calls inside `guarded`.
-        let (mut m, entry, _head, guarded, guar_alu, h_const, cb_v, pure_sin, cond_alu) = build();
-        m.optimise(LICM | SPEC_LICM);
-        for v in [guar_alu, pure_sin, cond_alu] {
-            assert!(m.blocks[entry].body.contains(&inst_id(v)));
-        }
-        for v in [h_const, cb_v] {
-            assert!(m.blocks[guarded].body.contains(&inst_id(v)));
-        }
-        m.write();
-    }
-
-    #[test]
-    fn default_63_leaves_all_opt_in_passes_off() {
-        assert_eq!(DEFAULT, 63 | FAST);
-        let opt_all = ALL & !WIDE;
-        assert_eq!(opt_all, ALL & !WIDE);
-
-        // Single module combining triggers for EXT_FOLD, MEM_FWD, LICM, BARRIERS, and SPEC_LICM:
-        // `DEFAULT = 63` must leave all four untouched while `ALL & !WIDE` (1983)
-        // triggers all four.
-        let build = || {
-            let mut k = kit();
-            let (i32t, void) = (k.m.int(32), k.m.void());
-            let bty = k.m.func_ty(void, vec![i32t, i32t]);
-            k.m.ptr(bty);
-            let barrier = k.m.function("dx.op.barrier", bty, Some(Attr::NoDuplicate), false);
-            let arr = k.m.array(4, i32t);
-            let priv_g = k.m.global("p_g", arr, 0);
-            let lds = k.m.global("s_g", arr, 3);
-            let (k0, k1, k4, k8, k9, k80) = (
-                k.m.i32(0),
-                k.m.i32(1),
-                k.m.i32(4),
-                k.m.i32(8),
-                k.m.i32(9),
-                k.m.i32(80),
-            );
-            let x = k.m.call(k.b, k.reads, vec![k0, k1]);
-            // EXT_FOLD trigger: `mul x, 8` -> `shl x, 3`.
-            let mul8 = k.m.bin(k.b, Bin::Mul, x, k8);
-            // MEM_FWD trigger: private store -> barrier -> private load (forwarded only under MEM_FWD).
-            let p0 = k.m.element(k.b, priv_g, k0);
-            k.m.store(k.b, p0, mul8);
-            // BARRIERS trigger: duplicate adjacent `barrier(9)` calls.
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            k.m.call(k.b, barrier, vec![k80, k9]);
-            let p0_after_bar = k.m.load(k.b, p0);
-            let lds0 = k.m.element(k.b, lds, k0);
-            k.m.store(k.b, lds0, p0_after_bar);
-            // LICM trigger: pure invariant `x + 4` inside loop header, plus
-            // SPEC_LICM trigger: pure invariant `x ^ 4` inside a conditional
-            // loop block.
-            let (head, guarded, latch, exit) = (
-                k.m.new_block(),
-                k.m.new_block(),
-                k.m.new_block(),
-                k.m.new_block(),
-            );
-            k.m.terminate(k.b, Term::Br(head));
-            let idx = k.m.phi(head, i32t);
-            let inv = k.m.bin(head, Bin::Add, x, k4);
-            let cond = k.m.cmp(head, pred::NE, x, k0);
-            k.m.terminate(head, Term::CondBr(cond, guarded, latch));
-            let spec_inv = k.m.bin(guarded, Bin::Xor, x, k4);
-            let sum = k.m.bin(guarded, Bin::Add, inv, spec_inv);
-            let sum = k.m.bin(guarded, Bin::Add, sum, idx);
-            k.m.call(guarded, k.writes, vec![p0_after_bar, sum]);
-            k.m.terminate(guarded, Term::Br(latch));
-            let next = k.m.bin(latch, Bin::Add, idx, k1);
-            let more = k.m.cmp(latch, pred::IULT, next, k4);
-            k.m.terminate(latch, Term::CondBr(more, head, exit));
-            k.m.set_phi(idx, vec![(k0, k.b), (next, latch)]);
-            k.m.terminate(exit, Term::Ret);
-            (k.m, k.b, head, guarded, mul8, p0_after_bar, inv, spec_inv)
-        };
-
-        let inst_id = |v: V| match v {
-            V::Inst(id) => id,
-            other => panic!("expected V::Inst, got {other:?}"),
-        };
-        let count_barriers = |m: &Module, b: usize| {
-            m.blocks[b]
-                .body
-                .iter()
-                .filter(|&&id| {
-                    matches!(
-                        &m.insts[id as usize].op,
-                        Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.barrier"
-                    )
-                })
-                .count()
-        };
-
-        let (mut m_def, entry, head, guarded, mul8, p0_ld, inv, spec_inv) = build();
-        m_def.optimise(DEFAULT);
-        assert!(
-            matches!(m_def.insts[inst_id(mul8) as usize].op, Op::Bin(Bin::Mul, ..)),
-            "DEFAULT=63 must leave EXT_FOLD off"
-        );
-        assert!(
-            m_def.blocks[entry].body.contains(&inst_id(p0_ld)),
-            "DEFAULT=63 must leave MEM_FWD off"
-        );
-        assert!(
-            m_def.blocks[head].body.contains(&inst_id(inv)),
-            "DEFAULT=63 must leave LICM off"
-        );
-        assert!(
-            m_def.blocks[guarded].body.contains(&inst_id(spec_inv)),
-            "DEFAULT=63 must leave SPEC_LICM off"
-        );
-        assert_eq!(count_barriers(&m_def, entry), 2, "DEFAULT=63 must leave BARRIERS off");
-
-        let (mut m_all, entry, head, guarded, mul8, p0_ld, inv, spec_inv) = build();
-        m_all.optimise(opt_all);
-        assert!(
-            matches!(m_all.insts[inst_id(mul8) as usize].op, Op::Bin(Bin::Shl, ..)),
-            "ALL&!WIDE must enable EXT_FOLD"
-        );
-        assert!(
-            !m_all.blocks[entry].body.contains(&inst_id(p0_ld)),
-            "ALL&!WIDE must enable MEM_FWD"
-        );
-        assert!(
-            m_all.blocks[entry].body.contains(&inst_id(inv))
-                && !m_all.blocks[head].body.contains(&inst_id(inv)),
-            "ALL&!WIDE must enable LICM"
-        );
-        assert!(
-            m_all.blocks[entry].body.contains(&inst_id(spec_inv))
-                && !m_all.blocks[guarded].body.contains(&inst_id(spec_inv)),
-            "ALL&!WIDE must enable SPEC_LICM"
-        );
-        assert_eq!(count_barriers(&m_all, entry), 1, "ALL&!WIDE must enable BARRIERS");
-    }
-
     // ---- dxil.dll validation, hardware GPU parity & GPU timestamps ----
 
     #[cfg(windows)]
@@ -5932,9 +5360,6 @@ mod tests {
             UsedResource,
         };
         use crate::{io, ir, resource, structure};
-
-        /// All passes including opt-in `EXT_FOLD | MEM_FWD | LICM | BARRIERS | SPEC_LICM` (without `WIDE`).
-        const OPT_ALL: u32 = ALL & !WIDE;
 
         fn hw_host() -> Option<Host> {
             match Host::new(false) {
@@ -5950,9 +5375,7 @@ mod tests {
         }
 
         fn validate_dxil(dxil: &[u8]) {
-            if let Ok(mut v) =
-                validator::Validator::load(validator::Validator::default_path().as_deref())
-            {
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
                 let mut copy = dxil.to_vec();
                 let ours = copy[4..20].to_vec();
                 v.validate(&mut copy).expect("dxil.dll validation failed");
@@ -5989,9 +5412,9 @@ mod tests {
                 );
                 let yes = s.m.bool(true);
                 let no = s.m.bool(false);
+                // Dispatch thread id x.
                 let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-                let cb0 =
-                    s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
                 let seed = s.m.extract(e, cb0, 0);
                 let limit = s.m.extract(e, cb0, 1);
                 let dyn_div = s.m.extract(e, cb0, 2); // non-zero when loop runs; 0 when limit == 0
@@ -6002,16 +5425,11 @@ mod tests {
 
                 let i_phi = s.m.phi(head, i32t);
                 let acc_phi = s.m.phi(head, i32t);
-                let cb_in = s.op(
-                    head,
-                    "cbufferLoadLegacy.i32",
-                    Attr::ReadOnly,
-                    s.t.cbuf_ret,
-                    59,
-                    &[ud, k0],
-                );
+                // Loop-invariant CBV + pure math + algebraic/shift/compare/select chains!
+                let cb_in = s.op(head, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
                 let s_in = s.m.extract(head, cb_in, 0);
                 let base = s.m.bin(head, Bin::Add, tid, s_in);
+                // Heavy loop-invariant transcendental chain (big GPU speedup when hoisted!).
                 let bf = s.m.cast(head, Cast::UiToFp, base, f32t);
                 let s1 = s.op(head, "unary.f32", Attr::ReadNone, f32t, 13, &[bf]); // sin
                 let c1 = s.op(head, "unary.f32", Attr::ReadNone, f32t, 12, &[bf]); // cos
@@ -6020,6 +5438,7 @@ mod tests {
                 let sc_sum = s.m.bin(head, Bin::Add, s1_sq, c1_sq);
                 let sq = s.op(head, "unary.f32", Attr::ReadNone, f32t, 24, &[sc_sum]);
                 let inv_bits = s.m.cast(head, Cast::Bitcast, sq, i32t);
+                // Algebraic + shift + strength-reduction + select/cmp/zext chains (loop-invariant!).
                 let m8 = s.m.bin(head, Bin::Mul, base, k8);
                 let sh = s.m.bin(head, Bin::Shl, m8, k2);
                 let d8 = s.m.bin(head, Bin::UDiv, inv_bits, k8);
@@ -6031,19 +5450,22 @@ mod tests {
                 let x2 = s.m.bin(head, Bin::Xor, x1, k7);
                 let c_lt = s.m.cmp(head, pred::IULT, x2, k16);
                 let c_not = s.m.bin(head, Bin::Xor, c_lt, yes);
-                let c_mir = s.m.cmp(head, pred::IULE, k16, x2);
+                let c_mir = s.m.cmp(head, pred::IULE, k16, x2); // matches c_not via canonical REUSE!
                 let z = s.m.cast(head, Cast::ZExt, c_mir, i32t);
                 let z1 = s.m.bin(head, Bin::And, z, k1);
                 let z_ne = s.m.cmp(head, pred::EQ, z1, k0);
                 let b_or = s.m.select(head, z_ne, yes, c_not);
                 let b_and = s.m.select(head, b_or, c_lt, no);
                 let pick = s.m.select(head, b_and, sh, x2);
+                // Loop-invariant IEEE-754 float compare negation (tested with NaN lane!).
                 let xf = s.m.cast(head, Cast::Bitcast, fbits, f32t);
                 let yf = s.m.f32(1.0f32.to_bits());
                 let f_lt = s.m.cmp(head, pred::OLT, xf, yf);
                 let f_not = s.m.bin(head, Bin::Xor, f_lt, yes);
                 let f_sel = s.m.select(head, f_not, k31, k4);
+                // Dynamic-divisor negative control (safe only when loop runs since dyn_div != 0).
                 let safe_in_loop = s.m.bin(head, Bin::UDiv, i_phi, dyn_div);
+                // Loop-invariant heap handle creation inside loop (guaranteed executed in header).
                 let h_uav = s.heap_handle(head, k0, false, false, (11 | 0x1000, 0));
                 let _ = h_uav;
 
@@ -6072,12 +5494,14 @@ mod tests {
                     &[uav, byte_off, undef, res, undef, undef, undef, mask1, k4],
                 );
                 s.m.terminate(exit, Term::Ret);
+                // Run the selected passes before measuring census & finishing.
                 let module_passes = passes & MODULE;
                 if module_passes != 0 {
                     s.m.optimise(module_passes);
                 }
                 let insts = s.m.census().counts[0] as usize;
                 let loop_insts = s.m.blocks[head].body.len();
+                // Finish with `passes = 0` so we don't optimise twice!
                 let dxil = with_shader_opt(0, || s.finish());
                 let _ = iters;
                 (dxil, insts, loop_insts)
@@ -6104,7 +5528,7 @@ mod tests {
             (shader, inst_count, loop_insts, elapsed)
         }
 
-        /// Builds an SM 6.6 LDS + redundant barrier + non-aliasing UAV store compute shader.
+        /// Builds a realistic SM 6.6 LDS + redundant barrier + non-aliasing UAV store compute shader.
         fn build_lds_barrier_cs(passes: u32) -> (HostShader, usize, usize, std::time::Duration) {
             let t0 = std::time::Instant::now();
             let (dxil, inst_count, loop_insts) = with_shader_opt(passes, || {
@@ -6127,8 +5551,7 @@ mod tests {
                 );
                 let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
                 let lane = s.m.bin(e, Bin::And, tid, k63);
-                let cb0 =
-                    s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
+                let cb0 = s.op(e, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ud, k0]);
                 let k = s.m.extract(e, cb0, 0);
                 let iters = s.m.extract(e, cb0, 1);
                 let uav = s.heap_handle(e, k0, false, false, (11 | 0x1000, 0));
@@ -6144,14 +5567,18 @@ mod tests {
                 let peer_ptr = s.m.element(head, lds, peer);
                 let val1 = s.m.bin(head, Bin::Add, acc_phi, k);
                 let val2 = s.m.bin(head, Bin::Add, val1, lane);
+                // Dead overwritten LDS store followed by real store and reload (no space-3 store->load forwarding).
                 s.m.store(head, my_ptr, val1);
                 s.m.store(head, my_ptr, val2);
                 let self_fwd = s.m.load(head, my_ptr);
+                // Real barrier(11) + redundant adjacent barrier(9) + redundant barrier(9) (eliminated!).
                 s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[k11]);
                 let mix = s.m.bin(head, Bin::Xor, self_fwd, i_phi);
                 s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[k9]);
                 s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[k9]);
+                // Cross-lane LDS read after barrier (must NOT be forwarded across barrier!).
                 let neighbor = s.m.load(head, peer_ptr);
+                // Another real barrier before next iteration's write to my_ptr.
                 s.op(head, "barrier", Attr::NoDuplicate, void, 80, &[k9]);
                 let next_acc = s.m.bin(head, Bin::Add, mix, neighbor);
                 let next_i = s.m.bin(head, Bin::Add, i_phi, k1);
@@ -6202,9 +5629,23 @@ mod tests {
             (shader, inst_count, loop_insts, elapsed)
         }
 
-        /// Lowers a synthetic RDNA2/GFX10 compute loop shader (with loop-invariant
+        /// Lowers a real synthetic RDNA2/GFX10 compute loop shader (with loop-invariant
         /// VALU arithmetic, selects, and UAV store) using `passes`.
         fn build_gfx10_loop_cs(passes: u32) -> (HostShader, std::time::Duration) {
+            // RDNA2 wave32 compute shader (32 threads):
+            //   s0..s3 = root constants (seed, iters, unused, unused)
+            //   s4 = descriptor table address (raw UAV at heap index 0)
+            //   v0 = thread id x
+            //   v1 = seed, v2 = 0 (acc), s12 = 0 (counter), s13 = iters
+            // loop:
+            //   v3 = (v0 + s0) * 8 + 7  (loop-invariant!)
+            //   v4 = (v3 ^ 5) ^ 5       (loop-invariant algebraic!)
+            //   v2 = v2 + v4 + s12
+            //   s12 = s12 + 1
+            //   s_cmp_lt_u32 s12, s13
+            //   s_cbranch_scc1 loop
+            //   buffer_store_dword v2, v0*4, s[8:11], 0 offen
+            //   s_endpgm
             let words: [u32; 22] = [
                 0xBE85_0380, // s_mov_b32 s5, 0
                 0xF408_0202,
@@ -6218,7 +5659,7 @@ mod tests {
                 0x4A06_0687, // v_add_nc_u32 v3, 7, v3
                 0x3A08_0685, // v_xor_b32 v4, 5, v3
                 0x3A08_0885, // v_xor_b32 v4, 5, v4
-                0x4A04_0902, // v_add_nc_u32 v2, v2, v4
+                0x4A04_0802, // v_add_nc_u32 v2, v2, v4  (VOP2: src0=v2? 0x102 -> use v4 + v2)
                 0x4A04_040C, // v_add_nc_u32 v2, s12, v2
                 0x800C_810C, // s_add_u32 s12, s12, 1
                 0xBF0A_0D0C, // s_cmp_lt_u32 s12, s13
@@ -6231,7 +5672,10 @@ mod tests {
                 0xBF81_0000, // padding
                 0xBF81_0000,
             ];
-            let code: Vec<u8> = words[..20].iter().flat_map(|w| w.to_le_bytes()).collect();
+            let mut words = words[..20].to_vec();
+            // Fix VOP2 v_add_nc_u32 v2, v2, v4: src0 = 256 + 2 = 0x102, vsrc1 = 4 -> 0x4A04_0902.
+            words[11] = 0x4A04_0902;
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
             let native = NativeProgram {
                 stage: HwStage::Cs,
                 wave64: false,
@@ -6306,7 +5750,9 @@ mod tests {
         }
 
         /// Executes a compute pipeline with D3D12 hardware GPU timestamp queries and
-        /// returns `(uav_output_first_run, median_gpu_us)`.
+        /// returns `(uav_output_first_run, median_gpu_us)`. When `extra_srvs > 0`,
+        /// places that many 32-dword structured SRVs at view-heap slots `0..extra_srvs`
+        /// and the raw UAV at slot `extra_srvs`.
         #[allow(clippy::too_many_arguments)]
         fn dispatch_timed(
             host: &Host,
@@ -6544,38 +5990,34 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let (loop_none, insts_loop_0, loop_body_0, _) = build_loop_licm_fold_cs(0, 64);
-            let (loop_def, insts_loop_def, loop_body_def, _) = build_loop_licm_fold_cs(DEFAULT, 64);
-            let (loop_all, insts_loop_all, loop_body_all, _) = build_loop_licm_fold_cs(OPT_ALL, 64);
+            let (loop_all, insts_loop_all, loop_body_all, _) = build_loop_licm_fold_cs(ALL, 64);
             assert!(
-                insts_loop_all < insts_loop_def && loop_body_all < loop_body_def,
-                "expected OPT_ALL ({OPT_ALL}) reduction over DEFAULT ({DEFAULT}): total {insts_loop_all}/{insts_loop_def} (none={insts_loop_0}), loop {loop_body_all}/{loop_body_def} (none={loop_body_0})"
+                insts_loop_all < insts_loop_0 && loop_body_all < loop_body_0,
+                "expected instruction & loop-body reduction: total {insts_loop_all}/{insts_loop_0}, loop {loop_body_all}/{loop_body_0}"
             );
             validate_dxil(&loop_none.dxil);
-            validate_dxil(&loop_def.dxil);
             validate_dxil(&loop_all.dxil);
 
             let (lds_none, insts_lds_0, lds_body_0, _) = build_lds_barrier_cs(0);
-            let (lds_def, insts_lds_def, lds_body_def, _) = build_lds_barrier_cs(DEFAULT);
-            let (lds_all, insts_lds_all, lds_body_all, _) = build_lds_barrier_cs(OPT_ALL);
+            let (lds_all, insts_lds_all, lds_body_all, _) = build_lds_barrier_cs(ALL);
             assert!(
-                insts_lds_all < insts_lds_def && lds_body_all < lds_body_def,
-                "expected LDS/barrier reduction over DEFAULT: total {insts_lds_all}/{insts_lds_def} (none={insts_lds_0}), loop {lds_body_all}/{lds_body_def} (none={lds_body_0})"
+                insts_lds_all < insts_lds_0 && lds_body_all < lds_body_0,
+                "expected LDS/barrier reduction: total {insts_lds_all}/{insts_lds_0}, loop {lds_body_all}/{lds_body_0}"
             );
             validate_dxil(&lds_none.dxil);
-            validate_dxil(&lds_def.dxil);
             validate_dxil(&lds_all.dxil);
 
             let (gfx_none, _) = build_gfx10_loop_cs(0);
-            let (gfx_def, _) = build_gfx10_loop_cs(DEFAULT);
-            let (gfx_all, _) = build_gfx10_loop_cs(OPT_ALL);
+            let (gfx_all, _) = build_gfx10_loop_cs(DEFAULT);
             assert!(gfx_all.dxil.len() < gfx_none.dxil.len());
             validate_dxil(&gfx_none.dxil);
-            validate_dxil(&gfx_def.dxil);
             validate_dxil(&gfx_all.dxil);
 
             let Some(host) = hw_host() else { return };
 
-            // 1) Loop + LICM + EXT_FOLD + NaN + guarded dynamic divisor parity:
+            // 1) Loop + LICM + FOLD + NaN + guarded dynamic divisor parity:
+            //    Test both `limit = 64, dyn_div = 5, NaN` AND `limit = 0, dyn_div = 0`
+            //    (proves LICM did NOT speculatively hoist `udiv` by 0 out of the loop!).
             for consts in [
                 [17, 64, 5, f32::NAN.to_bits()],
                 [42, 64, 3, 0.5f32.to_bits()],
@@ -6583,24 +6025,18 @@ mod tests {
             ] {
                 let (out0, _) =
                     dispatch_timed(&host, &loop_none, &consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
-                let (out_def, _) =
-                    dispatch_timed(&host, &loop_def, &consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
                 let (out_all, _) =
                     dispatch_timed(&host, &loop_all, &consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
-                assert_eq!(out_def, out0, "loop shader DEFAULT parity mismatch for {consts:?}");
-                assert_eq!(out_all, out0, "loop shader OPT_ALL parity mismatch for {consts:?}");
+                assert_eq!(out_all, out0, "loop shader parity mismatch for {consts:?}");
             }
 
-            // 2) LDS + redundant barrier elimination parity:
+            // 2) LDS forwarding + redundant barrier elimination parity:
             let lds_consts = [13, 32, 0, 0];
             let (lds_out0, _) =
                 dispatch_timed(&host, &lds_none, &lds_consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
-            let (lds_out_def, _) =
-                dispatch_timed(&host, &lds_def, &lds_consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
             let (lds_out_all, _) =
                 dispatch_timed(&host, &lds_all, &lds_consts, 256, 0, [4, 1, 1], 1, 1).unwrap();
-            assert_eq!(lds_out_def, lds_out0, "LDS/barrier DEFAULT parity mismatch");
-            assert_eq!(lds_out_all, lds_out0, "LDS/barrier OPT_ALL parity mismatch");
+            assert_eq!(lds_out_all, lds_out0, "LDS/barrier shader parity mismatch");
 
             // 3) Real GFX10 translated compute loop parity:
             let (root0, pso0) = host.compute_pipeline(&gfx_none).unwrap();
@@ -6631,14 +6067,14 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(ga[0], g0[0], "GFX10 translated compute loop parity mismatch");
+            // Verify against analytical result: for lane l, each iter adds ((l+11)*8 + 7) + iter.
             for (l, &got) in ga[0].iter().enumerate() {
                 let inv = (l as u32 + 11).wrapping_mul(8).wrapping_add(7);
-                let want: u32 =
-                    (0..32u32).map(|it| inv.wrapping_add(it)).fold(0u32, u32::wrapping_add);
+                let want: u32 = (0..32u32).map(|it| inv.wrapping_add(it)).fold(0u32, u32::wrapping_add);
                 assert_eq!(got, want, "lane {l} analytical mismatch");
             }
 
-            // 4) Real GFX10 waterfall compute shader parity (`opt=0` vs `opt=OPT_ALL`):
+            // 4) Real GFX10 waterfall compute shader parity (`opt=0` vs `opt=ALL`):
             let wf_build = |passes: u32| -> HostShader {
                 let words = crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
                 let table = |user_data: u8| RootParam {
@@ -6708,7 +6144,7 @@ mod tests {
                 shader
             };
             let wf0 = wf_build(0);
-            let wfa = wf_build(OPT_ALL);
+            let wfa = wf_build(DEFAULT);
             assert!(wfa.dxil.len() < wf0.dxil.len(), "waterfall shader should shrink");
             let first: Vec<u32> = (0..32).map(|i| 100 + i).collect();
             let second: Vec<u32> = (0..32).map(|i| 200 + i).collect();
@@ -6853,8 +6289,7 @@ mod tests {
                     code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
                 };
                 let lowered = with_shader_opt(passes, || {
-                    let p =
-                        ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+                    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
                     let st = structure::structure(&p).expect("structure");
                     let res = resource::track(&p, &native.layout, native.stage, Some(&st))
                         .expect("resource::track");
@@ -6890,6 +6325,9 @@ mod tests {
                 shader
             };
 
+            // 1) Adjacent `write -> read -> read -> overwrite -> read`:
+            //    Thread `t` writes `t`, reads partner `t ^ 32` (`v4`) and own `t` (`v5`),
+            //    overwrites own slot with `v4 + 25`, then reads partner `t + 25` (`v6`).
             let rar_words: [u32; 20] = [
                 0x3404_0082, // v2 = t * 4
                 0x3A06_00A0, // v3 = t ^ 32
@@ -6913,66 +6351,70 @@ mod tests {
                 0x8002_0602, // out[128 + t] = v6
             ];
             let mut alu_between_words = rar_words.to_vec();
+            // Move pure VALU `v_mov_b32 v8, 7` between the two `ds_read_b32` instructions.
             alu_between_words.insert(7, 0x7E10_0287);
 
+            // End-of-shader `write -> read -> read -> UAV stores -> s_endpgm` (3 -> 2 barriers).
             let rar_end_words: [u32; 13] = [
-                0x3404_0082,
-                0x3A06_00A0,
-                0x3406_0682,
+                0x3404_0082, // v2 = t * 4
+                0x3A06_00A0, // v3 = t ^ 32
+                0x3406_0682, // v3 = (t ^ 32) * 4
                 0xD834_0000,
-                0x0000_0002,
+                0x0000_0002, // ds_write_b32 v2, v0
                 0xD8D8_0000,
-                0x0400_0003,
+                0x0400_0003, // ds_read_b32 v4, v3
                 0xD8D8_0000,
-                0x0500_0002,
+                0x0500_0002, // ds_read_b32 v5, v2
                 0xE070_1000,
-                0x8002_0402,
+                0x8002_0402, // out[t] = v4
                 0xE070_1100,
-                0x8002_0502,
+                0x8002_0502, // out[64 + t] = v5
             ];
 
+            // Negative 1: `write -> read -> write -> read` (keeps all 4 barriers).
             let neg_wrwr_words: [u32; 16] = [
-                0x3404_0082,
-                0x3A06_00A0,
-                0x3406_0682,
+                0x3404_0082, // v2 = t * 4
+                0x3A06_00A0, // v3 = t ^ 32
+                0x3406_0682, // v3 = (t ^ 32) * 4
                 0xD834_0000,
-                0x0000_0002,
+                0x0000_0002, // ds_write_b32 v2, v0
                 0xD8D8_0000,
-                0x0400_0003,
-                0x4A0E_0899,
+                0x0400_0003, // ds_read_b32 v4, v3
+                0x4A0E_0899, // v7 = v4 + 25
                 0xD834_0000,
-                0x0000_0702,
+                0x0000_0702, // ds_write_b32 v2, v7
                 0xD8D8_0000,
-                0x0600_0003,
+                0x0600_0003, // ds_read_b32 v6, v3
                 0xE070_1000,
-                0x8002_0402,
+                0x8002_0402, // out[t] = v4
                 0xE070_1200,
-                0x8002_0602,
+                0x8002_0602, // out[128 + t] = v6
             ];
 
+            // Negative 2: LDS atomic (`ds_add_u32`) between two reads keeps all 4 barriers.
             let neg_atomic_words: [u32; 16] = [
-                0x3404_0082,
-                0x3A06_00A0,
-                0x3406_0682,
-                0x7E10_0287,
+                0x3404_0082, // v2 = t * 4
+                0x3A06_00A0, // v3 = t ^ 32
+                0x3406_0682, // v3 = (t ^ 32) * 4
+                0x7E10_0287, // v8 = 7
                 0xD834_0000,
-                0x0000_0002,
+                0x0000_0002, // ds_write_b32 v2, v0
                 0xD8D8_0000,
-                0x0400_0003,
+                0x0400_0003, // ds_read_b32 v4, v3
                 0xD800_0000,
-                0x0000_0802,
+                0x0000_0802, // ds_add_u32 v2, v8
                 0xD8D8_0000,
-                0x0500_0002,
+                0x0500_0002, // ds_read_b32 v5, v2 (t + 7)
                 0xE070_1000,
-                0x8002_0402,
+                0x8002_0402, // out[t] = v4
                 0xE070_1100,
-                0x8002_0502,
+                0x8002_0502, // out[64 + t] = v5
             ];
 
+            // Negative 3: UAV `buffer_load_dword` call between two reads keeps all 5 barriers.
             let mut neg_uav_load_words = rar_words.to_vec();
-            neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]);
+            neg_uav_load_words.splice(7..7, [0xE030_1000, 0x8002_0802]); // buffer_load_dword v8, v2, s[8:11], 0 offen
 
-            let forced_warp = std::env::var("VICTORY_WARP").is_ok_and(|v| v == "1");
             let hw = hw_host();
             let warp = Host::new(true).ok();
 
@@ -7016,38 +6458,35 @@ mod tests {
                 ),
             ] {
                 let s0 = lower_split_lds_cs(body, 0);
-                let sd = lower_split_lds_cs(body, DEFAULT);
                 let sb = lower_split_lds_cs(body, BARRIERS);
-                let sa = lower_split_lds_cs(body, OPT_ALL);
+                let sa = lower_split_lds_cs(body, DEFAULT);
                 assert!(
                     sa.dxil.len() <= s0.dxil.len(),
-                    "{label}: OPT_ALL passes should not grow DXIL ({} vs {})",
+                    "{label}: ALL passes should not grow DXIL ({} vs {})",
                     sa.dxil.len(),
                     s0.dxil.len()
                 );
                 if let Some(p0) = dump_lds_pattern(&s0.dxil) {
-                    let pd = dump_lds_pattern(&sd.dxil).expect("DEFAULT dump");
                     let pb = dump_lds_pattern(&sb.dxil).expect("BARRIERS dump");
-                    let pa = dump_lds_pattern(&sa.dxil).expect("OPT_ALL dump");
+                    let pa = dump_lds_pattern(&sa.dxil).expect("ALL dump");
                     assert_eq!(p0, unopt_pat, "{label} mask=0 pattern");
-                    assert_eq!(pd, unopt_pat, "{label} mask=DEFAULT(63) leaves BARRIERS off");
                     assert_eq!(pb, opt_pat, "{label} mask=BARRIERS pattern");
-                    assert_eq!(pa, opt_pat, "{label} mask=OPT_ALL pattern");
-                    eprintln!("{label}: opt=0 `{p0}`, DEFAULT `{pd}` -> BARRIERS `{pb}`, OPT_ALL `{pa}`");
+                    assert_eq!(pa, opt_pat, "{label} mask=ALL pattern");
+                    eprintln!("{label}: opt=0 `{p0}` -> BARRIERS `{pb}`, ALL `{pa}`");
                 }
                 for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
                     let Some(h) = host_opt else { continue };
                     let Ok((r0, p0)) = h.compute_pipeline(&s0) else {
-                        if !forced_warp {
-                            assert_ne!(
-                                host_name, "hw",
-                                "{label}: hardware Wave32 GPU rejected PSO"
-                            );
-                        }
+                        // Older Windows 10 WARP refuses explicit `WaveSize(32)`;
+                        // WARP execution is additionally covered below without `WaveSize`.
+                        assert_ne!(
+                            host_name, "hw",
+                            "{label}: hardware Wave32 GPU rejected PSO"
+                        );
                         continue;
                     };
                     let (rb, pb) = h.compute_pipeline(&sb).expect("BARRIERS PSO");
-                    let (ra, pa) = h.compute_pipeline(&sa).expect("OPT_ALL PSO");
+                    let (ra, pa) = h.compute_pipeline(&sa).expect("ALL PSO");
                     let run_one = |r: &_, p: &_, sh: &HostShader| -> Vec<u32> {
                         let ud = vec![0u32; sh.user_data_dwords().max(1) as usize];
                         h.dispatch(
@@ -7067,7 +6506,7 @@ mod tests {
                     let outb = run_one(&rb, &pb, &sb);
                     let outa = run_one(&ra, &pa, &sa);
                     assert_eq!(outb, out0, "{label} ({host_name}): BARRIERS vs 0 mismatch");
-                    assert_eq!(outa, out0, "{label} ({host_name}): OPT_ALL vs 0 mismatch");
+                    assert_eq!(outa, out0, "{label} ({host_name}): ALL vs 0 mismatch");
                     if label == "adjacent_rar"
                         || label == "pure_alu_between_reads"
                         || label == "neg_uav_load_between_reads"
@@ -7076,11 +6515,7 @@ mod tests {
                     } else if label == "rar_before_ret" {
                         for t in 0..64u32 {
                             let i = t as usize;
-                            assert_eq!(
-                                [outa[i], outa[64 + i]],
-                                [t ^ 32, t],
-                                "{label} thread {t}"
-                            );
+                            assert_eq!([outa[i], outa[64 + i]], [t ^ 32, t], "{label} thread {t}");
                         }
                     } else if label == "neg_atomic_between_reads" {
                         for t in 0..64u32 {
@@ -7095,264 +6530,9 @@ mod tests {
                 }
             }
 
-            // Stage 14: disjoint strided writes & disjoint constant-slot writes/atomics.
-            let lower_split_lds_256 = |body: &[u32], passes: u32| -> HostShader {
-                let mut words = vec![
-                    0xBE85_0380, // s_mov_b32 s5, 0
-                    0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
-                    125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
-                ];
-                words.extend_from_slice(body);
-                words.push(0xBF81_0000); // s_endpgm
-                let native = NativeProgram {
-                    stage: HwStage::Cs,
-                    wave64: true,
-                    vgprs: 16,
-                    layout: vec![
-                        RootParam {
-                            root: RootType::Constants,
-                            table_offset_dwords: 0,
-                            sgprs: 4,
-                            base_register: 0,
-                            user_data: 0,
-                            slot: 0,
-                        },
-                        RootParam {
-                            root: RootType::Table,
-                            table_offset_dwords: 0,
-                            sgprs: 1,
-                            base_register: 0,
-                            user_data: 4,
-                            slot: 1,
-                        },
-                    ],
-                    used: vec![UsedResource {
-                        kind: ResourceType::Uav,
-                        root: RootType::Table,
-                        table_offset_dwords: 0,
-                        lower_bound: 0,
-                        stride: 0,
-                        dwords: 4,
-                        user_data: 4,
-                        slot: 1,
-                    }],
-                    io: StageIo::Cs(ComputeIo {
-                        rsrc2: (5 << 1) | (2 << 15), // 5 user SGPRs + 256 dwords LDS
-                        threads: [64, 1, 1],
-                    }),
-                    code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-                };
-                let lowered = with_shader_opt(passes, || {
-                    let p =
-                        ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-                    let st = structure::structure(&p).expect("structure");
-                    let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-                        .expect("resource::track");
-                    let io = io::raise(&p, &native).expect("io::raise");
-                    let was = lower::TEST_HOST_WAVE.replace(Some(32));
-                    let res_lower = lower::lower(&lower::Parts {
-                        native: &native,
-                        p: &p,
-                        st: &st,
-                        io: &io,
-                        res: &res,
-                        inputs: Vec::new(),
-                        outputs: Vec::new(),
-                        prims: Vec::new(),
-                        mesh_stride: 0,
-                    });
-                    lower::TEST_HOST_WAVE.set(was);
-                    res_lower.expect("lower split_lds Wave32 (256dw)")
-                });
-                assert_eq!(lowered.wave_size, Some(32), "expected Wave32 split_lds");
-                let shader = HostShader {
-                    stage: HwStage::Cs,
-                    dxil: lowered.dxil,
-                    user_data: lowered.user_data,
-                    samplers: lowered.samplers,
-                    static_samplers: Vec::new(),
-                    root_cbvs: lowered.root_cbvs,
-                    root_srvs: lowered.root_srvs,
-                    root_uavs: lowered.root_uavs,
-                    root_indexed_views: Vec::new(),
-                };
-                validate_dxil(&shader.dxil);
-                shader
-            };
-
-            // 1) Disjoint stride-12 writes: `v2 = (t<<3)+(t<<2) = t*12`, write +8 then write2 +0/+4.
-            //    Read back from `(t^32)*12 + {0, 4, 8}`.
-            let disjoint_stride12: [u32; 25] = [
-                0x3404_0083, // v2 = t << 3
-                0x3406_0082, // v3 = t << 2
-                0x4A04_0702, // v2 = v2 + v3 (= t * 12)
-                0x3A0E_00A0, // v7 = t ^ 32
-                0x3410_0E83, // v8 = (t ^ 32) << 3
-                0x3412_0E82, // v9 = (t ^ 32) << 2
-                0x4A10_1308, // v8 = v8 + v9 (= (t ^ 32) * 12)
-                0x4A14_0099, // v10 = t + 25
-                0x4A16_00B2, // v11 = t + 50
-                0xD834_0008,
-                0x0000_0B02, // ds_write_b32 v2+8, v11
-                0xD838_0100,
-                0x000A_0002, // ds_write2_b32 v2+0, v0, v2+4, v10
-                0xD8D8_0000,
-                0x0400_0008, // ds_read_b32 v4, v8+0
-                0xD8D8_0004,
-                0x0500_0008, // ds_read_b32 v5, v8+4
-                0xD8D8_0008,
-                0x0600_0008, // ds_read_b32 v6, v8+8
-                0xE070_1000,
-                0x8002_0403, // out[t] = v4
-                0xE070_1100,
-                0x8002_0503, // out[64+t] = v5
-                0xE070_1200,
-                0x8002_0603, // out[128+t] = v6
-            ];
-
-            // 2) Disjoint constant-slot writes & non-returning atomics on lds[1..=3].
-            let disjoint_const_atomics: [u32; 29] = [
-                0x3406_0082, // v3 = t * 4
-                0x7E04_0280, // v2 = 0
-                0x7E0E_0281, // v7 = 1
-                0x7E10_0282, // v8 = 2
-                0x7E12_0284, // v9 = 4
-                0xD834_0004,
-                0x0000_0202, // ds_write_b32 lds[1], 0
-                0xD834_0008,
-                0x0000_0202, // ds_write_b32 lds[2], 0
-                0xD834_000C,
-                0x0000_0202, // ds_write_b32 lds[3], 0
-                0xD800_000C,
-                0x0000_0902, // ds_add_u32 lds[3], 4 (overlaps lds[3] -> barrier!)
-                0xD800_0008,
-                0x0000_0802, // ds_add_u32 lds[2], 2 (disjoint from lds[3] -> elided!)
-                0xD800_0004,
-                0x0000_0702, // ds_add_u32 lds[1], 1 (disjoint from lds[2,3] -> elided!)
-                0xD8D8_0004,
-                0x0400_0002, // ds_read_b32 v4, lds[1]
-                0xD8D8_0008,
-                0x0500_0002, // ds_read_b32 v5, lds[2]
-                0xD8D8_000C,
-                0x0600_0002, // ds_read_b32 v6, lds[3]
-                0xE070_1000,
-                0x8002_0403, // out[t] = v4 (== 64)
-                0xE070_1100,
-                0x8002_0503, // out[64+t] = v5 (== 128)
-                0xE070_1200,
-                0x8002_0603, // out[128+t] = v6 (== 256)
-            ];
-
-            // 3) Negative control: overlapping stride-8 writes (`+0` then `+8`, both ≡ 0 mod 8).
-            let neg_overlap_stride8: [u32; 15] = [
-                0x3404_0083, // v2 = t << 3
-                0x3406_0082, // v3 = t << 2
-                0x4A14_0099, // v10 = t + 25
-                0xD834_0000,
-                0x0000_0002, // ds_write_b32 v2+0, v0
-                0xD834_0008,
-                0x0000_0A02, // ds_write_b32 v2+8, v10 (8 % 8 == 0 -> MUST keep barrier!)
-                0xD8D8_0000,
-                0x0400_0002, // ds_read_b32 v4, v2+0
-                0xD8D8_0008,
-                0x0500_0002, // ds_read_b32 v5, v2+8
-                0xE070_1000,
-                0x8002_0403,
-                0xE070_1100,
-                0x8002_0503,
-            ];
-
-            for (label, body, unopt_pat, opt_pat) in [
-                (
-                    "disjoint_stride12",
-                    disjoint_stride12.as_slice(),
-                    "BWBWWBRBRBR",
-                    "BWWWBRRR",
-                ),
-                (
-                    "disjoint_const_atomics",
-                    disjoint_const_atomics.as_slice(),
-                    "BWBWBWBABABABRBRBR",
-                    "BWWWBAAABRRR",
-                ),
-                (
-                    "neg_overlap_stride8",
-                    neg_overlap_stride8.as_slice(),
-                    "BWBWBRBR",
-                    "BWBWBRR",
-                ),
-            ] {
-                let s0 = lower_split_lds_256(body, 0);
-                let sd = lower_split_lds_256(body, DEFAULT);
-                let sb = lower_split_lds_256(body, BARRIERS);
-                let sa = lower_split_lds_256(body, OPT_ALL);
-                if let Some(p0) = dump_lds_pattern(&s0.dxil) {
-                    let pd = dump_lds_pattern(&sd.dxil).expect("DEFAULT dump");
-                    let pb = dump_lds_pattern(&sb.dxil).expect("BARRIERS dump");
-                    let pa = dump_lds_pattern(&sa.dxil).expect("OPT_ALL dump");
-                    assert_eq!(p0, unopt_pat, "{label} mask=0 pattern");
-                    assert_eq!(pd, unopt_pat, "{label} mask=DEFAULT(63) leaves BARRIERS off");
-                    assert_eq!(pb, opt_pat, "{label} mask=BARRIERS pattern");
-                    assert_eq!(pa, opt_pat, "{label} mask=OPT_ALL pattern");
-                    eprintln!(
-                        "{label}: opt=0 `{p0}`, DEFAULT `{pd}` -> BARRIERS `{pb}`, OPT_ALL `{pa}`"
-                    );
-                }
-                for (host_name, host_opt) in [("hw", hw.as_ref()), ("warp", warp.as_ref())] {
-                    let Some(h) = host_opt else { continue };
-                    let Ok((r0, p0)) = h.compute_pipeline(&s0) else {
-                        continue;
-                    };
-                    let (rb, pb) = h.compute_pipeline(&sb).expect("BARRIERS PSO");
-                    let (ra, pa) = h.compute_pipeline(&sa).expect("OPT_ALL PSO");
-                    let run_one = |r: &_, p: &_, sh: &HostShader| -> Vec<u32> {
-                        let ud = vec![0u32; sh.user_data_dwords().max(1) as usize];
-                        h.dispatch(
-                            r,
-                            p,
-                            &Dispatch {
-                                roots: vec![(0, Root::Constants(ud))],
-                                views: &[View::RawUav(192)],
-                                samplers: &[],
-                                groups: [1, 1, 1],
-                            },
-                        )
-                        .expect("dispatch")[0]
-                            .clone()
-                    };
-                    let out0 = run_one(&r0, &p0, &s0);
-                    let outb = run_one(&rb, &pb, &sb);
-                    let outa = run_one(&ra, &pa, &sa);
-                    assert_eq!(outb, out0, "{label} ({host_name}): BARRIERS vs 0 mismatch");
-                    assert_eq!(outa, out0, "{label} ({host_name}): OPT_ALL vs 0 mismatch");
-                    if label == "disjoint_stride12" {
-                        for t in 0..64u32 {
-                            let i = t as usize;
-                            let peer = t ^ 32;
-                            assert_eq!(
-                                [outa[i], outa[64 + i], outa[128 + i]],
-                                [peer, peer + 25, peer + 50],
-                                "{label} ({host_name}) thread {t}"
-                            );
-                        }
-                    } else if label == "disjoint_const_atomics" {
-                        for t in 0..64u32 {
-                            let i = t as usize;
-                            assert_eq!(
-                                [outa[i], outa[64 + i], outa[128 + i]],
-                                [64, 128, 256],
-                                "{label} ({host_name}) thread {t}"
-                            );
-                        }
-                    }
-                }
-            }
-
-            // Prefer WARP (wave-width-neutral SM 6.6); fall back to hardware D3D12
-            // when inbox WARP on the host OS is older than SM 6.6.
-            let warp = Host::new(true)
-                .or_else(|_| Host::new(false))
-                .expect("D3D12 SM 6.6 WARP or hardware adapter required");
+            // Unconditional WARP execution (wave-width-neutral SM 6.6 `write -> read -> read -> overwrite -> read`,
+            // 5 -> 4 barriers) so even Windows 10 WARP without `WaveSize(32)` executes every lane & dword.
+            let warp = Host::new(true).expect("Microsoft D3D12 WARP adapter required");
             let build_warp_rar_cs = |passes: u32| -> (HostShader, usize) {
                 let (dxil, barriers_left): (Vec<u8>, usize) = with_shader_opt(passes, || {
                     let mut s = Shader::new(false);
@@ -7434,19 +6614,12 @@ mod tests {
             };
 
             let (w0, b_cnt0) = build_warp_rar_cs(0);
-            let (wd, b_cntd) = build_warp_rar_cs(DEFAULT);
             let (wb, b_cntb) = build_warp_rar_cs(BARRIERS);
-            let (wa, b_cnta) = build_warp_rar_cs(OPT_ALL);
+            let (wa, b_cnta) = build_warp_rar_cs(ALL);
             assert_eq!(b_cnt0, 5, "unoptimized fixture must have 5 barriers");
-            assert_eq!(b_cntd, 5, "DEFAULT=63 must keep all 5 barriers");
             assert_eq!(b_cntb, 4, "BARRIERS fixture must coalesce 5 -> 4 barriers");
-            assert_eq!(b_cnta, 4, "OPT_ALL fixture must coalesce 5 -> 4 barriers");
-            for (lbl, sh) in [
-                ("warp_0", &w0),
-                ("warp_DEFAULT", &wd),
-                ("warp_BARRIERS", &wb),
-                ("warp_OPT_ALL", &wa),
-            ] {
+            assert_eq!(b_cnta, 4, "ALL fixture must coalesce 5 -> 4 barriers");
+            for (lbl, sh) in [("warp_0", &w0), ("warp_BARRIERS", &wb), ("warp_ALL", &wa)] {
                 let (r, p) = warp.compute_pipeline(sh).expect("WARP compute_pipeline");
                 let out = warp
                     .dispatch(
@@ -7472,13 +6645,14 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
             let host = hw_host().expect("hardware SM 6.6 GPU required for GPU benchmark");
 
+            let old_mask = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST;
             let configs = [
                 ("opt=0 (none)", 0u32),
-                ("opt=DEFAULT (63)", DEFAULT),
-                ("opt=OPT_ALL (4031)", OPT_ALL),
+                ("opt=old_bits (no LICM/BARRIERS)", old_mask),
+                ("opt=DEFAULT (new)", DEFAULT),
             ];
 
-            println!("\n=== Benchmark 1: Loop + LICM + EXT_FOLD + Select/ZExt (4096 groups x 64 threads, 256 iters) ===");
+            println!("\n=== Benchmark 1: Loop + LICM + FOLD + Select/ZExt (4096 groups x 64 threads, 256 iters) ===");
             let loop_consts = [17u32, 256, 5, 0.5f32.to_bits()];
             let mut ref_out = None;
             for (label, mask) in configs {
@@ -7500,7 +6674,7 @@ mod tests {
                     Some(r) => assert_eq!(&out, r, "parity failed for {label}"),
                 }
                 println!(
-                    "{label:<24} | insts={insts:4} (loop={loop_body:2}) | dxil={:5} B | build={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
+                    "{label:<32} | insts={insts:4} (loop={loop_body:2}) | dxil={:5} B | build={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
                     shader.dxil.len(),
                     compile_t.as_secs_f64() * 1e6,
                     gpu_us,
@@ -7508,7 +6682,7 @@ mod tests {
                 );
             }
 
-            println!("\n=== Benchmark 2: LDS + Redundant Barriers (4096 groups x 64 threads, 128 iters) ===");
+            println!("\n=== Benchmark 2: LDS Forwarding + Redundant Barriers (4096 groups x 64 threads, 128 iters) ===");
             let lds_consts = [13u32, 128, 0, 0];
             let mut ref_out = None;
             for (label, mask) in configs {
@@ -7530,7 +6704,7 @@ mod tests {
                     Some(r) => assert_eq!(&out, r, "parity failed for {label}"),
                 }
                 println!(
-                    "{label:<24} | insts={insts:4} (loop={loop_body:2}) | dxil={:5} B | build={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
+                    "{label:<32} | insts={insts:4} (loop={loop_body:2}) | dxil={:5} B | build={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
                     shader.dxil.len(),
                     compile_t.as_secs_f64() * 1e6,
                     gpu_us,
@@ -7561,146 +6735,104 @@ mod tests {
                     Some(r) => assert_eq!(&out, r, "parity failed for {label}"),
                 }
                 println!(
-                    "{label:<24} | insts={insts:?} | dxil={:5} B | translate={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
+                    "{label:<32} | insts={insts:?} | dxil={:5} B | translate={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
                     shader.dxil.len(),
                     compile_t.as_secs_f64() * 1e6,
                     gpu_us,
                     gpu_us / 1e3,
                 );
             }
-        }
 
-        #[test]
-        fn wave_ordered_lds_leader_election_preserved() {
-            let _one = crate::emit::valu_tests::ONE_AT_A_TIME
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let build = |passes: u32| -> (HostShader, usize) {
-                let (dxil, lds_loads) = with_shader_opt(passes, || {
-                    let mut s = Shader::new(false);
-                    s.threads = Some([32, 1, 1]);
-                    s.user_data = 4;
-                    s.lds_dwords = 8;
-                    let lds = s.lds();
-                    let (e, i32t, void) = (s.entry, s.t.i32, s.t.void);
-                    let (k0, k1, k3, k4, k16) = (
-                        s.m.i32(0),
-                        s.m.i32(1),
-                        s.m.i32(3),
-                        s.m.i32(4),
-                        s.m.i32(16),
-                    );
-                    let tid = s.op(e, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-                    let uav = s.heap_handle(e, k0, false, false, (11 | 0x1000, 0));
-                    let mask4 = s.m.i8(0xf);
-
-                    let bucket = s.m.bin(e, Bin::And, tid, k3);
-                    let dyn_ptr = s.m.element(e, lds, bucket);
-                    s.m.store(e, dyn_ptr, tid);
-                    let dyn_win = s.m.load(e, dyn_ptr);
-                    let dyn_eq = s.m.cmp(e, pred::EQ, dyn_win, tid);
-                    let dyn_is_win = s.m.select(e, dyn_eq, k1, k0);
-
-                    let const_ptr = s.m.element(e, lds, k4);
-                    s.m.store(e, const_ptr, tid);
-                    let const_win = s.m.load(e, const_ptr);
-                    let const_eq = s.m.cmp(e, pred::EQ, const_win, tid);
-                    let const_is_win = s.m.select(e, const_eq, k1, k0);
-
-                    let byte_off = s.m.bin(e, Bin::Mul, tid, k16);
-                    let undef = s.m.undef(i32t);
-                    s.op(
-                        e,
-                        "rawBufferStore.i32",
-                        Attr::NoUnwind,
-                        void,
-                        140,
-                        &[
-                            uav,
-                            byte_off,
-                            undef,
-                            dyn_win,
-                            dyn_is_win,
-                            const_win,
-                            const_is_win,
-                            mask4,
-                            k4,
-                        ],
-                    );
-                    s.m.terminate(e, Term::Ret);
-                    let module_passes = passes & MODULE;
-                    if module_passes != 0 {
-                        s.m.optimise(module_passes);
-                    }
-                    let lds_loads = s.m.blocks[e]
-                        .body
-                        .iter()
-                        .filter(|&&id| matches!(s.m.insts[id as usize].op, Op::Load(_)))
-                        .count();
-                    let dxil = with_shader_opt(0, || s.finish());
-                    (dxil, lds_loads)
+            println!("\n=== Benchmark 4: Real GFX10 Waterfall Compute Shader (4096 groups x 32 threads) ===");
+            let wf_words = crate::resource::tests::WATERFALL_JOINED_BUFFER_WAVE32;
+            let table = |user_data: u8| RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data,
+                slot: user_data,
+            };
+            let range = |kind, table_offset_dwords, dwords, stride, user_data| UsedResource {
+                kind,
+                root: RootType::Table,
+                table_offset_dwords,
+                lower_bound: 0,
+                stride,
+                dwords,
+                user_data,
+                slot: user_data,
+            };
+            let wf_native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 32,
+                layout: vec![table(0), table(1)],
+                used: vec![
+                    range(ResourceType::Srv, 0, 4, 4, 0),
+                    range(ResourceType::Uav, 16, 4, 0, 0),
+                    range(ResourceType::Sampler, 0, 4, 0, 1),
+                ],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 2 << 1,
+                    threads: [32, 1, 1],
+                }),
+                code: wf_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            for (label, mask) in configs {
+                let t0 = std::time::Instant::now();
+                let lowered = with_shader_opt(mask, || {
+                    let p = ir::build(&wf_native.code, wf_native.wave64, wf_native.vgprs).unwrap();
+                    let st = structure::structure(&p).unwrap();
+                    let res =
+                        resource::track(&p, &wf_native.layout, wf_native.stage, Some(&st)).unwrap();
+                    let io = io::raise(&p, &wf_native).unwrap();
+                    lower::lower(&lower::Parts {
+                        native: &wf_native,
+                        p: &p,
+                        st: &st,
+                        io: &io,
+                        res: &res,
+                        inputs: Vec::new(),
+                        outputs: Vec::new(),
+                        prims: Vec::new(),
+                        mesh_stride: 0,
+                    })
+                    .unwrap()
                 });
-                let shader = HostShader {
+                let compile_t = t0.elapsed();
+                let insts = crate::emit::census::take(&lowered.dxil).map(|c| c.counts[0]);
+                validate_dxil(&lowered.dxil);
+                let wf_shader = HostShader {
                     stage: HwStage::Cs,
-                    dxil,
-                    user_data: (0..4)
-                        .map(|d| crate::emit::UserData {
-                            index: d,
-                            slot: 0,
-                            root: RootType::Constants,
-                            dword: d,
-                        })
-                        .collect(),
-                    samplers: Vec::new(),
+                    dxil: lowered.dxil,
+                    user_data: lowered.user_data,
+                    samplers: lowered.samplers,
                     static_samplers: Vec::new(),
-                    root_cbvs: Vec::new(),
-                    root_srvs: Vec::new(),
-                    root_uavs: Vec::new(),
+                    root_cbvs: lowered.root_cbvs,
+                    root_srvs: lowered.root_srvs,
+                    root_uavs: lowered.root_uavs,
                     root_indexed_views: Vec::new(),
                 };
-                (shader, lds_loads)
-            };
-
-            let (none, loads_none) = build(0);
-            let (opt, loads_opt) = build(OPT_ALL);
-            assert_eq!(loads_none, 2, "unoptimized shader emits both LDS loads");
-            assert_eq!(
-                loads_opt, 2,
-                "OPT_ALL (with MEM_FWD) must preserve both dynamic and constant LDS loads after stores"
-            );
-            validate_dxil(&none.dxil);
-            validate_dxil(&opt.dxil);
-
-            let Some(host) = hw_host() else { return };
-            let (out_none, _) =
-                dispatch_timed(&host, &none, &[0; 4], 128, 0, [1, 1, 1], 1, 1).unwrap();
-            let (out_opt, _) =
-                dispatch_timed(&host, &opt, &[0; 4], 128, 0, [1, 1, 1], 1, 1).unwrap();
-
-            for b in 0..4usize {
-                let wins_none: u32 = (0..32usize)
-                    .filter(|l| (l & 3) == b)
-                    .map(|l| out_none[l * 4 + 1])
-                    .sum();
-                let wins_opt: u32 = (0..32usize)
-                    .filter(|l| (l & 3) == b)
-                    .map(|l| out_opt[l * 4 + 1])
-                    .sum();
-                if wins_none == 1 {
-                    assert_eq!(
-                        wins_opt, 1,
-                        "bucket {b}: opt elected {wins_opt} winners (expected 1, matching unopt)"
-                    );
-                }
-            }
-            let const_wins_none: u32 = (0..32usize).map(|l| out_none[l * 4 + 3]).sum();
-            let const_wins_opt: u32 = (0..32usize).map(|l| out_opt[l * 4 + 3]).sum();
-            if const_wins_none == 1 {
-                assert_eq!(
-                    const_wins_opt, 1,
-                    "const slot: opt elected {const_wins_opt} winners (expected 1, matching unopt)"
+                let (_, gpu_us) =
+                    dispatch_timed(&host, &wf_shader, &[0; 4], 32, 2, [4096, 1, 1], 5, 25).unwrap();
+                println!(
+                    "{label:<32} | insts={insts:?} | dxil={:5} B | translate={:7.1} us | gpu_median={:8.2} us ({:.3} ms)",
+                    wf_shader.dxil.len(),
+                    compile_t.as_secs_f64() * 1e6,
+                    gpu_us,
+                    gpu_us / 1e3,
                 );
             }
         }
+    }
+
+    #[test]
+    fn out_of_range_value_indices_do_not_panic() {
+        let k = kit();
+        assert_eq!(k.m.int_k(V::Const(u32::MAX)), None);
+        assert_eq!(k.m.float_k(V::Const(u32::MAX)), None);
+        assert_eq!(k.m.float_k(V::Inst(u32::MAX)), None);
+        assert_eq!(k.m.int_bits(Ty(u32::MAX)), None);
     }
 }

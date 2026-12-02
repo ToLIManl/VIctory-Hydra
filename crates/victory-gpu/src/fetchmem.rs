@@ -1,5 +1,21 @@
 //! Fetch buffers that give way to a short PC instead of ending the title.
 //!
+//! The relay's fetch of what shaders wrote to the
+//! card's memory (and the card-back path's) needs a buffer in the PC's
+//! memory that the card writes and we read, a few megabytes at most. It was
+//! made 16 MiB at a time so that the next fetches fit, and where the system
+//! turned that down the layer ended the run ("no memory to fetch what shaders
+//! wrote to the card's memory"): a small fetch cost the title its life,
+//! while the PC had room for the few MB the fetch needs.
+//!
+//! Now the buffer steps down: the usual size (rounded up to 16 MiB; not first
+//! while host memory pressure is on, `crate::residency::pressured`), then
+//! rounded to 1 MiB, then as small as the bytes allow, and one more try of
+//! the least after a moment (the card retires what it holds meanwhile). If
+//! none can be made the fetch is skipped, counted and said loudly
+//! ([`skipped`]), and the title goes on: the pieces stay as they were in
+//! title memory until a later fetch of them.
+//!
 //! `VICTORY_FETCH_STEPDOWN=0` goes back to the one 16 MiB try and the end of
 //! the run when it fails.
 
@@ -118,9 +134,11 @@ mod tests {
     #[test]
     fn a_refused_size_steps_down_to_the_one_that_fits() {
         let mut asked = Vec::new();
+        // Anything over a megabyte is turned down.
         let made = buffer(2_686_976, false, |s| { asked.push(s); (s <= 3 << 20).then_some(s) }, || panic!("no pause needed"));
         assert_eq!(made, Some((3 << 20, 3 << 20)));
         assert_eq!(asked, vec![16 << 20, 3 << 20]);
+        // Only the least fits: it is that, and the bytes still fit in it.
         let least = 2_686_976u64.next_multiple_of(1 << 16);
         let made = buffer(2_686_976, false, |s| (s == least).then_some(s), || panic!("no pause needed"));
         assert_eq!(made, Some((least, least)));
@@ -134,6 +152,8 @@ mod tests {
         assert!(none.is_none(), "the caller skips the fetch");
         assert!(paused);
         assert_eq!(asked, vec![16 << 20, 1 << 20, 1 << 16, 1 << 16], "each size, then the least again");
+        // The card gives the memory back meanwhile: the second try of the
+        // least is the one that is made.
         let mut tries = 0;
         let made = buffer(4128, true, |s| { tries += 1; (tries == 3).then_some(s) }, || {});
         assert_eq!(made, Some((1 << 16, 1 << 16)));

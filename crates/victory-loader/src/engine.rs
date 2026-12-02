@@ -891,7 +891,7 @@ pub fn tess_low_code() -> Vec<u8> {
 fn record_status(env_name: &str, result: Patched) {
     let status = match result {
         Patched::Done => "Done",
-        Patched::Differs => "Differs",
+        Patched::Differs | Patched::Withheld => "Differs",
         Patched::Failed(_) => "Failed",
     };
     // SAFETY: called single-threaded at startup before title execution.
@@ -919,7 +919,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let offset = format!("{:#x}", SHADOW_RES.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, preset = preset.label(), "engine: low shadows patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "engine: low shadows not patched (bytes differ; another build?)"),
+            Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: low shadows not patched (bytes differ; another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: low shadows not patched"),
         }
         println!("engine         {} ({}) at title+{offset}: {done:?}", SHADOW_RES.what, preset.label());
@@ -936,7 +936,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let offset = format!("{:#x}", VOLUMETRIC_RES.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, "engine: low volumetric patched (128px / 7 mips)"),
-            Patched::Differs => tracing::warn!(site = %offset, "engine: low volumetric not patched (bytes differ; another build?)"),
+            Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: low volumetric not patched (bytes differ; another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: low volumetric not patched"),
         }
         println!("engine         {} (128px / 7 mips) at title+{offset}: {done:?}", VOLUMETRIC_RES.what);
@@ -954,7 +954,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let dist_m = scale.clamp(0.0, 1.0) * 950.0 + 50.0;
         match done {
             Patched::Done => tracing::info!(site = %offset, scale, dist_m, "engine: world LOD scale patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "engine: LOD scale not patched (bytes differ; another build?)"),
+            Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: LOD scale not patched (bytes differ; another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: LOD scale not patched"),
         }
         println!("engine         {} ({scale:.2} -> {dist_m:.0}m) at title+{offset}: {done:?}", LOD_SCALE.what);
@@ -971,7 +971,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let offset = format!("{:#x}", SMALL_CULL.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, threshold, "engine: small-object cull threshold patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "engine: small-object cull not patched (bytes differ; another build?)"),
+            Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: small-object cull not patched (bytes differ; another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: small-object cull not patched"),
         }
         println!("engine         {} ({threshold:.2}) at title+{offset}: {done:?}", SMALL_CULL.what);
@@ -988,7 +988,7 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         let offset = format!("{:#x}", VEHICLE_LOD_BIAS.at);
         match done {
             Patched::Done => tracing::info!(site = %offset, bias, "engine: vehicle LOD bias patched"),
-            Patched::Differs => tracing::warn!(site = %offset, "engine: vehicle LOD bias not patched (bytes differ; another build?)"),
+            Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: vehicle LOD bias not patched (bytes differ; another build?)"),
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: vehicle LOD bias not patched"),
         }
         println!("engine         {} ({bias:.2}) at title+{offset}: {done:?}", VEHICLE_LOD_BIAS.what);

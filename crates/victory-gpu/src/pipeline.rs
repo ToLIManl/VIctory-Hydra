@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -61,25 +61,16 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
-    /// It is left out: it animates or draws hair strands ([`hair_strands`]),
-    /// or serves rays that do not run ([`idle_without_rays`]).
-    #[cfg(windows)]
-    hair: bool,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
-    /// Whether the console RDNA2 shader container declares Wave64 execution.
+    /// A pixel program's part in a mirror's view ([`crate::mirror`]).
     #[cfg(windows)]
-    pub(crate) native_wave64: bool,
-    #[cfg(windows)]
-    #[allow(dead_code)]
-    program: Option<victory_shader::pieces::ProgramHash>,
-    #[cfg(windows)]
-    #[allow(dead_code)]
-    stock: OnceLock<Vec<String>>,
+    pub(crate) mirror: Option<crate::mirror::Part>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
-    /// Pixel shader translated for draws under `OMSetSampleMaskX` ([`Shader::masked`]).
+    /// A pixel shader translated for draws under the console's sample mask
+    /// ([`Shader::masked`]).
     #[cfg(windows)]
     masked: bool,
     #[cfg(windows)]
@@ -94,55 +85,6 @@ impl std::fmt::Debug for Shader {
 
 /// Every container seen, by full content hash.
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
-
-/// Extracts a readable RAGE 9 entry/debug name from a console shader container,
-/// used by `gpu_prof` to label `GPU_TOP` shader hashes.
-pub(crate) fn container_debug_name(container: &[u8]) -> Option<String> {
-    // 1. Prefer the `<name>_Wrapped` symbol embedded in RAGE 9 containers.
-    const END: &[u8] = b"_Wrapped";
-    if let Some(at) = container.windows(END.len()).position(|w| w == END) {
-        let before = &container[at.saturating_sub(128)..at];
-        let name = before
-            .rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_' && *b != b':' && *b != b'.')
-            .next()
-            .unwrap_or_default();
-        if name.len() >= 3 {
-            return Some(String::from_utf8_lossy(name).into_owned());
-        }
-    }
-    // 2. Fallback: look for standard RAGE 9 stage prefixes (`CS_`, `PS_`, `MS_`, `AS_`, `VS_`).
-    for prefix in [b"CS_" as &[u8], b"PS_", b"MS_", b"AS_", b"VS_"] {
-        if let Some(at) = container.windows(prefix.len()).position(|w| w == prefix) {
-            let tail = &container[at..container.len().min(at + 96)];
-            let len = tail
-                .iter()
-                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || **b == b':')
-                .count();
-            if len >= 5 {
-                return Some(String::from_utf8_lossy(&tail[..len]).into_owned());
-            }
-        }
-    }
-    None
-}
-
-/// Resolves a 64-bit truncated BLAKE3 shader hash (logged by `gpu_prof`) to its
-/// RAGE 9 container debug name, if present. Cold path (only during profiler report).
-#[cold]
-pub(crate) fn shader_name_by_u64(hash: u64) -> Option<String> {
-    if hash == 0 {
-        return None;
-    }
-    let hex = format!("{hash:016x}");
-    let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.as_ref()?;
-    for s in map.values() {
-        if s.hash == hex {
-            return container_debug_name(&s.container);
-        }
-    }
-    None
-}
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -167,138 +109,9 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
-/// Whether a container's program only makes sense with the title's rays,
-/// which do not run (`VICTORY_RAYS` has them run, and it with them): the
-/// program that tells the screen probes which rays to trace.
-/// shortcut: left out. The AMD driver never ended its pipeline until the
-/// clean-up passes shortened it; once it ran, with no rays behind it, the
-/// whole picture lost light, shadows and reflections.
-#[cfg(windows)]
-fn idle_without_rays(container: &[u8]) -> bool {
-    const NAME: &[u8] = b"CS_ScreenProbes_ActivateRays";
-    !victory_shader::emit::rays() && container.windows(NAME.len()).any(|w| w == NAME)
-}
-
-/// Parses `VICTORY_HAIR` (`on` by default; `0`/`false`/`no`/`off` disables it).
-fn parse_hair_flag(value: Option<&str>) -> bool {
-    value.is_none_or(|v| {
-        let t = v.trim();
-        !t.eq_ignore_ascii_case("0")
-            && !t.eq_ignore_ascii_case("false")
-            && !t.eq_ignore_ascii_case("no")
-            && !t.eq_ignore_ascii_case("off")
-    })
-}
-
-/// Whether `VICTORY_HAIR` enables the hair-strand shaders (on by default;
-/// `0`/`false`/`no`/`off` skips them). Live-mutable via [`set_hair_live`].
-#[cfg(windows)]
-static HAIR_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-#[cfg(windows)]
-pub(crate) fn hair_enabled() -> bool {
-    match HAIR_STATE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            let on = parse_hair_flag(std::env::var("VICTORY_HAIR").ok().as_deref());
-            HAIR_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-            on
-        }
-    }
-}
-
-#[cfg(windows)]
-pub(crate) fn set_hair_live(on: bool) {
-    HAIR_STATE.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(windows)]
-pub(crate) fn set_water_light_live(on: bool) {
-    make::set_water_light_live(on);
-}
-
-#[cfg(windows)]
-pub(crate) fn set_leave_out_live(value: &str) {
-    make::set_leave_out_live(value);
-}
-
-#[cfg(windows)]
-pub(crate) fn set_skip_rt_trace_live(on: bool) {
-    make::set_skip_rt_trace_live(on);
-}
-
-/// Whether a container's program is one of those that animate and draw hair
-/// strands, by its name (`VICTORY_HAIR=0` skips them live via `Pending`).
-#[cfg(windows)]
-pub(super) fn is_hair_strand_bytes(container: &[u8]) -> bool {
-    const NAMES: [&[u8]; 18] = [
-        b"InterpolateStrand",
-        b"HairStrand",
-        b"CS_VisHair",
-        b"PS_Smh",
-        b"CS_InitSimBuffer",
-        b"CS_PreSkinSim",
-        b"CS_SolvePer",
-        b"CS_WavePerSpline",
-        b"CS_EstimateStartPosition",
-        b"CS_CachePrev",
-        b"CS_RestoreSimVelocity",
-        b"CS_UpdatePosePosition",
-        b"CS_GenerateAccessories",
-        b"CSGenerateHair",
-        b"CS_CalculateFireVolumes",
-        b"CS_ProjDecalCut",
-        b"CS_CullMaskPass",
-        b"CS_LodBlend",
-    ];
-    const END: &[u8] = b"_Wrapped";
-    container
-        .windows(END.len())
-        .enumerate()
-        .filter(|(_, w)| *w == END)
-        .any(|(at, _)| {
-            let before = &container[at.saturating_sub(100)..at];
-            let name = before
-                .rsplit(|b| !b.is_ascii_alphanumeric() && *b != b'_')
-                .next()
-                .unwrap_or_default();
-            NAMES.iter().any(|n| name.windows(n.len()).any(|w| w == *n))
-        })
-}
-
-#[cfg(windows)]
-fn container_wave64(bytes: &[u8]) -> bool {
-    let Ok(c) = victory_shader::Container::parse(bytes) else {
-        return false;
-    };
-    if let Some(part) = c.part(victory_shader::FourCC(*b"ACCC")) {
-        return victory_shader::native::fspx_program(part.data)
-            .ok()
-            .is_some_and(|p| p.wave64);
-    }
-    if let Some(part) = c.native_part() {
-        return victory_shader::native_programs(part.data)
-            .ok()
-            .is_some_and(|progs| progs.iter().any(|p| p.wave64));
-    }
-    false
-}
-
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
-    shader_of(stage, std::borrow::Cow::Borrowed(bytes))
-}
-
-/// The shared container for `bytes`, keeping owned containers (e.g. from `pieces`)
-/// without an extra copy when newly inserted.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> Arc<Shader> {
-    #[cfg(windows)]
-    let find_program = pieces::asked();
-    #[cfg(not(windows))]
-    let find_program = false;
-    let full = blake3::hash(&bytes);
+    let full = blake3::hash(bytes);
     let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
     shaders
         .get_or_insert_with(HashMap::new)
@@ -309,19 +122,11 @@ pub(super) fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> A
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
+                container: bytes.to_vec(),
                 #[cfg(windows)]
-                hair: idle_without_rays(&bytes),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(&bytes)).flatten(),
-                #[cfg(windows)]
-                native_wave64: container_wave64(&bytes),
-                #[cfg(windows)]
-                program: find_program
-                    .then(|| victory_shader::pieces::program_of_pieces(&bytes))
-                    .flatten(),
-                #[cfg(windows)]
-                stock: OnceLock::new(),
-                container: bytes.into_owned(),
+                mirror: (stage == "pixel").then(|| crate::mirror::part(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
                 #[cfg(windows)]
@@ -337,6 +142,8 @@ pub(super) fn shader_of(stage: &'static str, bytes: std::borrow::Cow<[u8]>) -> A
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// Oversized mesh templates are linked to a pixel signature at PSO creation.
+    mesh_requires_link: bool,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -346,55 +153,12 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it can store anywhere a later command may read, textures
+    /// included ([`writes`]).
+    pub(crate) writes: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
-    /// Root slots below 64 whose raw view the shader biases (a user-data
-    /// entry `USER_VIEW_BIAS`), bit per slot: for [`Translated::biased`].
-    pub(crate) bias_slots: u64,
-    /// Root slots below 64 it reads a constant buffer through as a root
-    /// descriptor, bit per slot: for [`Translated::from_cbv`].
-    pub(crate) cbv_slots: u64,
-}
-
-#[cfg(windows)]
-impl Translated {
-    /// Whether the shader adds the bytes the raw view in root slot `slot`
-    /// begins early by.
-    #[inline]
-    pub(crate) fn biased(&self, slot: u8) -> bool {
-        if slot < 64 {
-            return self.bias_slots >> slot & 1 != 0;
-        }
-        self.host.user_data.iter().any(|u| u.slot == slot && u.root == bias_root())
-    }
-
-    /// Whether the root view in slot `slot` is a constant buffer the shader
-    /// reads as a root descriptor.
-    #[inline]
-    #[allow(clippy::wrong_self_convention)]
-    pub(crate) fn from_cbv(&self, slot: u8) -> bool {
-        if slot < 64 {
-            return self.cbv_slots >> slot & 1 != 0;
-        }
-        self.used.iter().any(|u| is_root_cbv(u) && u.slot == slot)
-    }
-}
-
-#[cfg(windows)]
-fn bias_root() -> victory_shader::RootType {
-    victory_shader::RootType::Other(victory_shader::emit::USER_VIEW_BIAS)
-}
-
-#[cfg(windows)]
-fn is_root_cbv(u: &victory_shader::UsedResource) -> bool {
-    u.root == victory_shader::RootType::Descriptor && u.kind == victory_shader::ResourceType::Cbv
-}
-
-/// The bits of `slots` below 64, one per slot.
-#[cfg(windows)]
-fn slot_bits(slots: impl Iterator<Item = u8>) -> u64 {
-    slots.filter(|&slot| slot < 64).fold(0, |bits, slot| bits | 1 << slot)
 }
 
 #[cfg(windows)]
@@ -404,7 +168,11 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
+                // Time spent here is part of a slow pipeline's time
+                // (`slow-pipelines.txt`); this tells it from the driver's.
+                let began = std::time::Instant::now();
                 let done = translate(&self.container, self.masked);
+                let ms = began.elapsed().as_millis() as u64;
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
@@ -420,23 +188,35 @@ impl Shader {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Ok(t) = &done
+                    && t.host.root_uavs.contains(&victory_shader::emit::SLOT_PAIR_MISSES)
+                {
+                    crate::pairmiss::name(&self.container, &self.hash);
+                }
                 match &done {
                     Ok(t) => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
+                        ms,
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
-                }
-                if done.is_err() {
-                    pieces::note_untranslated(&self.container);
+                    Err(e) => {
+                        refused::untranslated(&self.hash);
+                        crate::host::diag_log::issue(
+                            "NOT_DRAWN",
+                            format!("shader_untranslated:{}", self.hash),
+                            format!("shader does not translate (stage={}, hash={}): {e}", self.stage, self.hash),
+                        );
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            ms,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        )
+                    }
                 }
                 done.ok()
             })
@@ -446,7 +226,9 @@ impl Shader {
 
 #[cfg(windows)]
 impl Shader {
-    /// Pixel shader twin translated with `with_pixel_mask` for `OMSetSampleMaskX` draws.
+    /// This pixel shader as translated for draws under the console's sample
+    /// mask (`victory_shader::emit::with_pixel_mask`): another shader to
+    /// pipelines and the pipeline library (its hash ends in "-mask").
     pub(crate) fn masked(&self) -> Arc<Shader> {
         self.masked_twin
             .get_or_init(|| {
@@ -454,11 +236,8 @@ impl Shader {
                     stage: self.stage,
                     hash: format!("{}-mask", self.hash),
                     container: self.container.clone(),
-                    hair: self.hair,
                     ambient: None,
-                    native_wave64: self.native_wave64,
-                    program: self.program,
-                    stock: OnceLock::new(),
+                    mirror: self.mirror,
                     translated: OnceLock::new(),
                     masked: true,
                     masked_twin: OnceLock::new(),
@@ -469,19 +248,20 @@ impl Shader {
 
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
-        use victory_shader::Container;
+        use victory_shader::{Container, FourCC};
         let c = Container::parse(&self.container).ok()?;
-        victory_shader::native_programs(c.native_part()?.data).ok()
+        let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
+        victory_shader::native_programs(part.data).ok()
     }
 }
 
 #[cfg(windows)]
 fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
-    use victory_shader::{Container, HwStage};
+    use victory_shader::{Container, FourCC, HwStage};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
     let c = Container::parse(container).map_err(|e| e.to_string())?;
-    let programs = match c.native_part() {
+    let programs = match c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
@@ -490,40 +270,43 @@ fn translate(container: &[u8], masked: bool) -> Result<Translated, String> {
     } else {
         crate::shader_cache::host_shader(container)?
     };
-    let stores = programs.is_empty() || programs.iter().any(stores);
+    let (stores, stores_by_address) = if programs.is_empty() {
+        (true, true)
+    } else {
+        programs.iter().fold((false, false), |(s, sa), prog| {
+            let (ps, psa) = classify_stores(prog);
+            (s || ps, sa || psa)
+        })
+    };
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
         _ => None,
     });
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let chosen = programs.iter().find(|p| {
-        matches!(
-            p.stage,
-            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-        )
-    });
-    let used = chosen.map(|p| p.used.to_vec()).unwrap_or_default();
-    let (used_written, mut write_unknown) = chosen
-        .map(|p| written_used(p, &used))
-        .unwrap_or((Vec::new(), !programs.is_empty()));
-    if programs.len() > 1 {
-        // Another stage's table store could name the same descriptor.
-        write_unknown = true;
-    }
-    let tables =
-        crate::draw::TablePlan::with_written(&used, &host.root_indexed_views, &used_written, write_unknown);
-    let bias_slots = slot_bits(host.user_data.iter().filter(|u| u.root == bias_root()).map(|u| u.slot));
-    let cbv_slots = slot_bits(used.iter().filter(|u| is_root_cbv(u)).map(|u| u.slot));
+    let writes = stores || programs.iter().any(writes);
+    let used = programs
+        .into_iter()
+        .find(|p| {
+            matches!(
+                p.stage,
+                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+            )
+        })
+        .map(|p| p.used)
+        .unwrap_or_default();
+    let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
+    let mesh_requires_link = host.stage == HwStage::Ms
+        && victory_shader::emit::mesh_link_enabled()
+        && victory_shader::emit::mesh_requires_link(&host.dxil).map_err(|e| e.to_string())?;
     Ok(Translated {
+        mesh_requires_link,
         host,
         threads,
         used,
         tables,
         stores,
         stores_by_address,
+        writes,
         picks: Default::default(),
-        bias_slots,
-        cbv_slots,
     })
 }
 
@@ -617,12 +400,18 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// `VICTORY_BVH_BUILDER=1`.
+#[cfg(windows)]
+pub(crate) fn builder_allowed() -> bool {
+    static ALLOWED: OnceLock<bool> = OnceLock::new();
+    *ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
-    static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !builder_allowed() {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -652,102 +441,71 @@ pub(crate) fn builder_runs() -> bool {
     true
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
+/// Classifies a console program's store capabilities in a single decode
+/// pass, returning `(stores, stores_by_address)`.
+///
+/// `stores`: the program can store to buffer memory (buffer, typed-buffer,
+/// scalar-memory, flat or global store or atomic, or undecodable code).
+/// Stores to textures and scratch do not count.
+///
+/// `stores_by_address`: the program can store through raw addresses (flat
+/// or global store or atomic, or undecodable code).
 #[cfg(windows)]
-fn stores(program: &victory_shader::NativeProgram) -> bool {
+fn classify_stores(program: &victory_shader::NativeProgram) -> (bool, bool) {
     use victory_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true);
     };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+    let (mut stores, mut by_addr) = (false, false);
+    for i in code.iter() {
+        if !stores {
+            let name = i.name();
+            match i.encoding {
+                Encoding::Mubuf
+                | Encoding::Mtbuf
+                | Encoding::Smem
+                | Encoding::Flat
+                | Encoding::Global => {
+                    if name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }) {
+                        stores = true;
+                    }
+                }
+                Encoding::Sop1 => {
+                    if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                        stores = true;
+                    }
+                }
+                _ => {}
+            }
         }
-    })
-}
-
-/// Whether a console program can store to memory through raw addresses
-/// (`crate::memory`): a flat or global store or atomic, or code that does
-/// not decode. The programs that only walk ray-tracing structures do not,
-/// whatever they store through views.
-#[cfg(windows)]
-fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
-    use victory_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Flat | Encoding::Global)
+        if !by_addr
+            && matches!(i.encoding, Encoding::Flat | Encoding::Global)
             && i.name()
                 .is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-    })
-}
-
-/// Which [`Translated::used`] buffer descriptors a store or atomic instruction
-/// actually writes (ported from `uiliannn/VItoriaBr 6d97bea`).
-/// Matches the instruction's `rsrc`/SMEM base SGPR against `used`'s UAV
-/// `lower_bound`; any dynamic/VGPR or unmatched store sets `write_unknown`.
-#[cfg(windows)]
-fn written_used(
-    program: &victory_shader::NativeProgram,
-    used: &[victory_shader::UsedResource],
-) -> (Vec<bool>, bool) {
-    use victory_shader::gfx10::{Encoding, Fields, Operand, decode};
-    let Ok(code) = decode(&program.code) else {
-        return (vec![true; used.len()], true);
-    };
-    let mut written = vec![false; used.len()];
-    let mut unknown = false;
-    for inst in code.iter() {
-        let is_store = match inst.encoding {
-            Encoding::Mubuf | Encoding::Mtbuf | Encoding::Smem => {
-                inst.name().is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
-            }
-            Encoding::Sop1 => inst.name().is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        };
-        if !is_store {
-            continue;
+        {
+            by_addr = true;
         }
-        let fields = inst.fields(program.wave64);
-        let descriptor = match &fields {
-            Fields::Buffer { rsrc, .. } => Some(rsrc),
-            Fields::Smem { base, .. } => Some(base),
-            _ => None,
-        };
-        let Some(Operand::Scalar { code, .. }) = descriptor else {
-            unknown = true;
-            continue;
-        };
-        let mut hit = false;
-        for (i, resource) in used.iter().enumerate() {
-            if resource.kind == victory_shader::ResourceType::Uav
-                && resource.lower_bound == u32::from(*code)
-            {
-                written[i] = true;
-                hit = true;
-            }
-        }
-        if !hit {
-            unknown = true;
+        if stores && by_addr {
+            break;
         }
     }
-    (written, unknown)
+    (stores, by_addr)
+}
+
+/// Whether a console program can store to a texture (an image store or
+/// atomic), or code that does not decode: with [`stores`], whether a later
+/// command may read what it wrote.
+#[cfg(windows)]
+fn writes(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter().any(|i| {
+        i.encoding == Encoding::Mimg && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+    })
 }
 
 #[repr(C)]
@@ -762,15 +520,17 @@ struct Pipeline {
     /// (by a worker: the title may release the pipeline meanwhile).
     #[cfg(windows)]
     host: Arc<make::Pending>,
-    /// Masked pixel-shader twin compiled lazily on first `OMSetSampleMaskX` draw.
+    /// The host pipeline with its pixel shader translated for the console's
+    /// sample mask, made on the first draw under one ([`host_pipeline_masked`]);
+    /// `None` without a pixel shader.
     #[cfg(windows)]
     masked: OnceLock<Option<Arc<make::Pending>>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
-    /// Cached skip flag computed at pipeline creation (`hair` or `VICTORY_SKIP_PIPELINES`).
+    /// Process-local creation ID for correlating a trace across pointer reuse.
     #[cfg(windows)]
-    skipped: bool,
+    trace_creation: u64,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -789,15 +549,15 @@ pub(crate) fn bound(this: This) {
         return;
     }
     let p = pipeline(this);
-    // (A load first: a swap writes the line on every bind of a pipeline
-    // bound long ago, from all recording threads.)
-    if p.bound.load(std::sync::atomic::Ordering::Relaxed) || p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
         tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
     }
+    #[cfg(windows)]
+    loose_trace::first_bind(this, p.trace_creation, &p.shaders);
 }
 
 /// The host pipeline of a title pipeline; `None` if one of its shaders does
@@ -805,17 +565,20 @@ pub(crate) fn bound(this: This) {
 /// use starts that, see [`make`]).
 #[cfg(windows)]
 pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() || is_skipped(this) {
+    if this.is_null() {
         return None;
     }
     make::ready(&pipeline(this).host)
 }
 
-/// Non-blocking masked twin for `OMSetSampleMaskX` draws: returns `None` while
-/// compiling so the draw falls back to `host_pipeline` without stalling.
+/// The host pipeline of a title pipeline for a draw under the console's
+/// sample mask: its pixel shader discards the pixels the mask leaves out
+/// (`victory_shader::emit::with_pixel_mask`). `None` while it is being made
+/// (its first use starts that) or when there is none; the draw then takes
+/// [`host_pipeline`].
 #[cfg(windows)]
 pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() || is_skipped(this) {
+    if this.is_null() {
         return None;
     }
     let p = pipeline(this);
@@ -832,10 +595,31 @@ pub(crate) fn host_pipeline_masked<'a>(this: This) -> Option<&'a host::HostPipel
     make::made_or_start(masked)
 }
 
+/// Whether one of the containers of the title pipeline `this` is one `f`
+/// picks (false for none bound). Known at the call, before any host
+/// pipeline is made.
+#[cfg(windows)]
+pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
+    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+}
+
+/// A frame reached our window (`VICTORY_HELD_FRAME_MS`).
+#[cfg(windows)]
+pub(crate) fn presented() {
+    make::presented();
+}
+
 /// Host pipelines queued and not made yet.
 #[cfg(windows)]
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// Draws and dispatches asked of pipelines left out on purpose since the last
+/// call (ray-tracing passes without the structure builder).
+#[cfg(windows)]
+pub(crate) fn take_left_out() -> u64 {
+    make::take_left_out()
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -844,7 +628,7 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -864,32 +648,25 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(windows)]
-fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
+#[cfg(all(windows, feature = "diagnostics"))]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    shaders
+    if hashes.is_empty() {
+        return None;
+    }
+    p.shaders
         .iter()
-        .find(|shader| shader.hair || !hashes.is_empty() && hashes.contains(&shader.hash))
+        .find(|shader| hashes.contains(&shader.hash))
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && {
-        let p = pipeline(this);
-        p.skipped || p.host.live_skipped()
-    }
-}
-
-/// Whether one of the containers of the title pipeline `this` matches `f`
-/// (false for null). Known at bind time before any host pipeline is built.
-#[cfg(windows)]
-pub(crate) fn shaders_any(this: This, f: impl Fn(&Shader) -> bool) -> bool {
-    !this.is_null() && pipeline(this).shaders.iter().any(|s| f(s))
+    !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -900,7 +677,7 @@ pub(crate) fn note_drop(this: This) {
         Some("no pipeline set".to_owned())
     } else {
         let p = pipeline(this);
-        skipped_shader(&p.shaders)
+        skipped_shader(p)
             .map(|hash| format!("skipped shader {hash}"))
             .or_else(|| make::missing(&p.host))
     };
@@ -928,52 +705,6 @@ pub(crate) fn take_drops() -> Vec<(String, u64)> {
     drops
 }
 
-/// Optional per-compute-shader executed/dropped dispatch counter
-/// (`VICTORY_TRACK_DISPATCHES=1`, diagnostics only). Used to measure exact
-/// executed vs skipped dispatch counts for specific compute shaders (e.g. LDS
-/// analysis rejections).
-#[cfg(all(windows, feature = "diagnostics"))]
-static DISPATCH_TRACK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(None);
-
-#[cfg(all(windows, feature = "diagnostics"))]
-fn track_dispatches_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRACK_DISPATCHES").is_some_and(|v| v == "1"))
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_dispatch(this: This, executed: bool) {
-    if this.is_null() || !track_dispatches_on() {
-        return;
-    }
-    let p = pipeline(this);
-    let Some(cs) = p.shaders.iter().find(|s| s.stage == "compute") else {
-        return;
-    };
-    let mut map = DISPATCH_TRACK.lock().unwrap_or_else(|e| e.into_inner());
-    let entry = map.get_or_insert_with(HashMap::new).entry(cs.hash.clone()).or_default();
-    if executed {
-        entry.0 += 1;
-    } else {
-        entry.1 += 1;
-    }
-}
-
-#[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn take_dispatch_stats() -> Vec<(String, u64, u64)> {
-    if !track_dispatches_on() {
-        return Vec::new();
-    }
-    let map = DISPATCH_TRACK.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut out: Vec<(String, u64, u64)> = map
-        .into_iter()
-        .flatten()
-        .map(|(h, (exec, drop))| (h, exec, drop))
-        .collect();
-    out.sort_unstable_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
 /// The stage's container, if it has one.
 fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
     if code.code.is_null() || code.size == 0 {
@@ -988,12 +719,13 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(windows)] trace: Option<loose_trace::Created>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     tracing::trace!(?shaders, "pipeline state");
     #[cfg(windows)]
-    let host = Arc::new(make::Pending::new(shaders.clone(), graphics));
+    let host = make::adopt(make::Pending::new(shaders.clone(), graphics));
     #[cfg(windows)]
     known::note(host.key(), &shaders, host.graphics.as_deref());
     #[cfg(windows)]
@@ -1007,8 +739,6 @@ fn hand_out(
         b.pipelines.push(host.clone());
         b.whole = false;
     }
-    #[cfg(windows)]
-    let skipped = skipped_shader(&shaders).is_some();
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
@@ -1018,12 +748,19 @@ fn hand_out(
         masked: OnceLock::new(),
         #[cfg(windows)]
         builder,
-        #[cfg(windows)]
-        skipped,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(windows)]
+        trace_creation: trace.as_ref().map_or(0, loose_trace::Created::seq),
     });
-    object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+    #[cfg(windows)]
+    let pointer = std::ptr::from_ref(&*pipeline) as usize;
+    let result = object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out);
+    #[cfg(windows)]
+    if let Some(trace) = trace {
+        trace.record(if result == crate::object::S_OK { pointer } else { 0 }, result);
+    }
+    result
 }
 
 /// Device method.
@@ -1038,11 +775,16 @@ pub(crate) extern "system" fn create_graphics(
         return E_INVALIDARG;
     };
     let stages = GRAPHICS_STAGES.iter().zip(&desc.stages);
-    let shaders = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    let shaders: Vec<_> = stages.filter_map(|(s, c)| copy(s, c)).collect();
+    #[cfg(windows)]
+    let trace = loose_trace::begin(loose_trace::Operation::Graphics)
+        .map(|event| loose_trace::Created::new(event, desc.root as usize, &shaders));
     hand_out(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -1055,14 +797,28 @@ pub(crate) extern "system" fn create_compute(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    compute(desc, iid, out, false)
+}
+
+fn compute(desc: *const ComputeHead, iid: *const Iid, out: *mut This, _extended: bool) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let shaders: Vec<_> = copy("compute", &desc.stage).into_iter().collect();
+    #[cfg(windows)]
+    let trace = if _extended {
+        loose_trace::begin(loose_trace::Operation::ComputeX)
+            .map(|event| loose_trace::Created::new(event, desc.root as usize, &shaders))
+    } else {
+        None
+    };
     hand_out(
-        copy("compute", &desc.stage).into_iter().collect(),
+        shaders,
         #[cfg(windows)]
         None,
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -1073,14 +829,260 @@ pub(crate) extern "system" fn create_compute(
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
 pub(crate) extern "system" fn create_compute_x(
-    this: This,
+    _: This,
     desc: *const ComputeHead,
     _extensions: u32,
     _extended: *const u8,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    create_compute(this, desc, iid, out)
+    compute(desc, iid, out, true)
+}
+
+/// The largest part of a console pipeline that is believed (the biggest seen
+/// is 127 KiB of code).
+const MAX_LOOSE_PART: usize = 16 << 20;
+
+/// A container holding one `ACCC` part: an `FSPX` of `entries` (kind, data), as
+/// the console compiler stores a compute program that another compiler made
+/// (`victory_shader::native::fspx_program` reads it back).
+fn fspx_container(entries: &[(u32, &[u8])]) -> Vec<u8> {
+    let mut fspx = b"FSPX".to_vec();
+    fspx.extend(1u32.to_le_bytes());
+    fspx.extend((entries.len() as u32).to_le_bytes());
+    fspx.extend(0u32.to_le_bytes());
+    let mut at = 0x10 + 16 * entries.len();
+    for (kind, data) in entries {
+        for word in [*kind, at as u32, data.len() as u32, 0] {
+            fspx.extend(word.to_le_bytes());
+        }
+        at += data.len();
+    }
+    for (_, data) in entries {
+        fspx.extend_from_slice(data);
+    }
+    let size = fspx.len() as u32;
+    fspx[12..16].copy_from_slice(&size.to_le_bytes());
+    // The container: header, one part offset, the part.
+    let total = 0x20 + 4 + 8 + fspx.len();
+    let mut out = b"DXBC".to_vec();
+    out.extend([0u8; 16]);
+    out.extend(1u16.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out.extend((total as u32).to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend(0x24u32.to_le_bytes());
+    out.extend(b"ACCC");
+    out.extend(size.to_le_bytes());
+    out.extend(fspx);
+    out
+}
+
+/// The container of a description of device method 0x218: the root signature
+/// and (address, size) pairs of a compute pipeline's registers (0x1c bytes),
+/// hash (0x14), GFX10 code and program metadata, then its registers again.
+/// `None` when a part is missing or implausible.
+///
+/// # Safety
+/// Every pair names bytes of the title that are mapped.
+unsafe fn loose_compute(desc: &[u64; 11]) -> Option<Vec<u8>> {
+    let part = |at: usize| -> Option<&[u8]> {
+        let (address, size) = (desc[at], desc[at + 1] as usize);
+        // SAFETY: the caller's.
+        (address != 0 && (1..=MAX_LOOSE_PART).contains(&size))
+            .then(|| unsafe { std::slice::from_raw_parts(address as *const u8, size) })
+    };
+    Some(fspx_container(&[(0, part(1)?), (1, part(3)?), (6, part(5)?), (7, part(7)?)]))
+}
+
+/// Device method 0x218 `(this, description, iid, out)`: a compute pipeline
+/// whose console parts come loose, not in a container. They are put into one
+/// and the pipeline goes on as any other.
+pub(crate) extern "system" fn create_loose_compute(
+    _: This,
+    desc: *const [u64; 11],
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // Off unless `VICTORY_LOOSE_COMPUTE=1`. Answering `E_NOTIMPL` is not going without the
+    // pipeline: the title then makes it from a container through method 0x1f0
+    // ([`create_compute_x`]), and those containers translate far better than the loose
+    // parts do (a play session: 765 compute programs translated with the fallback, 225
+    // with this, and 3 % of the draws dropped for want of a host pipeline against 29 %).
+    // A 0x218 that succeeds makes the title skip the fallback.
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_COMPUTE").is_some_and(|v| v == "1")) {
+        return E_NOTIMPL;
+    }
+    // SAFETY: the title passes a description (null is tolerated); its pairs
+    // name its own mapped bytes.
+    let container = unsafe { desc.as_ref().and_then(|desc| loose_compute(desc)) };
+    let Some(container) = container else {
+        return E_INVALIDARG;
+    };
+    hand_out(
+        vec![shader("compute", &container)],
+        #[cfg(windows)]
+        None,
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
+}
+
+/// One stage of a deserialize description: the native code and its
+/// metadata, each a pointer and a byte count.
+#[repr(C)]
+pub(crate) struct DeserializedStage {
+    code: *const u8,
+    code_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+}
+
+/// What device method 0x218 (`DeserializeComputePipelineStateX`) takes: the
+/// root signature, the pipeline's register packet and metadata, then the
+/// compute stage.
+#[repr(C)]
+pub(crate) struct DeserializeCompute {
+    root: This,
+    packet: *const u8,
+    packet_size: usize,
+    metadata: *const u8,
+    metadata_size: usize,
+    cs: DeserializedStage,
+}
+
+/// The kinds of an `FSPX` blob's entries that a compute pipeline has: the
+/// register packet, the pipeline metadata, the code and its metadata.
+const FSPX_KINDS: [u32; 4] = [0, 1, 6, 7];
+
+/// The parts of a pipeline the console serialized, put back the way its
+/// compiler stores them in a shader container: an `FSPX` blob (the four
+/// parts, kinds [`FSPX_KINDS`], each 16-byte aligned) as the data of an
+/// `ACCC` part, alone in a `DXBC` container. The translator reads that as
+/// it reads the FidelityFX shaders that come as such containers
+/// (`victory_shader::native::fspx_program`). The container's digest is the
+/// blob's BLAKE3, cut to 16 bytes: no console compiler computed it.
+pub(crate) fn fspx_container_parts(parts: [&[u8]; 4]) -> Vec<u8> {
+    const HEADER: usize = 16;
+    let align = |n: usize| n.next_multiple_of(16);
+    let mut blob = vec![0u8; align(HEADER + 16 * parts.len())];
+    let mut entries = Vec::with_capacity(parts.len());
+    for (kind, part) in FSPX_KINDS.into_iter().zip(parts) {
+        entries.push((kind, blob.len(), part.len()));
+        blob.extend_from_slice(part);
+        blob.resize(align(blob.len()), 0);
+    }
+    let total = blob.len();
+    blob[0..4].copy_from_slice(b"FSPX");
+    blob[4..8].copy_from_slice(&1u32.to_le_bytes());
+    blob[8..12].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    blob[12..16].copy_from_slice(&(total as u32).to_le_bytes());
+    for (i, (kind, offset, size)) in entries.into_iter().enumerate() {
+        let at = HEADER + 16 * i;
+        blob[at..at + 4].copy_from_slice(&kind.to_le_bytes());
+        blob[at + 4..at + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+        blob[at + 8..at + 12].copy_from_slice(&(size as u32).to_le_bytes());
+    }
+    // DXBC: magic, digest, version 1.0, total size, one part at 0x24.
+    const PART: usize = 0x24;
+    let size = PART + 8 + blob.len();
+    let mut container = Vec::with_capacity(size);
+    container.extend_from_slice(b"DXBC");
+    container.extend_from_slice(&blake3::hash(&blob).as_bytes()[..16]);
+    container.extend_from_slice(&1u16.to_le_bytes());
+    container.extend_from_slice(&0u16.to_le_bytes());
+    container.extend_from_slice(&(size as u32).to_le_bytes());
+    container.extend_from_slice(&1u32.to_le_bytes());
+    container.extend_from_slice(&(PART as u32).to_le_bytes());
+    container.extend_from_slice(b"ACCC");
+    container.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+    container.extend_from_slice(&blob);
+    container
+}
+
+/// Whether compute pipelines the console serialized are loaded
+/// (`VICTORY_DESERIALIZE_COMPUTE=1`). Off by default: refused, the title
+/// builds those pipelines itself, from shaders that translate. Loaded, many
+/// of its own compute pipelines (not only FidelityFX's) came from console
+/// code the translator does not take, and their dispatches were dropped:
+/// the scene stayed grey behind the interface (2026-11-28).
+fn deserialize_compute_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DESERIALIZE_COMPUTE").is_some_and(|v| v == "1"))
+}
+
+/// Device method 0x218 `DeserializeComputePipelineStateX(desc, iid, out)`:
+/// a compute pipeline from the parts `SerializeComputePipelineStateX` gave
+/// on a console. The title's FidelityFX upscaler loads its pipelines this
+/// way, from the same `FSPX` parts its shader containers carry, so they
+/// become such a container ([`fspx_container`]) and a pipeline like any
+/// other. Like [`create_compute`], the root signature is the one the list
+/// binds. Only with [`deserialize_compute_on`]; otherwise refused as an
+/// unloaded pipeline is ([`crate::device::unknown_pipeline`]).
+pub(crate) extern "system" fn deserialize_compute(
+    this: This,
+    desc: *const DeserializeCompute,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    if !deserialize_compute_on() {
+        return crate::device::unknown_pipeline::<0x218>(this, desc.cast(), iid, out);
+    }
+    load_compute(desc, iid, out)
+}
+
+/// [`deserialize_compute`]'s loading. A description with a part missing,
+/// or whose program does not read, fails as a bad argument with `out` null.
+fn load_compute(desc: *const DeserializeCompute, iid: *const Iid, out: *mut This) -> HRESULT {
+    if !out.is_null() {
+        // SAFETY: the title's out pointer.
+        unsafe { *out = std::ptr::null() };
+    }
+    // SAFETY: the title passes a description (null is tolerated).
+    let Some(d) = (unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    let part = |at: *const u8, size: usize| -> Option<&[u8]> {
+        // SAFETY: the title passes `size` bytes at each part.
+        (!at.is_null() && size > 0).then(|| unsafe { std::slice::from_raw_parts(at, size) })
+    };
+    let parts = [
+        part(d.packet, d.packet_size),
+        part(d.metadata, d.metadata_size),
+        part(d.cs.code, d.cs.code_size),
+        part(d.cs.metadata, d.cs.metadata_size),
+    ];
+    let [
+        Some(packet),
+        Some(metadata),
+        Some(code),
+        Some(code_metadata),
+    ] = parts
+    else {
+        tracing::warn!("DeserializeComputePipelineStateX: a part is missing");
+        return E_INVALIDARG;
+    };
+    let container = fspx_container_parts([packet, metadata, code, code_metadata]);
+    if let Err(e) = victory_shader::native::fspx_program(&container[0x2c..]) {
+        tracing::warn!(%e, "DeserializeComputePipelineStateX: the program does not read");
+        return E_INVALIDARG;
+    }
+    hand_out(
+        vec![shader("compute", &container)],
+        #[cfg(windows)]
+        None,
+        #[cfg(windows)]
+        None,
+        iid,
+        out,
+    )
 }
 
 /// A pipeline described as a stream: its size and the subobjects, each a
@@ -1137,8 +1139,12 @@ pub(crate) extern "system" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(windows)]
+    let event = loose_trace::begin(loose_trace::Operation::Stream);
+    #[cfg(windows)]
+    let mut root = 0;
     let mut at = 0;
-    while at + 8 <= desc.size {
+    while desc.size.saturating_sub(at) >= 8 {
         // SAFETY: inside the stream the title passes.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
         let Some((size, stage)) = subobject(kind) else {
@@ -1149,10 +1155,24 @@ pub(crate) extern "system" fn create_stream(
             );
             break;
         };
+        if at.checked_add(size).is_none_or(|end| end > desc.size) {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                stream = desc.size,
+                "truncated pipeline subobject; the rest is ignored"
+            );
+            break;
+        }
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: a shader subobject has its bytecode at +8 (may be unaligned).
+            let code = unsafe { desc.stream.add(at + 8).cast::<Bytecode>().read_unaligned() };
+            shaders.extend(copy(stage, &code));
+        }
+        #[cfg(windows)]
+        if kind == 0 && event.is_some() && size <= desc.size - at {
+            root = loose_trace::stream_root(desc.stream, at + 8);
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -1161,10 +1181,14 @@ pub(crate) extern "system" fn create_stream(
         };
         at += size;
     }
+    #[cfg(windows)]
+    let trace = event.map(|event| loose_trace::Created::new(event, root, &shaders));
     hand_out(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(windows)]
+        trace,
         iid,
         out,
     )
@@ -1178,14 +1202,43 @@ extern "system" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
+/// `GetInformationX(type, options, blob)` (0x58): the console
+/// driver's facts about the pipeline's own native shader, its scratch size
+/// per wave (type 0) or its symbol table (type 1). The host's translated
+/// shaders have neither, so this fails with the blob null, as `_Out_`
+/// asks (the generic stub left it as the caller had it); each type is
+/// logged once. AMD's upscaler asks on Series S.
+extern "system" fn information_x(
+    _: This,
+    kind: u32,
+    _options: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> HRESULT {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    if !out.is_null() {
+        // SAFETY: the caller's out pointer.
+        unsafe { out.write(std::ptr::null_mut()) };
+    }
+    if kind < 32 && ASKED.fetch_or(1 << kind, Ordering::Relaxed) & (1 << kind) == 0 {
+        tracing::info!(
+            kind,
+            "GetInformationX: the console shader's information is not known here"
+        );
+    }
+    object::E_NOTIMPL
+}
+
 /// IUnknown 3, object 4, device child 1, pipeline 3.
 static FUNCTIONS: Table<24> = {
     let mut f = object::d3d12_object(object::missing_table::<PIPELINE, 24>());
     f[0] = query as *const ();
     f[2] = release as *const ();
     f[7] = object::parent_device as *const (); // 0x38
+    f[11] = information_x as *const (); // 0x58
     Table(f)
 };
+const _: () = assert!(object::slots(&FUNCTIONS) >= object::console_slots::PIPELINE);
 
 #[cfg(windows)]
 pub(crate) mod host;
@@ -1194,11 +1247,13 @@ pub mod known;
 #[cfg(windows)]
 mod library;
 #[cfg(windows)]
+pub(crate) mod loose_trace;
+#[cfg(windows)]
 mod make;
 #[cfg(windows)]
-pub(crate) mod pieces;
-#[cfg(windows)]
 pub(crate) mod samplers;
+#[cfg(windows)]
+pub(crate) mod refused;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
@@ -1219,27 +1274,39 @@ pub(crate) fn library_removal_note() -> String {
 #[cfg(windows)]
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
-    if pieces::asked() {
-        known::prime();
-    }
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now if anything was added (at the end of a
+/// title's run: a library grown too large is rebuilt with the pipelines the
+/// run used, `library::finish`).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
-    library::save(true);
+    refused::summary(true);
+    library::finish();
 }
 
 #[cfg(test)]
 mod tests {
+    /// `GetInformationX` (slot 0x58) fails for both of its types and leaves
+    /// the blob null, whatever the caller's pointer held.
     #[test]
-    fn hair_flag_defaults_on_and_honors_off() {
-        assert!(parse_hair_flag(None));
-        assert!(parse_hair_flag(Some("")));
-        assert!(parse_hair_flag(Some("1")));
-        assert!(!parse_hair_flag(Some("0")));
-        assert!(!parse_hair_flag(Some(" false ")));
-        assert!(!parse_hair_flag(Some("OFF")));
+    fn information_is_refused_with_a_null_blob() {
+        type Info =
+            extern "system" fn(super::This, u32, u64, *mut *mut std::ffi::c_void) -> super::HRESULT;
+        // SAFETY: slot 0x58 holds `information_x`, of this signature.
+        let info: Info = unsafe { std::mem::transmute(super::FUNCTIONS.0[0x58 / 8]) };
+        for kind in [0, 1] {
+            let mut blob = std::ptr::dangling_mut::<std::ffi::c_void>();
+            assert_eq!(
+                info(std::ptr::null(), kind, 0, &mut blob),
+                crate::object::E_NOTIMPL
+            );
+            assert!(blob.is_null());
+        }
+        assert_eq!(
+            info(std::ptr::null(), 0, 0, std::ptr::null_mut()),
+            crate::object::E_NOTIMPL
+        );
     }
 
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -1255,49 +1322,92 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
-    #[cfg(windows)]
-    #[test]
-    fn a_store_marks_only_the_table_descriptor_it_names() {
-        let program = victory_shader::NativeProgram {
-            stage: victory_shader::HwStage::Cs,
-            wave64: false,
-            vgprs: 32,
-            layout: Vec::new(),
-            used: vec![victory_shader::UsedResource {
-                kind: victory_shader::ResourceType::Uav,
-                root: victory_shader::RootType::Table,
-                table_offset_dwords: 0,
-                lower_bound: 0,
-                stride: 1,
-                dwords: 4,
-                user_data: 0,
-                slot: 0,
-            }],
-            io: victory_shader::native::StageIo::Cs(victory_shader::native::ComputeIo {
-                rsrc2: 0,
-                threads: [64, 1, 1],
-            }),
-            code: [
-                0xE078_1000u32, // buffer_store_dwordx4 v[4:7], v1, s[0:3], 0 offen
-                0x8000_0401,
-                0xBF81_0000, // s_endpgm
-            ]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect(),
-        };
-        let (written, unknown) = super::written_used(&program, &program.used);
-        assert_eq!(written, [true]);
-        assert!(!unknown);
+    /// The parts of a `VICTORY_DUMP_PSO` file: the 128-byte description, then
+    /// each (address, size, bytes).
+    fn dumped_parts(file: &[u8]) -> Vec<&[u8]> {
+        let (mut parts, mut at) = (Vec::new(), 128);
+        while at + 16 <= file.len() {
+            let size = u64::from_le_bytes(file[at + 8..at + 16].try_into().unwrap()) as usize;
+            parts.push(&file[at + 16..at + 16 + size]);
+            at += 16 + size;
+        }
+        parts
+    }
 
-        let mut load = program;
-        load.code = [0xBF81_0000u32] // s_endpgm
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect();
-        let (written, unknown) = super::written_used(&load, &load.used);
-        assert_eq!(written, [false]);
-        assert!(!unknown);
+    /// The four parts of a program that does nothing (`s_endpgm`, one thread
+    /// to a group), made by hand, go into a container that reads back as one
+    /// compute program of that code.
+    #[test]
+    fn loose_parts_make_a_container_that_reads_back() {
+        let code = 0xBF81_0000u32.to_le_bytes();
+        // Registers (0x1c bytes): thread-group size 1 x 1 x 1 at +0x0c, flags at +0x12.
+        let mut packet = vec![0u8; 0x1c];
+        for axis in 0..3 {
+            packet[0x0c + 2 * axis] = 1;
+        }
+        let hash = [0u8; 0x14];
+        // Metadata: the header (0x403, its size less 0x14, code dwords, 0, 0x40, first
+        // user data dword, no 0x41 record), then the 0x43 record that ends it.
+        let mut meta = vec![0u8; 0x18 + 32];
+        meta[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        let size = meta.len() as u32 - 0x14;
+        meta[4..8].copy_from_slice(&size.to_le_bytes());
+        meta[8..12].copy_from_slice(&1u32.to_le_bytes());
+        meta[20] = 0x40;
+        meta[0x18] = 0x43;
+        let container = fspx_container(&[(0, &packet), (1, &hash), (6, &code), (7, &meta)]);
+        let c = victory_shader::Container::parse(&container).expect("a container");
+        let part = c.part(victory_shader::FourCC::ACCC).expect("the ACCC part");
+        let programs = victory_shader::native_programs(part.data).expect("reads as native programs");
+        let [program] = programs.as_slice() else { panic!("{} programs", programs.len()) };
+        assert_eq!(program.stage, victory_shader::HwStage::Cs);
+        assert_eq!(program.code, code);
+        // The same parts give the same container; another code another one.
+        let again = fspx_container(&[(0, &packet), (1, &hash), (6, &code), (7, &meta)]);
+        assert_eq!(container, again);
+        let other = fspx_container(&[(0, &packet), (1, &hash), (6, &[0u8; 4]), (7, &meta)]);
+        assert_ne!(container, other);
+    }
+
+    /// `VICTORY_TEST_PSO_DIR=<dir>` of `VICTORY_DUMP_PSO` files: every
+    /// `0x218-*.bin` goes into a container, which has to read as a compute
+    /// program and translate.
+    #[test]
+    #[ignore = "needs VICTORY_TEST_PSO_DIR"]
+    fn loose_compute_dumps_translate() {
+        let Some(dir) = std::env::var_os("VICTORY_TEST_PSO_DIR") else { return };
+        // A host with 32 lanes in a wave, as the run's GPU says.
+        victory_shader::emit::set_host_max_wave(32);
+        let (mut seen, mut read, mut translated) = (0, 0, 0);
+        let mut errors = std::collections::BTreeMap::<String, u32>::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            if !entry.file_name().to_string_lossy().starts_with("0x218-") {
+                continue;
+            }
+            let file = std::fs::read(entry.path()).unwrap();
+            let parts = dumped_parts(&file);
+            let [packet, hash, code, meta, ..] = parts.as_slice() else { continue };
+            seen += 1;
+            let container = fspx_container(&[(0, packet), (1, hash), (6, code), (7, meta)]);
+            let c = victory_shader::Container::parse(&container).unwrap();
+            let part = c.part(victory_shader::FourCC::ACCC).unwrap();
+            match victory_shader::native_programs(part.data) {
+                Ok(programs) if programs.len() == 1 => read += 1,
+                other => {
+                    *errors.entry(format!("read: {:?}", other.err())).or_default() += 1;
+                    continue;
+                }
+            }
+            match victory_shader::emit::translate(&container) {
+                Ok(_) => translated += 1,
+                Err(e) => *errors.entry(format!("translate: {e}")).or_default() += 1,
+            }
+        }
+        eprintln!("{seen} dumps, {read} read, {translated} translated");
+        for (what, n) in &errors {
+            eprintln!("  {n:4} {what}");
+        }
+        assert!(seen > 0 && read == seen, "{seen} dumps, {read} read");
     }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
@@ -1306,6 +1416,148 @@ mod tests {
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect()
+    }
+
+    /// A compute pipeline's serialized parts, made up: an 8x4x2 group of
+    /// wave32 lanes, two code dwords, no resources (the metadata's records
+    /// end at once with the hash record).
+    fn compute_parts() -> [Vec<u8>; 4] {
+        let mut packet = vec![0u8; 0x1c];
+        for (i, n) in [8u16, 4, 2].into_iter().enumerate() {
+            packet[0x0c + 2 * i..0x0e + 2 * i].copy_from_slice(&n.to_le_bytes());
+        }
+        packet[0x12..0x14].copy_from_slice(&(1u16 << 4).to_le_bytes());
+        packet[0x14..0x18].copy_from_slice(&3u32.to_le_bytes());
+        packet[0x18..0x1c].copy_from_slice(&0x90u32.to_le_bytes());
+        let metadata = vec![7u8; 20];
+        let code = [0xbf81_0000u32, 0xbf81_0000]
+            .iter()
+            .flat_map(|w| w.to_le_bytes())
+            .collect::<Vec<u8>>();
+        let mut code_metadata = vec![0u8; 0x18 + 32];
+        code_metadata[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        code_metadata[4..8].copy_from_slice(&((0x18 + 32 - 0x14) as u32).to_le_bytes());
+        code_metadata[8..12].copy_from_slice(&2u32.to_le_bytes());
+        code_metadata[0x18] = 0x43;
+        [packet, metadata, code, code_metadata]
+    }
+
+    /// The parts come back as the compiler's own containers carry them: the
+    /// translator's reader finds the same program in them.
+    #[test]
+    fn serialized_compute_parts_read_as_a_shader_container() {
+        let parts = compute_parts();
+        let container = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        let c = victory_shader::Container::parse(&container).unwrap();
+        assert_eq!(c.parts.len(), 1);
+        let accc = c.part(victory_shader::FourCC::ACCC).unwrap();
+        let programs = victory_shader::native_programs(accc.data).unwrap();
+        assert_eq!(programs.len(), 1);
+        let p = &programs[0];
+        assert!(!p.wave64);
+        assert_eq!(p.vgprs, 32);
+        assert_eq!(p.code, parts[2]);
+        match &p.io {
+            victory_shader::native::StageIo::Cs(cs) => {
+                assert_eq!(cs.threads, [8, 4, 2]);
+                assert_eq!(cs.rsrc2, 0x90);
+            }
+            other => panic!("not a compute program: {other:?}"),
+        }
+    }
+
+    /// `DeserializeComputePipelineStateX` makes a pipeline of that container;
+    /// one with a part missing or a program that does not read fails with
+    /// `out` null.
+    #[test]
+    fn serialized_compute_pipelines_load() {
+        let parts = compute_parts();
+        let stage = |code: &[u8], meta: &[u8]| DeserializedStage {
+            code: code.as_ptr(),
+            code_size: code.len(),
+            metadata: meta.as_ptr(),
+            metadata_size: meta.len(),
+        };
+        let desc = |cs| DeserializeCompute {
+            root: std::ptr::null(),
+            packet: parts[0].as_ptr(),
+            packet_size: parts[0].len(),
+            metadata: parts[1].as_ptr(),
+            metadata_size: parts[1].len(),
+            cs,
+        };
+        let mut p = std::ptr::dangling();
+        let whole = desc(stage(&parts[2], &parts[3]));
+        assert_eq!(
+            load_compute(&whole, &PIPELINE_IIDS[0], &mut p),
+            S_OK
+        );
+        let expected = fspx_container_parts([&parts[0], &parts[1], &parts[2], &parts[3]]);
+        assert_eq!(shaders(p), [("compute", expected)]);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+
+        let mut q = std::ptr::dangling();
+        let no_code = desc(stage(&[], &parts[3]));
+        assert_eq!(
+            load_compute(&no_code, &PIPELINE_IIDS[0], &mut q),
+            E_INVALIDARG
+        );
+        assert!(q.is_null());
+        // The code's size disagrees with its metadata.
+        let short = desc(stage(&parts[2][..4], &parts[3]));
+        let mut r = std::ptr::dangling();
+        assert_eq!(
+            load_compute(&short, &PIPELINE_IIDS[0], &mut r),
+            E_INVALIDARG
+        );
+        assert!(r.is_null());
+    }
+
+    /// Every `FSPX` blob in the title's FidelityFX upscaler, taken apart
+    /// into the parts a deserialize description holds and put back with
+    /// [`fspx_container`], reads as the same program as the blob itself.
+    /// `VICTORY_FFX_DLL` names the DLL (`amd_fidelityfx_upscaler_xbox.dll`).
+    #[test]
+    #[ignore = "needs the title's FidelityFX upscaler: set VICTORY_FFX_DLL"]
+    fn the_upscalers_serialized_pipelines_read_back() {
+        let path = std::env::var_os("VICTORY_FFX_DLL").expect("VICTORY_FFX_DLL");
+        let image = std::fs::read(path).unwrap();
+        let le32 =
+            |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+        let mut checked = 0;
+        let mut at = 0;
+        while let Some(found) = image[at..].windows(4).position(|w| w == b"FSPX") {
+            let start = at + found;
+            at = start + 4;
+            let Some(blob) = image.get(start..start + le32(&image, start + 12)) else {
+                continue;
+            };
+            let part = |kind: usize| {
+                (0..le32(blob, 8))
+                    .map(|i| 16 + 16 * i)
+                    .find(|&e| le32(blob, e) == kind)
+                    .map(|e| {
+                        let (offset, size) = (le32(blob, e + 4), le32(blob, e + 8));
+                        &blob[offset..offset + size]
+                    })
+            };
+            let (Some(packet), Some(metadata), Some(code), Some(meta)) =
+                (part(0), part(1), part(6), part(7))
+            else {
+                continue;
+            };
+            let original = victory_shader::native::fspx_program(blob).unwrap();
+            let container = fspx_container_parts([packet, metadata, code, meta]);
+            let back = victory_shader::native::fspx_program(&container[0x2c..]).unwrap();
+            assert_eq!(
+                format!("{back:?}"),
+                format!("{original:?}"),
+                "blob at {start:#x}"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no FSPX blob found");
+        println!("{checked} serialized pipelines read back");
     }
 
     #[test]
@@ -1402,5 +1654,83 @@ mod tests {
                 (1, 28)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod safety_tests {
+    use super::*;
+    use crate::object::{S_OK, slot};
+
+    struct PipelineGuard(This);
+    impl PipelineGuard {
+        fn release_now(&mut self) -> u32 {
+            let ptr = std::mem::replace(&mut self.0, std::ptr::null());
+            if ptr.is_null() {
+                0
+            } else {
+                slot::<extern "system" fn(This) -> u32>(ptr, 0x10)(ptr)
+            }
+        }
+    }
+    impl Drop for PipelineGuard {
+        fn drop(&mut self) {
+            let _ = self.release_now();
+        }
+    }
+
+    fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
+        pipeline(p)
+            .shaders
+            .iter()
+            .map(|s| (s.stage, s.container.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn unaligned_stream_yields_its_shaders() {
+        let vs = [1u8, 2, 3, 4];
+        let mut backing = [0u64; 5];
+        // SAFETY: `backing` is 40 contiguous bytes; slicing at +1 leaves 39
+        // bytes and guarantees non-8-byte alignment.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(backing.as_mut_ptr().cast::<u8>(), size_of_val(&backing))
+        };
+        let stream = &mut bytes[1..25];
+        assert_ne!(stream.as_ptr() as usize % 8, 0);
+        stream[0..4].copy_from_slice(&1u32.to_le_bytes());
+        stream[8..16].copy_from_slice(&(vs.as_ptr() as usize).to_le_bytes());
+        stream[16..24].copy_from_slice(&vs.len().to_le_bytes());
+
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut raw = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut raw),
+            S_OK
+        );
+        let mut p = PipelineGuard(raw);
+        assert_eq!(shaders(p.0), [("vertex", vs.to_vec())]);
+        assert_eq!(p.release_now(), 0);
+    }
+
+    #[test]
+    fn truncated_shader_subobject_does_not_read_past_stream() {
+        let mut stream = [0u8; 16];
+        stream[0..4].copy_from_slice(&1u32.to_le_bytes());
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut raw = std::ptr::null();
+        assert_eq!(
+            create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut raw),
+            S_OK
+        );
+        let mut p = PipelineGuard(raw);
+        assert!(shaders(p.0).is_empty());
+        assert_eq!(p.release_now(), 0);
     }
 }

@@ -72,12 +72,6 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let Some(asked) = asked() else {
         return;
     };
-    static WORLD_ONLY: OnceLock<bool> = OnceLock::new();
-    if *WORLD_ONLY.get_or_init(|| std::env::var_os("VICTORY_AB_WORLD").is_some_and(|v| v == "1"))
-        && !crate::bench::world_entered()
-    {
-        return;
-    }
     static PHASE: Mutex<Option<Phase>> = Mutex::new(None);
     let now = std::time::Instant::now();
     let drawn = crate::draw::drawn();
@@ -105,11 +99,12 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     let (mean, median, most) = summary(&mut p.frames);
     let on: Vec<&str> = asked.switches.iter().enumerate().filter(|(n, _)| was >> n & 1 != 0).map(|(_, s)| s.as_str()).collect();
     tracing::info!(
-        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame",
+        "A/B phase {} bits {was} on [{}]: {} frames, mean {mean:.1} ms, median {median:.1}, p90 {most:.1}, {:.0} draws a frame; the next begins after frame {}",
         p.number,
         on.join(" "),
         p.frames.len(),
-        p.draws as f64 / p.frames.len().max(1) as f64
+        p.draws as f64 / p.frames.len().max(1) as f64,
+        crate::queue::presented()
     );
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);

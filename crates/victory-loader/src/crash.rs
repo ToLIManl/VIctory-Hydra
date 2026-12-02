@@ -14,23 +14,18 @@ use std::ptr::null_mut;
 use windows_sys::Win32::Foundation::{
     EXCEPTION_ACCESS_VIOLATION, EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION,
     EXCEPTION_INT_DIVIDE_BY_ZERO, EXCEPTION_PRIV_INSTRUCTION, EXCEPTION_STACK_OVERFLOW, HMODULE,
+    NTSTATUS,
 };
 
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, IMAGE_RUNTIME_FUNCTION_ENTRY, M128A,
-    ReadProcessMemory, RtlLookupFunctionEntry, RtlVirtualUnwind, SetUnhandledExceptionFilter,
-    UNW_FLAG_NHANDLER,
+    AddVectoredExceptionHandler, CONTEXT, EXCEPTION_POINTERS, M128A, RtlLookupFunctionEntry,
+    RtlVirtualUnwind, SetUnhandledExceptionFilter, UNW_FLAG_NHANDLER,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
     GetModuleFileNameW, GetModuleHandleExW,
 };
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_IMAGE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
-    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
-    VirtualQuery,
-};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
@@ -77,14 +72,25 @@ pub fn log_crash(text: &str) {
 }
 
 fn append_to_log(text: &str) {
-    use std::io::Write;
     let Some(file) = LOG.get() else { return };
+    let _ = append_record(file, text);
+}
+
+fn append_record(file: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Write};
+
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
-    if let Ok(mut f) = opened {
-        let _ = write!(f, "unix time {now}, process {}\n{text}\n", std::process::id());
+    let record = format!("unix time {now}, process {}\n{text}\n", std::process::id());
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
+    // Formatting directly into the file can append fragments separately.
+    // Use one append, with no lock to acquire from an exception handler.
+    if file.write(record.as_bytes())? == record.len() {
+        Ok(())
+    } else {
+        // Retrying a short write could put another report between its pieces.
+        Err(Error::new(ErrorKind::WriteZero, "incomplete crash record append"))
     }
 }
 
@@ -121,8 +127,6 @@ pub fn report_crashes() {
         unsafe { report_unhandled(info) };
         EXCEPTION_CONTINUE_SEARCH
     }
-    // Read the switch now, not first inside a handler.
-    unwind_checks_enabled();
     // SAFETY: registers handlers that only read the exception they are
     // given; the title's own filter, once it sets one, takes the place of
     // ours and calls `report_unhandled` first.
@@ -492,8 +496,34 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
         unsafe { report("first-chance exception", info, false) };
+        // SAFETY: as above.
+        #[cfg(feature = "diagnostics")]
+        if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
+            crate::stacks::dump_stacks();
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+#[cfg(feature = "diagnostics")]
+/// A write to address 0: how the title kills itself on purpose. Its GPU
+/// watchdog (the thread at image+0x2215a60) writes there 30 s after the
+/// frame loop stops.
+fn writes_zero(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> bool {
+    record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && record.ExceptionInformation[0] == 1
+        && record.ExceptionInformation[1] == 0
+}
+
+#[cfg(feature = "diagnostics")]
+/// `VICTORY_STACKS_AT_KILL=1`: on the first such write, every other
+/// thread's stack, to name what the frame loop was stuck in.
+fn stacks_at_kill() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STACKS_AT_KILL").is_some_and(|v| v == "1"))
+        && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -506,20 +536,38 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     unsafe { report("unhandled exception", info, true) };
 }
 
-/// The bytes at `at` as hex, as many as the longest x86 instruction (15),
-/// but none past the end of `at`'s page: the next page may not be mapped.
-/// For an instruction the CPU refused, they name it (`0f 01 fd` is
-/// `rdpru`), which the address alone does not.
-///
-/// # Safety
-/// `at`'s page is readable.
-unsafe fn instruction_bytes(at: usize) -> String {
+/// Read at most 15 bytes from the faulting page. The page can become
+/// unreadable before the exception report is written.
+fn instruction_bytes(at: usize) -> Option<String> {
     let n = (0x1000 - (at & 0xfff)).min(15);
-    // SAFETY: `n` bytes from `at` stay inside its page, which the caller
-    // says is readable.
-    let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
-    let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    hex.join(" ")
+    let mut bytes = [0; 15];
+    if !read_memory(at as u64, &mut bytes[..n]) {
+        return None;
+    }
+    let hex: Vec<_> = bytes[..n].iter().map(|b| format!("{b:02x}")).collect();
+    Some(hex.join(" "))
+}
+
+/// `buf.len()` bytes of this process from `at`, through the kernel, which
+/// refuses a page that cannot be read instead of faulting: whether all of
+/// them were read.
+fn read_memory(at: u64, buf: &mut [u8]) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut read = 0usize;
+    // SAFETY: a read into our own buffer of its length; the kernel checks
+    // the source.
+    let ok = unsafe { ReadProcessMemory(GetCurrentProcess(), at as *const _, buf.as_mut_ptr().cast(), buf.len(), &mut read) } != 0;
+    ok && read == buf.len()
+}
+
+/// Label any instruction bytes available for this exception.
+fn faulting_instruction_label(code: NTSTATUS) -> Option<&'static str> {
+    match code {
+        EXCEPTION_ILLEGAL_INSTRUCTION | EXCEPTION_PRIV_INSTRUCTION => Some("code"),
+        EXCEPTION_BREAKPOINT => Some("breakpoint"),
+        _ => None,
+    }
 }
 
 /// MSVC's code for a C++ `throw`, and its magic first parameter.
@@ -583,9 +631,10 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
     } else if code == CPP_EXCEPTION && record.NumberParameters >= 4 && p[0] == CPP_MAGIC {
         // SAFETY: a live MSVC throw.
         format!(" (C++ {} thrown)", unsafe { thrown(&p) })
-    } else if code == EXCEPTION_ILLEGAL_INSTRUCTION || code == EXCEPTION_PRIV_INSTRUCTION {
-        // SAFETY: the CPU refused the instruction at `at`, so it fetched it.
-        format!(" (code {})", unsafe { instruction_bytes(at) })
+    } else if let Some(label) = faulting_instruction_label(code)
+        && let Some(bytes) = instruction_bytes(at)
+    {
+        format!(" ({label} {bytes})")
     } else {
         String::new()
     };
@@ -648,14 +697,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
 /// Return addresses of the faulting thread's frames, from the faulting
 /// instruction up, by the unwind data of each image (the Windows loader
 /// registered it for title images too). Code without unwind data (our
-/// thunks, leaf functions) is taken to have its return address at `rsp`;
-/// with `VICTORY_UNWIND_CHECKS` on (the default), only at the first frame.
+/// thunks, leaf functions) is taken to have its return address at `rsp`.
 fn unwind(context: CONTEXT) -> Vec<u64> {
     let (mut low, mut high) = (0, 0);
     // SAFETY: writes the current thread's stack bounds.
     unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
     let mut frames = Vec::with_capacity(MAX_FRAMES);
-    unwind_into(context, low, high, &mut frames, unwind_checks_enabled());
+    unwind_into(context, low, high, &mut frames);
     frames
 }
 
@@ -663,26 +711,10 @@ fn unwind(context: CONTEXT) -> Vec<u64> {
 #[repr(C, align(16))]
 pub(crate) struct Aligned16(pub(crate) CONTEXT);
 
-/// Whether the stack walk checks each code address, unwind record and stack
-/// range before it reads them. Read once: [`report_crashes`] reads it before
-/// title code runs, so the exception handler and a walk of a suspended
-/// thread never take the environment's lock.
-pub(crate) fn unwind_checks_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // VICTORY_UNWIND_CHECKS=0 selects the original stack walk for A/B runs.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UNWIND_CHECKS").is_none_or(|value| value != "0"))
-}
-
 /// [`unwind`] for any thread of the process, its stack being `low..high`;
 /// pushes no more than `MAX_FRAMES`, so it does not allocate when `frames`
 /// has that capacity (another thread may be suspended holding the heap).
-pub(crate) fn unwind_into(
-    context: CONTEXT,
-    low: usize,
-    high: usize,
-    frames: &mut Vec<u64>,
-    checks: bool,
-) {
+pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mut Vec<u64>) {
     // `RtlVirtualUnwind` writes the context with 16-byte aligned stores, and
     // windows-sys declares `CONTEXT` without that alignment: a by-value copy on
     // the stack can land 8 bytes off and fault (seen in a debug build).
@@ -692,56 +724,55 @@ pub(crate) fn unwind_into(
     while frames.len() < MAX_FRAMES {
         // Stop where reading the stack would fault inside this handler.
         let rsp = context.Rsp as usize;
-        if rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+        if rsp < low || rsp + 8 > high {
             break;
         }
-        // With checks, code must be executable. Code outside an image (our
-        // thunks and stubs, made with `VirtualAlloc`) has no unwind data and
-        // is only taken at the first frame, by the leaf rule below.
-        let code_image = if checks {
-            let Some(region) = readable_region(context.Rip as usize) else {
-                break;
-            };
-            let in_image = region.Type == MEM_IMAGE;
-            if !executable(&region) || (!in_image && frames.len() != 1) {
-                break;
-            }
-            in_image.then_some(region.AllocationBase as usize)
-        } else {
-            None
-        };
         let mut image = 0;
-        let entry = if checks && code_image.is_none() {
-            null_mut()
-        } else {
-            // SAFETY: looks up the function table entry covering `Rip`, if any.
-            unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) }
-        };
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
         if entry.is_null() {
-            context.Rip = if checks {
-                let mut address = [0; 8];
-                if frames.len() != 1
-                    || readable_range(rsp, rsp + 8, None).is_none()
-                    || !read_memory(rsp, &mut address)
-                {
-                    break;
-                }
-                u64::from_le_bytes(address)
-            } else {
-                // SAFETY: `rsp` is inside this thread's stack.
-                unsafe { (rsp as *const u64).read_unaligned() }
-            };
+            // SAFETY: `rsp` is inside this thread's stack.
+            context.Rip = unsafe { (rsp as *const u64).read() };
             context.Rsp += 8;
         } else {
-            if checks
-                && (code_image != Some(image as usize)
-                    || stack_reads_end(context, image as usize, entry, low, high).is_none())
-            {
-                break;
+            // A function that keeps a frame register is unwound through it:
+            // RtlVirtualUnwind reads the stack at that register. Sampling a
+            // live thread (the profiler's `frames_of`), after a step taken by
+            // `rsp` above, the register can hold anything, and the read
+            // faulted inside ntdll (read 0x10067, run perfil-barco 28/11).
+            // Stop where it does not point into this thread's stack.
+            // SAFETY: `entry` is the table entry the lookup gave for `image`;
+            // its unwind information lies in that image, the frame register
+            // in the low four bits of its fourth byte.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
+            };
+            if frame_register != 0 {
+                let value = match frame_register {
+                    1 => context.Rcx,
+                    2 => context.Rdx,
+                    3 => context.Rbx,
+                    4 => context.Rsp,
+                    5 => context.Rbp,
+                    6 => context.Rsi,
+                    7 => context.Rdi,
+                    8 => context.R8,
+                    9 => context.R9,
+                    10 => context.R10,
+                    11 => context.R11,
+                    12 => context.R12,
+                    13 => context.R13,
+                    14 => context.R14,
+                    15 => context.R15,
+                    _ => context.Rax,
+                } as usize;
+                if value < low || value >= high {
+                    break;
+                }
             }
             let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image` and the context is our aligned copy.
-            // The checked path bounds the stack reads and checks the image ranges above.
+            // SAFETY: `entry` belongs to `image`; the context is our copy.
             unsafe {
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
@@ -755,286 +786,103 @@ pub(crate) fn unwind_into(
                 )
             };
         }
-        if context.Rip == 0 || (checks && (context.Rsp <= rsp as u64 || context.Rsp >= high as u64))
-        {
+        if context.Rip == 0 {
             break;
         }
         frames.push(context.Rip);
     }
 }
 
-struct UnwindInfo {
-    stack_bytes: usize,
-    save_end: usize,
-    saves_xmm: bool,
-    frame: u8,
-    chained_rva: Option<usize>,
-}
-
-/// Bounds the stack accesses described by one x64 UNWIND_INFO record.
-fn parse_unwind_info(bytes: &[u8]) -> Option<UnwindInfo> {
-    let &[version_flags, prolog, count, frame] = bytes.get(..4)? else {
-        return None;
+/// (Local addition, port-3090.) [`unwind_into`] over a copy of a thread's
+/// stack: `copy` holds the bytes from `context.Rsp` up (`len` of them,
+/// then zeros), taken while the thread was suspended. Every address the
+/// unwind data makes it read is then in the copy, never in a live stack the
+/// thread may have grown or left (sampling live threads read reserved stack
+/// pages and faulted, run perfil-barco 28/11). Registers that point into the
+/// copied range are moved into the copy; a frame register that points
+/// elsewhere ends the walk.
+pub(crate) fn unwind_copy(context: CONTEXT, copy: &[u8], len: usize, frames: &mut Vec<u64>) {
+    let mut aligned = Aligned16(context);
+    let context = &mut aligned.0;
+    frames.push(context.Rip);
+    let (real_lo, buf_lo) = (context.Rsp as usize, copy.as_ptr() as usize);
+    let (real_hi, buf_hi) = (real_lo + len, buf_lo + len);
+    let moved = |x: u64| -> u64 {
+        let x = x as usize;
+        (if x >= real_lo && x < real_hi { x - real_lo + buf_lo } else { x }) as u64
     };
-    let flags = version_flags >> 3;
-    let chained = flags == 4;
-    let register = frame & 15;
-    if !matches!(version_flags & 7, 1 | 2)
-        || (!chained && flags > 3)
-        || (register == 0 && frame != 0)
-        || (register != 0 && !nonvolatile(register))
-    {
-        return None;
-    }
-    let count = usize::from(count);
-    let tail = 4 + count.next_multiple_of(2) * 2;
-    let chained_rva = if chained {
-        Some(u32::from_le_bytes(bytes.get(tail + 8..tail + 12)?.try_into().ok()?) as usize)
-    } else {
-        // The handler RVA, when present, follows the padded unwind codes.
-        bytes.get(..tail + usize::from(flags != 0) * 4)?;
-        None
+    let move_all = |c: &mut CONTEXT| {
+        for r in [&mut c.Rbx, &mut c.Rbp, &mut c.Rsi, &mut c.Rdi, &mut c.R12, &mut c.R13, &mut c.R14, &mut c.R15] {
+            *r = moved(*r);
+        }
     };
-    let mut codes = bytes.get(4..4 + count * 2)?;
-    let mut stack_bytes: usize = 0;
-    let mut save_end = 0;
-    let mut saves_xmm = false;
-    let mut sets_frame = false;
-    let mut previous_offset = prolog;
-    while !codes.is_empty() {
-        let offset = codes[0];
-        if offset > previous_offset {
-            return None;
+    context.Rsp = buf_lo as u64;
+    move_all(context);
+    while frames.len() < MAX_FRAMES {
+        let rsp = context.Rsp as usize;
+        if rsp < buf_lo || rsp + 8 > buf_hi {
+            break;
         }
-        previous_offset = offset;
-        let (op, info) = (codes[1] & 15, codes[1] >> 4);
-        codes = &codes[2..];
-        let (extra, growth) = match op {
-            // Chained records can add saves but cannot move RSP.
-            0 if !chained && nonvolatile(info) && (info != register || sets_frame) => (0, 8),
-            1 if !chained && info == 0 => (2, unwind_operand(codes, 2)? * 8),
-            1 if !chained && info == 1 => (4, unwind_operand(codes, 4)?),
-            2 if !chained => (0, (usize::from(info) + 1) * 8),
-            3 if !chained && info == 0 && register != 0 && !sets_frame => {
-                sets_frame = true;
-                (0, 0)
-            }
-            4 | 5 | 8 | 9 => {
-                let xmm = op >= 8;
-                let valid_register = if xmm {
-                    info >= 6
-                } else {
-                    nonvolatile(info) && (info != register || sets_frame)
-                };
-                if !valid_register {
-                    return None;
-                }
-                let width = if xmm { 16 } else { 8 };
-                let extra = if op & 1 == 0 { 2 } else { 4 };
-                let mut offset = unwind_operand(codes, extra)?;
-                if extra == 2 {
-                    offset *= width;
-                }
-                if !offset.is_multiple_of(width) {
-                    return None;
-                }
-                save_end = save_end.max(offset.checked_add(width)?);
-                saves_xmm |= xmm;
-                (extra, 0)
-            }
-            // The machine frame holds the saved RIP and RSP, with an optional error code.
-            10 if !chained && info <= 1 && codes.is_empty() => (0, 40 + usize::from(info) * 8),
-            _ => return None,
-        };
-        if !growth.is_multiple_of(8) {
-            return None;
-        }
-        stack_bytes = stack_bytes.checked_add(growth)?;
-        codes = codes.get(extra..)?;
-    }
-    if !chained && sets_frame != (register != 0) {
-        return None;
-    }
-    Some(UnwindInfo {
-        stack_bytes,
-        save_end,
-        saves_xmm,
-        frame,
-        chained_rva,
-    })
-}
-
-fn unwind_operand(bytes: &[u8], width: usize) -> Option<usize> {
-    let mut value = [0; 4];
-    value[..width].copy_from_slice(bytes.get(..width)?);
-    Some(u32::from_le_bytes(value) as usize)
-}
-
-fn nonvolatile(register: u8) -> bool {
-    matches!(register, 3 | 5..=7 | 12..=15)
-}
-
-fn frame_register(context: &CONTEXT, register: u8) -> Option<usize> {
-    Some(match register {
-        3 => context.Rbx,
-        5 => context.Rbp,
-        6 => context.Rsi,
-        7 => context.Rdi,
-        12 => context.R12,
-        13 => context.R13,
-        14 => context.R14,
-        15 => context.R15,
-        _ => return None,
-    } as usize)
-}
-
-fn readable_region(address: usize) -> Option<MEMORY_BASIC_INFORMATION> {
-    let mut region = MEMORY_BASIC_INFORMATION::default();
-    // SAFETY: queries metadata for an address and writes only our local buffer.
-    let read = unsafe { VirtualQuery(address as *const _, &mut region, size_of_val(&region)) };
-    let readable = matches!(
-        region.Protect & 0xff,
-        PAGE_READONLY
-            | PAGE_READWRITE
-            | PAGE_WRITECOPY
-            | PAGE_EXECUTE_READ
-            | PAGE_EXECUTE_READWRITE
-            | PAGE_EXECUTE_WRITECOPY
-    );
-    (read != 0 && region.State == MEM_COMMIT && region.Protect & PAGE_GUARD == 0 && readable)
-        .then_some(region)
-}
-
-fn executable(region: &MEMORY_BASIC_INFORMATION) -> bool {
-    matches!(
-        region.Protect & 0xff,
-        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY
-    )
-}
-
-fn readable_range(mut start: usize, end: usize, image: Option<usize>) -> Option<()> {
-    while start < end {
-        let region = readable_region(start)?;
-        if image
-            .is_some_and(|base| region.Type != MEM_IMAGE || region.AllocationBase as usize != base)
-        {
-            return None;
-        }
-        start = (region.BaseAddress as usize).checked_add(region.RegionSize)?;
-    }
-    Some(())
-}
-
-fn read_memory(address: usize, bytes: &mut [u8]) -> bool {
-    // SAFETY: Windows copies into our slice and reports failure for unreadable memory.
-    unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            address as *const _,
-            bytes.as_mut_ptr().cast(),
-            bytes.len(),
-            null_mut(),
-        ) != 0
-    }
-}
-
-fn read_image(image: usize, address: usize, bytes: &mut [u8]) -> Option<()> {
-    readable_range(address, address.checked_add(bytes.len())?, Some(image))?;
-    read_memory(address, bytes).then_some(())
-}
-
-fn stack_reads_end(
-    context: &CONTEXT,
-    image: usize,
-    entry: *const IMAGE_RUNTIME_FUNCTION_ENTRY,
-    low: usize,
-    high: usize,
-) -> Option<usize> {
-    let mut function = [0; 12];
-    read_image(image, entry as usize, &mut function)?;
-    let pc = context.Rip as usize;
-    let rva = pc.checked_sub(image)?;
-    let begin = unwind_operand(&function, 4)?;
-    let end = unwind_operand(&function[4..], 4)?;
-    if !(begin..end).contains(&rva) {
-        return None;
-    }
-
-    let mut instruction = [0; 8];
-    read_image(image, pc, &mut instruction)?;
-    // Version 1 can simulate an epilogue directly from code. These prefixes can
-    // move RSP by amounts that the unwind record alone does not establish.
-    let opcode = if matches!(instruction[0], 0x40..=0x4f) {
-        instruction[1]
-    } else {
-        instruction[0]
-    };
-    if matches!(opcode, 0x58..=0x5f)
-        || (matches!(instruction[0], 0x48..=0x4f)
-            && (opcode == 0x8d && instruction[2] & 0x38 == 0x20
-                || matches!(opcode, 0x81 | 0x83) && instruction[2] == 0xc4))
-    {
-        return None;
-    }
-
-    let mut unwind_rva = unwind_operand(&function[8..], 4)?;
-    let rsp = context.Rsp as usize;
-    let mut frame = None;
-    let mut save_end = 0;
-    // A limit also stops cycles in damaged chained records.
-    for _ in 0..32 {
-        if unwind_rva == 0 || !unwind_rva.is_multiple_of(4) {
-            return None;
-        }
-        let address = image.checked_add(unwind_rva)?;
-        let mut header = [0; 4];
-        read_image(image, address, &mut header)?;
-        let flags = header[0] >> 3;
-        let size = 4
-            + usize::from(header[2]).next_multiple_of(2) * 2
-            + match flags {
-                0 => 0,
-                1..=3 => 4,
-                4 => 12,
-                _ => return None,
-            };
-        let mut bytes = [0; 4 + 256 * 2 + 12];
-        let bytes = &mut bytes[..size];
-        read_image(image, address, bytes)?;
-        let info = parse_unwind_info(bytes)?;
-        if *frame.get_or_insert(info.frame) != info.frame {
-            return None;
-        }
-        // Windows subtracts the scaled offset from the register to recover
-        // the fixed frame base. In a partial prologue it may use RSP instead.
-        let base = if info.frame == 0 {
-            rsp
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+        if entry.is_null() {
+            // SAFETY: `rsp` is inside the copy.
+            context.Rip = unsafe { (rsp as *const u64).read_unaligned() };
+            context.Rsp += 8;
         } else {
-            let register = frame_register(context, info.frame & 15)?;
-            if !(low..high).contains(&register) {
-                return None;
+            // SAFETY: as in `unwind_into`.
+            let frame_register = unsafe {
+                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+                (info as *const u8).add(3).read() & 0x0F
+            };
+            if frame_register != 0 {
+                let register = match frame_register {
+                    1 => &mut context.Rcx,
+                    2 => &mut context.Rdx,
+                    3 => &mut context.Rbx,
+                    5 => &mut context.Rbp,
+                    6 => &mut context.Rsi,
+                    7 => &mut context.Rdi,
+                    8 => &mut context.R8,
+                    9 => &mut context.R9,
+                    10 => &mut context.R10,
+                    11 => &mut context.R11,
+                    12 => &mut context.R12,
+                    13 => &mut context.R13,
+                    14 => &mut context.R14,
+                    15 => &mut context.R15,
+                    _ => break,
+                };
+                *register = moved(*register);
+                let at = *register as usize;
+                if at < buf_lo || at >= buf_hi {
+                    break;
+                }
             }
-            register.checked_sub(usize::from(info.frame >> 4) * 16)?
-        };
-        if !(low..high).contains(&base)
-            || (info.saves_xmm && (!base.is_multiple_of(16) || !rsp.is_multiple_of(16)))
-        {
-            return None;
+            let (mut data, mut frame) = (null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy and
+            // its stack registers point into `copy`, whose zeros after `len`
+            // take reads past the frames copied.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    context.Rip,
+                    entry,
+                    context,
+                    &mut data,
+                    &mut frame,
+                    null_mut(),
+                )
+            };
+            move_all(context);
         }
-        save_end = save_end.max(info.save_end);
-        if let Some(next) = info.chained_rva {
-            unwind_rva = next;
-            continue;
+        if context.Rip == 0 {
+            break;
         }
-        let span = info.stack_bytes.checked_add(8)?.max(save_end);
-        let end = rsp.max(base).checked_add(span)?;
-        if end > high {
-            return None;
-        }
-        readable_range(rsp.min(base), end, None)?;
-        return Some(end);
+        frames.push(context.Rip);
     }
-    None
 }
 
 /// `module+rva`, or the bare address.
@@ -1112,109 +960,55 @@ mod tests {
         EXCEPTION_RECORD, RtlCaptureContext, RtlCaptureStackBackTrace,
     };
 
+    #[test]
+    fn concurrent_crash_records_stay_together() {
+        const THREADS: usize = 8;
+        const RECORDS: usize = 16;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("synthetic-crashes.txt");
+        let ready = std::sync::Barrier::new(THREADS);
+        let body = "x".repeat(8192);
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (file, ready, body) = (&file, &ready, &body);
+                scope.spawn(move || {
+                    ready.wait();
+                    for record in 0..RECORDS {
+                        super::append_record(file, &format!("record {thread}:{record}\n{body}"))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let log = std::fs::read_to_string(file).unwrap();
+        let mut lines = log.lines();
+        let mut seen = std::collections::BTreeSet::new();
+        let process = std::process::id().to_string();
+        while let Some(header) = lines.next() {
+            let (time, pid) = header
+                .strip_prefix("unix time ")
+                .and_then(|line| line.split_once(", process "))
+                .expect("each record starts with a complete header");
+            assert!(time.parse::<u64>().is_ok());
+            assert_eq!(pid, process);
+            assert!(seen.insert(lines.next().expect("record identifier")));
+            assert!(lines.next().is_some_and(|line| line == body));
+        }
+        for thread in 0..THREADS {
+            for record in 0..RECORDS {
+                assert!(seen.remove(format!("record {thread}:{record}").as_str()));
+            }
+        }
+        assert!(seen.is_empty());
+    }
+
     /// What [`capture_frames`] saw: our [`unwind`], then the system's walk.
     type Captured = (Vec<u64>, Vec<usize>);
 
     /// A frame we expect [`unwind`] to report: the helper it is in, and the
     /// helper's name for the message.
     type Expected = (&'static str, fn() -> Captured);
-
-    #[test]
-    fn bounds_unwind_allocations_and_saves() {
-        // SET_FPREG rbp,16; ALLOC_SMALL 32; PUSH_NONVOL rbp.
-        let info = parse_unwind_info(&[1, 9, 3, 0x15, 9, 3, 5, 0x32, 1, 0x50, 0, 0]).unwrap();
-        assert_eq!(info.frame, 0x15);
-        assert_eq!(info.stack_bytes, 40);
-
-        // SAVE_XMM128 xmm6 at 48; ALLOC_LARGE (scaled) 64.
-        let info = parse_unwind_info(&[1, 9, 4, 0, 9, 0x68, 3, 0, 5, 1, 8, 0]).unwrap();
-        assert_eq!(info.stack_bytes, 64);
-        assert_eq!(info.save_end, 64);
-        assert!(info.saves_xmm);
-
-        // SAVE_NONVOL_FAR rbx at 256; ALLOC_LARGE (unscaled) 128.
-        let info =
-            parse_unwind_info(&[1, 9, 6, 0, 9, 0x35, 0, 1, 0, 0, 5, 0x11, 128, 0, 0, 0]).unwrap();
-        assert_eq!(info.stack_bytes, 128);
-        assert_eq!(info.save_end, 264);
-    }
-
-    #[test]
-    fn bounds_machine_frames_and_reads_chained_rva_after_padding() {
-        for (op, size) in [(0x0a, 40), (0x1a, 48)] {
-            let info = parse_unwind_info(&[1, 0, 1, 0, 0, op, 0, 0]).unwrap();
-            assert_eq!(info.stack_bytes, size);
-        }
-        // One save consumes two slots, and adding a second far save uses
-        // three more slots, so the chained function entry starts after padding.
-        let info = parse_unwind_info(&[
-            0x21, 9, 5, 0, 9, 0x34, 4, 0, 5, 0x65, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x34,
-            0x12, 0, 0,
-        ])
-        .unwrap();
-        assert_eq!(info.save_end, 48);
-        assert_eq!(info.chained_rva, Some(0x1234));
-    }
-
-    #[test]
-    fn rejects_unwind_codes_without_known_stack_bounds() {
-        for bytes in [
-            &[3, 0, 0, 0][..],               // Unsupported version.
-            &[1, 1, 1, 0, 1, 6, 0, 0],       // Unsupported opcode.
-            &[1, 1, 1, 0, 1, 0x11, 0, 0],    // Allocation operand cut short.
-            &[1, 1, 1, 0, 1, 0x34, 0, 0],    // Save operand cut short.
-            &[1, 1, 1, 0x15, 1, 0x02, 0, 0], // Missing frame setup.
-            &[0x21, 0, 0, 0, 0, 0, 0, 0],    // Chained entry cut short.
-        ] {
-            assert!(parse_unwind_info(bytes).is_none(), "{bytes:?}");
-        }
-    }
-
-    #[test]
-    fn stops_at_a_pc_outside_an_image() {
-        let pc = unwinds_like_the_system_walk as *const () as u64;
-        let stack = [pc, pc];
-        let low = stack.as_ptr() as usize;
-        // SAFETY: zeroed is a valid CONTEXT. Only RIP and RSP are used in this test.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rip = low as u64;
-        context.Rsp = low as u64;
-        let mut frames = Vec::with_capacity(MAX_FRAMES);
-        unwind_into(context, low, low + size_of_val(&stack), &mut frames, true);
-        assert_eq!(frames, [low as u64]);
-    }
-
-    #[test]
-    fn takes_the_caller_of_a_first_frame_in_our_own_stub_memory() {
-        use windows_sys::Win32::System::Memory::{
-            MEM_RELEASE, MEM_RESERVE, VirtualAlloc, VirtualFree,
-        };
-        // Executable memory outside any image, as our thunks and stubs are made.
-        // SAFETY: reserves and commits one fresh page; nothing runs in it.
-        let stub = unsafe {
-            VirtualAlloc(
-                null_mut(),
-                4096,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE,
-            )
-        };
-        assert!(!stub.is_null());
-        let pc = unwinds_like_the_system_walk as *const () as u64;
-        let stack = [pc, pc];
-        let low = stack.as_ptr() as usize;
-        // SAFETY: zeroed is a valid CONTEXT. Only RIP and RSP are used in this test.
-        let mut context: CONTEXT = unsafe { std::mem::zeroed() };
-        context.Rip = stub as u64;
-        context.Rsp = low as u64;
-        let mut frames = Vec::with_capacity(MAX_FRAMES);
-        unwind_into(context, low, low + size_of_val(&stack), &mut frames, true);
-        // SAFETY: frees the page reserved above.
-        unsafe { VirtualFree(stub, 0, MEM_RELEASE) };
-        // The caller comes from the leaf rule; the walk may stop after it,
-        // since the rest of the caller's frame is not in `stack`.
-        assert!(frames.starts_with(&[stub as u64, pc]), "{frames:x?}");
-    }
 
     /// The runtime function entry start covering `at`: the image base the
     /// lookup writes, plus the entry's `BeginAddress`. Asking the system for
@@ -1877,11 +1671,35 @@ mod tests {
             assert_ne!(VirtualProtect(guard, 0x1000, PAGE_NOACCESS, &mut old), 0);
             page.copy_from_nonoverlapping(code.as_ptr(), code.len());
             let whole = "0f 01 fd 48 89 c1 90 90 90 90 90 90 90 90 90";
-            assert_eq!(instruction_bytes(page as usize), whole);
+            assert_eq!(instruction_bytes(page as usize).as_deref(), Some(whole));
             // The page's last three bytes: rdpru, and nothing read after it.
             let end = page.add(0x1000 - 3);
             end.copy_from_nonoverlapping(code.as_ptr(), 3);
-            assert_eq!(instruction_bytes(end as usize), "0f 01 fd");
+            assert_eq!(instruction_bytes(end as usize).as_deref(), Some("0f 01 fd"));
+            assert!(instruction_bytes(guard as usize).is_none());
+            VirtualFree(page.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn a_breakpoint_is_reported_with_its_bytes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // A breakpoint shows the faulting bytes like an illegal instruction,
+        // under its own label; other codes carry no instruction bytes.
+        assert_eq!(faulting_instruction_label(EXCEPTION_BREAKPOINT), Some("breakpoint"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_ILLEGAL_INSTRUCTION), Some("code"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_PRIV_INSTRUCTION), Some("code"));
+        assert_eq!(faulting_instruction_label(EXCEPTION_ACCESS_VIOLATION), None);
+        // A title's own `int3` (0xcc) reads back as the trap it executed.
+        // SAFETY: a fresh page of ours, read only within it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+                .cast::<u8>();
+            assert!(!page.is_null());
+            page.write_bytes(0xcc, 1);
+            assert!(instruction_bytes(page as usize).is_some_and(|bytes| bytes.starts_with("cc")));
             VirtualFree(page.cast(), 0, MEM_RELEASE);
         }
     }

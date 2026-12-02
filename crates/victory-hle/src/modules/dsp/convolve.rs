@@ -20,139 +20,10 @@ const N: usize = 2048;
 const B: usize = 1024;
 const TRAILER: u32 = 0xFFFF_ACE1;
 
-#[cfg(target_arch = "x86_64")]
-fn has_avx2_fma() -> bool {
-    static HAS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *HAS.get_or_init(|| {
-        std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
-    })
-}
-
-/// Register-tiled complex multiply-accumulate across all active partition pairs
-/// `(x_base, h_base)` in `pairs`: keeps `yr`/`yi` in 4 pairs of YMM accumulators
-/// (32 bins per tile) across all `k` so output buffers are written once instead
-/// of reloaded/stored `parts` times.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn cmac_tiled_avx2(
-    yr: &mut [f32; N],
-    yi: &mut [f32; N],
-    x_re: &[f32],
-    x_im: &[f32],
-    h_re: &[f32],
-    h_im: &[f32],
-    pairs: &[(usize, usize)],
-) {
-    use std::arch::x86_64::*;
-    let mut bin = 0usize;
-    while bin < B {
-        // SAFETY: `bin + 32 <= B <= N` (`B = 1024` is a multiple of 32) and every
-        // `(xb, hb)` in `pairs` has at least `B` elements available.
-        unsafe {
-            let mut r0 = _mm256_setzero_ps();
-            let mut i0 = _mm256_setzero_ps();
-            let mut r1 = _mm256_setzero_ps();
-            let mut i1 = _mm256_setzero_ps();
-            let mut r2 = _mm256_setzero_ps();
-            let mut i2 = _mm256_setzero_ps();
-            let mut r3 = _mm256_setzero_ps();
-            let mut i3 = _mm256_setzero_ps();
-            for &(xb, hb) in pairs {
-                let xrp = x_re.as_ptr().add(xb + bin);
-                let xip = x_im.as_ptr().add(xb + bin);
-                let hrp = h_re.as_ptr().add(hb + bin);
-                let hip = h_im.as_ptr().add(hb + bin);
-
-                let xr0 = _mm256_loadu_ps(xrp);
-                let xi0 = _mm256_loadu_ps(xip);
-                let hr0 = _mm256_loadu_ps(hrp);
-                let hi0 = _mm256_loadu_ps(hip);
-                r0 = _mm256_fnmadd_ps(xi0, hi0, _mm256_fmadd_ps(xr0, hr0, r0));
-                i0 = _mm256_fmadd_ps(xi0, hr0, _mm256_fmadd_ps(xr0, hi0, i0));
-
-                let xr1 = _mm256_loadu_ps(xrp.add(8));
-                let xi1 = _mm256_loadu_ps(xip.add(8));
-                let hr1 = _mm256_loadu_ps(hrp.add(8));
-                let hi1 = _mm256_loadu_ps(hip.add(8));
-                r1 = _mm256_fnmadd_ps(xi1, hi1, _mm256_fmadd_ps(xr1, hr1, r1));
-                i1 = _mm256_fmadd_ps(xi1, hr1, _mm256_fmadd_ps(xr1, hi1, i1));
-
-                let xr2 = _mm256_loadu_ps(xrp.add(16));
-                let xi2 = _mm256_loadu_ps(xip.add(16));
-                let hr2 = _mm256_loadu_ps(hrp.add(16));
-                let hi2 = _mm256_loadu_ps(hip.add(16));
-                r2 = _mm256_fnmadd_ps(xi2, hi2, _mm256_fmadd_ps(xr2, hr2, r2));
-                i2 = _mm256_fmadd_ps(xi2, hr2, _mm256_fmadd_ps(xr2, hi2, i2));
-
-                let xr3 = _mm256_loadu_ps(xrp.add(24));
-                let xi3 = _mm256_loadu_ps(xip.add(24));
-                let hr3 = _mm256_loadu_ps(hrp.add(24));
-                let hi3 = _mm256_loadu_ps(hip.add(24));
-                r3 = _mm256_fnmadd_ps(xi3, hi3, _mm256_fmadd_ps(xr3, hr3, r3));
-                i3 = _mm256_fmadd_ps(xi3, hr3, _mm256_fmadd_ps(xr3, hi3, i3));
-            }
-            _mm256_storeu_ps(yr.as_mut_ptr().add(bin), r0);
-            _mm256_storeu_ps(yi.as_mut_ptr().add(bin), i0);
-            _mm256_storeu_ps(yr.as_mut_ptr().add(bin + 8), r1);
-            _mm256_storeu_ps(yi.as_mut_ptr().add(bin + 8), i1);
-            _mm256_storeu_ps(yr.as_mut_ptr().add(bin + 16), r2);
-            _mm256_storeu_ps(yi.as_mut_ptr().add(bin + 16), i2);
-            _mm256_storeu_ps(yr.as_mut_ptr().add(bin + 24), r3);
-            _mm256_storeu_ps(yi.as_mut_ptr().add(bin + 24), i3);
-        }
-        bin += 32;
-    }
-}
-
-/// Vectorized radix-2 FFT butterfly stages for `half >= 8` (`step = N / len`).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fft_stage_avx2(
-    re: &mut [f32; N],
-    im: &mut [f32; N],
-    tw_r: &[f32],
-    tw_i: &[f32],
-    len: usize,
-) {
-    use std::arch::x86_64::*;
-    let half = len / 2;
-    debug_assert!(half >= 8 && half.is_multiple_of(8) && tw_r.len() >= half && tw_i.len() >= half);
-    let mut start = 0usize;
-    while start < N {
-        let mut k = 0usize;
-        while k < half {
-            let a = start + k;
-            let b = a + half;
-            // SAFETY: `a + 8 <= N`, `b + 8 <= N`, `k + 8 <= half`.
-            unsafe {
-                let wr = _mm256_loadu_ps(tw_r.as_ptr().add(k));
-                let wi = _mm256_loadu_ps(tw_i.as_ptr().add(k));
-                let ar = _mm256_loadu_ps(re.as_ptr().add(a));
-                let ai = _mm256_loadu_ps(im.as_ptr().add(a));
-                let br0 = _mm256_loadu_ps(re.as_ptr().add(b));
-                let bi0 = _mm256_loadu_ps(im.as_ptr().add(b));
-                let tr = _mm256_fnmadd_ps(bi0, wi, _mm256_mul_ps(br0, wr));
-                let ti = _mm256_fmadd_ps(bi0, wr, _mm256_mul_ps(br0, wi));
-                _mm256_storeu_ps(re.as_mut_ptr().add(a), _mm256_add_ps(ar, tr));
-                _mm256_storeu_ps(im.as_mut_ptr().add(a), _mm256_add_ps(ai, ti));
-                _mm256_storeu_ps(re.as_mut_ptr().add(b), _mm256_sub_ps(ar, tr));
-                _mm256_storeu_ps(im.as_mut_ptr().add(b), _mm256_sub_ps(ai, ti));
-            }
-            k += 8;
-        }
-        start += len;
-    }
-}
-
 /// A complex radix-2 FFT of 2048 points.
 struct Fft {
     cos: Vec<f32>,
     sin: Vec<f32>,
-    /// Pre-packed per-stage twiddles (contiguous for SIMD stages `len = 16..=N`).
-    stage_cos: Vec<Vec<f32>>,
-    stage_sin_fwd: Vec<Vec<f32>>,
-    stage_sin_inv: Vec<Vec<f32>>,
     rev: Vec<u16>,
 }
 
@@ -161,32 +32,13 @@ fn fft() -> &'static Fft {
     FFT.get_or_init(|| {
         let bits = N.trailing_zeros();
         let rev = (0..N).map(|i| (i.reverse_bits() >> (usize::BITS - bits)) as u16).collect();
-        let (cos, sin): (Vec<f32>, Vec<f32>) = (0..N / 2)
+        let (cos, sin) = (0..N / 2)
             .map(|k| {
                 let a = -2.0 * std::f64::consts::PI * k as f64 / N as f64;
                 (a.cos() as f32, a.sin() as f32)
             })
             .unzip();
-        let mut stage_cos = Vec::new();
-        let mut stage_sin_fwd = Vec::new();
-        let mut stage_sin_inv = Vec::new();
-        let mut len = 16;
-        while len <= N {
-            let half = len / 2;
-            let step = N / len;
-            stage_cos.push((0..half).map(|k| cos[k * step]).collect());
-            stage_sin_fwd.push((0..half).map(|k| sin[k * step]).collect());
-            stage_sin_inv.push((0..half).map(|k| -sin[k * step]).collect());
-            len *= 2;
-        }
-        Fft {
-            cos,
-            sin,
-            stage_cos,
-            stage_sin_fwd,
-            stage_sin_inv,
-            rev,
-        }
+        Fft { cos, sin, rev }
     })
 }
 
@@ -201,29 +53,9 @@ impl Fft {
             }
         }
         let sign = if inverse { -1.0 } else { 1.0 };
-        #[cfg(target_arch = "x86_64")]
-        let use_avx2 = has_avx2_fma();
         let mut len = 2;
-        let mut simd_idx = 0usize;
         while len <= N {
             let half = len / 2;
-            #[cfg(target_arch = "x86_64")]
-            if use_avx2 && half >= 8 {
-                let tw_r = &self.stage_cos[simd_idx];
-                let tw_i = if inverse {
-                    &self.stage_sin_inv[simd_idx]
-                } else {
-                    &self.stage_sin_fwd[simd_idx]
-                };
-                // SAFETY: runtime-verified AVX2+FMA CPU.
-                unsafe { fft_stage_avx2(re, im, tw_r, tw_i, len) };
-                simd_idx += 1;
-                len *= 2;
-                continue;
-            }
-            if half >= 8 {
-                simd_idx += 1;
-            }
             let step = N / len;
             for start in (0..N).step_by(len) {
                 for k in 0..half {
@@ -250,8 +82,6 @@ pub(super) struct Convolver {
     /// The last `parts` input spectra, a ring; `head` is the newest.
     x_re: Vec<f32>,
     x_im: Vec<f32>,
-    /// Whether each ring slot currently holds a non-silent input spectrum.
-    x_nonzero: Vec<bool>,
     head: usize,
     /// Input blocks in a row that were silent: once the ring holds only
     /// silence, the output is silence without any arithmetic.
@@ -290,7 +120,6 @@ impl Convolver {
             parts,
             x_re: vec![0f32; parts * B],
             x_im: vec![0f32; parts * B],
-            x_nonzero: vec![false; parts],
             head: 0,
             quiet: usize::MAX,
         })
@@ -303,11 +132,8 @@ impl Convolver {
         self.head = (self.head + 1) % self.parts;
         let slot = self.head * B;
         if silent {
-            if self.x_nonzero[self.head] {
-                self.x_re[slot..slot + B].fill(0.0);
-                self.x_im[slot..slot + B].fill(0.0);
-                self.x_nonzero[self.head] = false;
-            }
+            self.x_re[slot..slot + B].fill(0.0);
+            self.x_im[slot..slot + B].fill(0.0);
             if self.quiet >= self.parts {
                 output.fill(0.0);
                 return;
@@ -321,66 +147,18 @@ impl Convolver {
             fft().run(&mut re, &mut im, false);
             self.x_re[slot..slot + B].copy_from_slice(&re[..B]);
             self.x_im[slot..slot + B].copy_from_slice(&im[..B]);
-            self.x_nonzero[self.head] = true;
         }
-        // sum over k of X[t-k] * H[k] (skipping silent ring slots)
+        // sum over k of X[t-k] * H[k]
         let mut yr = [0f32; N];
         let mut yi = [0f32; N];
-        let mut pairs: [(usize, usize); 64] = [(0, 0); 64];
-        let mut pairs_vec: Vec<(usize, usize)> = Vec::new();
-        let mut npairs = 0usize;
         for k in 0..self.parts {
-            let x_slot = (self.head + self.parts - k) % self.parts;
-            if !self.x_nonzero[x_slot] {
-                continue;
-            }
-            let pair = (x_slot * B, k * B);
-            if self.parts <= 64 {
-                pairs[npairs] = pair;
-                npairs += 1;
-            } else {
-                pairs_vec.push(pair);
-            }
-        }
-        let active = if self.parts <= 64 {
-            &pairs[..npairs]
-        } else {
-            &pairs_vec[..]
-        };
-        if !active.is_empty() {
-            #[cfg(target_arch = "x86_64")]
-            if has_avx2_fma() {
-                // SAFETY: runtime-verified AVX2+FMA CPU; all offsets in `active`
-                // are multiples of `B` within `x_re`/`x_im`/`h_re`/`h_im`.
-                unsafe {
-                    cmac_tiled_avx2(
-                        &mut yr,
-                        &mut yi,
-                        &self.x_re,
-                        &self.x_im,
-                        &self.h_re,
-                        &self.h_im,
-                        active,
-                    )
-                };
-            } else {
-                for &(x, h) in active {
-                    let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-                    let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-                    for bin in 0..B {
-                        yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                        yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
-                    }
-                }
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            for &(x, h) in active {
-                let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
-                let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
-                for bin in 0..B {
-                    yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
-                    yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
-                }
+            let x = ((self.head + self.parts - k) % self.parts) * B;
+            let h = k * B;
+            let (xr, xi) = (&self.x_re[x..x + B], &self.x_im[x..x + B]);
+            let (hr, hi) = (&self.h_re[h..h + B], &self.h_im[h..h + B]);
+            for bin in 0..B {
+                yr[bin] += xr[bin] * hr[bin] - xi[bin] * hi[bin];
+                yi[bin] += xr[bin] * hi[bin] + xi[bin] * hr[bin];
             }
         }
         // the spectrum of a real signal: the upper half mirrors the lower (Nyquist bin stays 0)
