@@ -1,24 +1,27 @@
-# 🚀 MAJOR UPDATE — VIctory-Hydra v2.0 (Stage 17: Portheon-Hydra Edition)
+# 🚀 MAJOR UPDATE — VIctory-Hydra v2.0 (Stage 17)
 
 > [!IMPORTANT]
-> **MAJOR ARCHITECTURAL REBASE:** VIctory-Hydra has been completely rebuilt on top of the **Portheon Leonida Edition v1.1** core engine, unified with the **Hydra Live F1 UI**, **Stage 15–17 RAGE 9 binary patches**, **Solstice v3**, **mandy**, **SlaktarnVI**, **cool_fox v2026.12.01**, and **VIctory-NVIDIA-RT** breakthroughs — preserving full console visual fidelity while cutting CPU & stutter bottlenecks across 7 measured optimization waves!
+> **MAJOR ENGINE OVERHAUL:** VIctory-Hydra v2.0 brings a completely re-engineered core runtime unified with the **Hydra Live F1 UI**, **Stage 15–17 RAGE 9 binary patches**, and **7 measured optimization waves** — preserving full console visual fidelity while slashing CPU & stutter bottlenecks!
 
 ### 🔥 What's New in v2.0 (Stage 17)
-- **Complete Core Rebase onto Portheon v1.1 + Hydra F1 Live UI:**
+- **Next-Gen Core Engine + Hydra Live F1 UI:**
   - Full live-toggled **F1 Settings Menu** (DLSS Super Resolution, live **FSR 3 Frame Generation 1x ↔ 2x**, Reflex, VRS, Ambient/Specular/Chroma Scrub, Mouse Sensitivity `0.2..3.0`, Invert Y).
   - Dedicated **GRAPHICS PRESETS** tab (`LOW / MEDIUM / HIGH / ULTRA`) with one-click **`[ UNDO PRESET ]`** rollback so you never lose custom tuning.
   - Native Windows mouse capture with instant F1 cursor release/re-capture (`VICTORY_NATIVE_MOUSE=1`) and fixed 33× sensitivity scaling bug.
 - **7-Wave Measured CPU, Memory & Anti-Stutter Overhaul (`BENCHMARK_LOG.md`):**
   - **Stutters ≥100 ms slashed 3.5×** (`11.9% → 2.6%`, `0` frames ≥1000 ms, worst spike cut from `1135 ms → 392 ms`), **p10 lows +36%** (`9.9 → 13.5 FPS` real / **~32 FPS** with FSR 3 FG on RTX 3060 12 GB + Ryzen 5 5600X).
-  - **Solstice v3 ports:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown (`host/release.rs`, `pool.rs`), `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet` + `GROUP=512`, `HEAP_ROUND=64`, thread-local `Layout::walk` `RUNS`.
-  - **`cool_fox v2026.12.01` ports:** lock-free `kept_raw` atomic slot check (`4bf0ab9`, −0.2 CPU core), `KEPT_TOUCHES`/`KEPT_LISTS` TLS reuse (`b2c0275`), Raw Keyboard Input (`2263ef8`, eliminates 30,000 `GetAsyncKeyState/s`, −0.4 CPU core), `VICTORY_MAP_RUNS=1`.
-  - **`mandy` & `SlaktarnVI` `[EXP]` features (all opt-in with `[EXP]` telemetry logging):**
+  - **CPU & Descriptor Hot-Path:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown (`host/release.rs`, `pool.rs`), `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet` + `GROUP=512`, `HEAP_ROUND=64`, thread-local `Layout::walk` `RUNS`.
+  - **Lock-Free & Input Optimizations:** lock-free `kept_raw` atomic slot check (−0.2 CPU core), `KEPT_TOUCHES`/`KEPT_LISTS` TLS reuse, Raw Keyboard Input (eliminates 30,000 `GetAsyncKeyState/s`, −0.4 CPU core), `VICTORY_MAP_RUNS=1`.
+  - **`[EXP]` Opt-In Engine Features (all toggleable `0`/`1` with `[EXP]` telemetry logging):**
     - `VICTORY_EXP_SECTION_MB=16`: splits 6.1 GiB physical allocations into 16 MiB sections, eliminating Windows kernel section-lock driving stalls.
     - `VICTORY_EXP_TITLE_SUBMIT_MERGE=1`: surgical RAGE 9 `1.0.2.1` (`+0x248211b`) patch merging split cache-flush `ExecuteCommandListsX` batches into one call.
     - `VICTORY_EXP_GPU_ONLY=1`: excludes the 2.2 GB GPU-only RT aliasing pool from `watch` & `Shadow::refresh`.
     - `VICTORY_EXP_DIGEST_AES=1`: 8-lane hardware **AES-NI** texture hashing (`70–143 GB/s` vs `23.5 GB/s`).
     - `VICTORY_EXP_AMBIENT_CLEAN=1`: prevents small secondary/PIP viewports from overwriting main GI buffers.
-  - **GPU, Streaming & Build:** `VICTORY_BVH_MISS=1` (−8–15 ms GPU), `VICTORY_STORE_BESIDE=1` (−60–77% guard fault overhead), `wholly_unmapped` >4 MB VRAM leak fix (`VIctory-NVIDIA-RT`), HDD-safe `DSTORAGE_WORKERS=1` + `DECODE_WORKERS=4` + 8 GB SSD BCPack stream cache, Thin-LTO (`lto = "thin"`) release binary, and standalone offline `Warm-Shaders.cmd` precompiler with live progress bar & ETA.
+  - **GPU, Streaming & Build:** `VICTORY_BVH_MISS=1` (−8–15 ms GPU), `VICTORY_STORE_BESIDE=1` (−60–77% guard fault overhead), `wholly_unmapped` >4 MB VRAM leak fix, HDD-safe `DSTORAGE_WORKERS=1` + `DECODE_WORKERS=4` + 8 GB SSD BCPack stream cache, Thin-LTO (`lto = "thin"`) release binary, and standalone offline `Warm-Shaders.cmd` precompiler with live progress bar & ETA.
+
+### 🙏 Credits & Acknowledgments
+Built upon the incredible open-source VIctory community work — huge thanks to the authors and contributors of **Portheon Leonida Edition**, **cool_fox**, **VIctory-NVIDIA / VIctory-NVIDIA-RT**, **Solstice v3**, **mandy**, and **SlaktarnVI** whose engineering and research made v2.0 possible.
 
 ---
 
@@ -72,15 +75,16 @@
 
 **The easy way: nothing to build — 4 steps to play**
 
-1. **Download the release files** from the
-   [latest VIctory-Hydra release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest):
-   - `victory.exe` — Portheon-Hydra v2.0 Thin-LTO engine
+1. **Download the single ZIP archive** (`VIctory-Hydra-v2.0-Stage17.zip`) from the
+   [latest VIctory-Hydra release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest). Inside it you have everything ready to go:
+   - `victory.exe` — VIctory-Hydra v2.0 Thin-LTO engine
    - `Setup-VIctory.cmd` — 1-click downloader for required runtime DLLs (D3D12 Agility SDK + NVIDIA DLSS + AMD FSR 3)
    - `Play-VIctory.cmd` — tuned launcher with Waves 1–7, Stage 15 RAGE 9 patches, and `[EXP]` toggles
    - `Warm-Shaders.cmd` — *(recommended once)* offline multi-thread shader & pipeline precompiler
-   - *(Optional individual downloaders)* `Get-NVIDIA-DLSS.cmd`, `Get-AMD-FSR.cmd`, `Get-D3D12.cmd`
-2. **Put those files** into the folder of **your own dump** of the title's Xbox Series
-   build v1.0.2.1, right next to `game_scarlett_master.exe` (or in a subfolder — `Play-VIctory.cmd` auto-detects `game_scarlett_master.exe` in the current folder, `..\Game`, or `..\..\Game`).
+   - `Get-NVIDIA-DLSS.cmd`, `Get-AMD-FSR.cmd`, `Get-D3D12.cmd` — individual downloaders
+   - `README-INSTALL.txt` — quick offline install guide
+2. **Extract the ZIP contents** into the folder of **your own dump** of the title's Xbox Series
+   build v1.0.2.1, right next to `game_scarlett_master.exe` (or into a subfolder — `Play-VIctory.cmd` auto-detects `game_scarlett_master.exe` in the current folder, `..\Game`, or `..\..\Game`).
 3. **Run `Setup-VIctory.cmd` once** to automatically fetch the official third-party DLLs directly from Microsoft, NVIDIA, and AMD (every file is verified against official signatures & SHA-256 checksums):
    - **Microsoft D3D12 Agility SDK** (`D3D12\D3D12Core.dll`, ~22 MB) — required on Windows 10 for Shader Model 6.6 (`victory.exe get-d3d12`).
    - **NVIDIA Streamline / DLSS** (~70 MB) — DLSS Super Resolution + RTX 40/50 DLSS Frame Generation (`victory.exe get-dlss`).
@@ -105,7 +109,7 @@ bindings file keeps the gamepad pictures.
   `victory.exe get-fsr`, or `victory.exe get-mfg` directly from a terminal at any time.
 - Settings, saves, caches, logs and NVIDIA's and AMD's files are kept under
   `%LOCALAPPDATA%\victory` (and `Play-VIctory.cmd` keeps its isolated shader cache in
-  `%LOCALAPPDATA%\VIctory\cache-portheon-hydra` and settings/logs beside `Play-VIctory.cmd`).
+  `%LOCALAPPDATA%\VIctory\cache-hydra-v2` and settings/logs beside `Play-VIctory.cmd`).
   Windows 10 requires D3D12 Agility SDK (`D3D12\D3D12Core.dll`, Shader Model 6.6);
   Windows 11 keeps using its own runtime unless a `D3D12` folder is placed beside `victory.exe`.
 - To use another drive, set `$env:VICTORY_HOME = 'E:\VIctory Data'` in

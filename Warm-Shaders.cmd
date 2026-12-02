@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 title VIctory-Hydra v2.0 - Offline Shader & Pipeline Precompiler
 
 :: ============================================================================
-:: Offline Precompiler for VIctory-Hydra v2.0 (Stage 17 - Portheon-Hydra)
+:: Offline Precompiler for VIctory-Hydra v2.0 (Stage 17)
 :: - Compiles DXIL shaders + GPU PSO pipelines + D3D12 Pipeline Library
 :: - Automatically SKIPS anything already cached (safe to Ctrl+C & resume!)
 :: - Matches Play-VIctory.cmd compiler flags 1:1 so every shader hits cache
@@ -41,7 +41,13 @@ if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
 )
 
 :: Exact same cache & shader-compiler flags as Play-VIctory.cmd
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
+if not defined VICTORY_CACHE_DIR (
+    if exist "%LOCALAPPDATA%\VIctory\cache-portheon-hydra" (
+        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
+    ) else (
+        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-hydra-v2"
+    )
+)
 if not defined VICTORY_STREAMLINE_DIR if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
     set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
 )

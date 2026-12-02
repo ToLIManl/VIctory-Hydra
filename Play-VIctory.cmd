@@ -2,8 +2,8 @@
 setlocal EnableExtensions DisableDelayedExpansion
 
 :: ============================================================================
-:: VIctory-Hydra v2.0 (Stage 17 — Portheon-Hydra Edition)
-:: Portheon v1.1 Engine + Hydra F1 Live UI + RAGE 9 Patches + Waves 1-7
+:: VIctory-Hydra v2.0 (Stage 17)
+:: Hydra Live F1 UI + RAGE 9 Patches + Waves 1-7 Anti-Stutter Engine
 :: ============================================================================
 
 set "ROOT=%~dp0"
@@ -40,7 +40,13 @@ if not exist "%RUNNER%" (
 :: Isolated paths (never clobbers cool_fox-main settings, logs, or shader cache)
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if not defined VICTORY_NATIVE_1440P set "VICTORY_NATIVE_1440P=1"
-if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
+if not defined VICTORY_CACHE_DIR (
+    if exist "%LOCALAPPDATA%\VIctory\cache-portheon-hydra" (
+        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
+    ) else (
+        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-hydra-v2"
+    )
+)
 if not defined VICTORY_MENU_FILE set "VICTORY_MENU_FILE=%ROOT%\victory-settings.txt"
 if not defined VICTORY_DIAG_LOG_PATH set "VICTORY_DIAG_LOG_PATH=%ROOT%\victory-diag.log"
 if not defined VICTORY_LOG_FILE set "VICTORY_LOG_FILE=%ROOT%\victory-console.log"
@@ -160,7 +166,7 @@ if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
 :: HDD-optimal: 1 sequential reader (zero head thrashing!) + 4 parallel CPU decoders
 if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=1"
 if not defined VICTORY_DSTORAGE_DECODE_WORKERS set "VICTORY_DSTORAGE_DECODE_WORKERS=4"
-:: Reuse existing BCPack/ZLIB SSD cache if present, otherwise store under cache-portheon-hydra
+:: Reuse existing BCPack/ZLIB SSD cache if present, otherwise store under VICTORY_CACHE_DIR\bcpack-cache
 if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=1"
 if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=8192"
 if not defined VICTORY_BCPACK_CACHE_DIR (
@@ -210,7 +216,7 @@ if not defined VICTORY_EXP_DIGEST_AES set "VICTORY_EXP_DIGEST_AES=1"
 if not defined VICTORY_EXP_GPU_ONLY set "VICTORY_EXP_GPU_ONLY=1"
 
 echo ============================================================================
-echo  VIctory-Hydra v2.0 (Stage 17 - Portheon-Hydra Edition)
+echo  VIctory-Hydra v2.0 (Stage 17)
 echo  Game    : %VICTORY_GAME_DIR%
 echo  Console : %VICTORY_CONSOLE%   Diag Log: %VICTORY_DIAG_LOG_PATH%
 echo  Tip     : Press F1 in-game for DLSS / FSR 3 FG / Presets / Sensitivity

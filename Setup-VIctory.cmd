@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 title VIctory-Hydra v2.0 - First-Time Dependency Setup (D3D12 + DLSS + FSR 3)
 
 :: ============================================================================
-:: One-click setup for VIctory-Hydra v2.0 (Stage 17 - Portheon-Hydra Edition)
+:: One-click setup for VIctory-Hydra v2.0 (Stage 17)
 :: Downloads official runtime DLLs directly from Microsoft, NVIDIA, and AMD:
 ::   1. D3D12 Agility SDK (D3D12Core.dll, ~22 MB, required for Windows 10 SM 6.6)
 ::   2. NVIDIA Streamline / DLSS (~70 MB, Super Resolution + RTX 40/50 FG)
