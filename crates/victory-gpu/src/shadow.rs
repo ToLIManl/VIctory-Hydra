@@ -6736,61 +6736,96 @@ impl Shadow {
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
-        // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
-        {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
-            let mut at = from;
-            while at < to {
-                let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                let page = at / KERNEL_PAGE - first;
-                let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
-                // (A page looked at in part is looked at again.)
-                if landed && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
-                }
-                let noted = landed || all;
-                match runs.last_mut() {
-                    Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
-                    _ => runs.push((at, next, noted)),
-                }
-                at = next;
-            }
-        }
         let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
         let (mut echo_same, mut echo_diff) = (0u64, 0u64);
-        TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
-                if !noted {
-                    self.copy(from, to);
-                    continue;
+        // Fast path for `VICTORY_EXP_TAKE_BLOCKS=1` (`all == true`): when no pending
+        // landing bits need clearing, skip the `landings` mutex and `runs` Vec completely.
+        if all && !self.landing.load(Ordering::Relaxed) {
+            TITLE.with_borrow_mut(|title| {
+                let mut chunk_from = from;
+                while chunk_from < to {
+                    let chunk_to = (chunk_from + PAGE).min(to);
+                    title.resize(chunk_to - chunk_from, 0);
+                    crate::host::copy_mapped(title.as_mut_ptr(), chunk_from as *const u8, chunk_to - chunk_from, false);
+                    let mut at = chunk_from;
+                    while at < chunk_to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(chunk_to);
+                        let src = &title[at - chunk_from..next - chunk_from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if src == held {
+                            echo_same += (next - at) as u64;
+                        } else {
+                            echo_diff += (next - at) as u64;
+                            held.copy_from_slice(src);
+                            let (lo, hi) = (at - start, next - start);
+                            match dirty_runs.last_mut() {
+                                Some((_, end)) if *end == lo => *end = hi,
+                                _ => dirty_runs.push((lo, hi)),
+                            }
+                        }
+                        at = next;
+                    }
+                    chunk_from = chunk_to;
                 }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+            });
+        } else {
+            // Runs of pages noted, and not noted (any more).
+            let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+            {
+                let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
                 let mut at = from;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
-                    let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                    if title == held {
-                        echo_same += (next - at) as u64;
-                    } else {
-                        echo_diff += (next - at) as u64;
-                        held.copy_from_slice(title);
-                        let (lo, hi) = (at - start, next - start);
-                        match dirty_runs.last_mut() {
-                            Some((_, end)) if *end == lo => *end = hi,
-                            _ => dirty_runs.push((lo, hi)),
-                        }
+                    let page = at / KERNEL_PAGE - first;
+                    let landed = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                    // (A page looked at in part is looked at again.)
+                    if landed && next - at == KERNEL_PAGE {
+                        bits[page / 64] &= !(1 << (page % 64));
+                    }
+                    let noted = landed || all;
+                    match runs.last_mut() {
+                        Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
+                        _ => runs.push((at, next, noted)),
                     }
                     at = next;
                 }
             }
-        });
+            TITLE.with_borrow_mut(|title| {
+                for (from, to, noted) in runs {
+                    if !noted {
+                        self.copy(from, to);
+                        continue;
+                    }
+                    title.resize(to - from, 0);
+                    // (Pages that are not there read as zeros.)
+                    crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
+                    let mut at = from;
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let title = &title[at - from..next - from];
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there: no shader's range
+                        // holds it, and the parts of a refresh lie apart.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if title == held {
+                            echo_same += (next - at) as u64;
+                        } else {
+                            echo_diff += (next - at) as u64;
+                            held.copy_from_slice(title);
+                            let (lo, hi) = (at - start, next - start);
+                            match dirty_runs.last_mut() {
+                                Some((_, end)) if *end == lo => *end = hi,
+                                _ => dirty_runs.push((lo, hi)),
+                            }
+                        }
+                        at = next;
+                    }
+                }
+            });
+        }
         if echo_same != 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
