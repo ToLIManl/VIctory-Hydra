@@ -34,8 +34,19 @@ if not defined VICTORY_GAME_DIR (
 )
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
     echo [ERROR] game_scarlett_master.exe not found!
-    echo         Put Warm-Shaders.cmd next to victory.exe and game_scarlett_master.exe,
-    echo         or set VICTORY_GAME_DIR to your game folder.
+    echo.
+    echo Checked locations:
+    echo   1. "%ROOT%\game_scarlett_master.exe"
+    echo   2. "%ROOT%\..\Game\game_scarlett_master.exe"
+    echo   3. "%ROOT%\..\..\Game\game_scarlett_master.exe"
+    echo   4. "D:\down\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe"
+    echo.
+    echo How to fix:
+    echo   - Option A: Put Warm-Shaders.cmd and victory.exe next to game_scarlett_master.exe.
+    echo   - Option B: Set VICTORY_GAME_DIR before running, e.g.:
+    echo               set "VICTORY_GAME_DIR=D:\Games\GTA6"
+    echo               Warm-Shaders.cmd
+    echo.
     pause
     exit /b 2
 )
@@ -63,6 +74,7 @@ set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
 set "VICTORY_EARLY_DEPTH=1"
 set "VICTORY_PORT_CONSTANTS=0"
 set "VICTORY_PORT_CBV=0"
+set "VICTORY_PAIRED_LANES=1"
 set "VICTORY_BCPACK_CACHE=1"
 if not defined VICTORY_BCPACK_CACHE_DIR (
     if exist "%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache" (

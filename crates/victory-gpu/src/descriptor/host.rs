@@ -5437,6 +5437,31 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_at_inner(index, buffer, None, gpu, size);
+    }
+
+    /// Like [`HostHeap::constant_at`], using caller-supplied `base_gpu`
+    /// (`buffer.GetGPUVirtualAddress()`) to avoid a redundant COM call per CBV slot (PR #26).
+    #[allow(dead_code)]
+    pub(crate) fn constant_at_with_base(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base_gpu: u64,
+        gpu: u64,
+        size: u32,
+    ) {
+        self.constant_at_inner(index, buffer, Some(base_gpu), gpu, size);
+    }
+
+    fn constant_at_inner(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base_gpu: Option<u64>,
+        gpu: u64,
+        size: u32,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -5454,7 +5479,8 @@ impl HostHeap {
         let twin = self.twin(index).filter(|_| desc.SizeInBytes > 0);
         if let Some(twin) = twin {
             // SAFETY: a live buffer that holds the range.
-            let first = (gpu - unsafe { buffer.GetGPUVirtualAddress() }) / 4;
+            let base = base_gpu.unwrap_or_else(|| unsafe { buffer.GetGPUVirtualAddress() });
+            let first = (gpu - base) / 4;
             let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,

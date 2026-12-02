@@ -1170,22 +1170,20 @@ fn exp_ambient_clean() -> bool {
 }
 
 fn is_small_secondary_viewport(size: [u32; 2]) -> bool {
-    static MAX_AREA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let area = u64::from(size[0]).saturating_mul(u64::from(size[1]));
-    if area == 0 {
+    // Only skip genuine tiny secondary/PIP/probe viewports (e.g. 80x46).
+    // Never skip half-res main GI/RT passes (e.g. 640x360 at 1080p DLSS Performance).
+    if size[0] == 0 || size[1] == 0 {
         return false;
     }
-    let prev = MAX_AREA.fetch_max(area, std::sync::atomic::Ordering::Relaxed);
-    let max_area = prev.max(area);
-    if area < max_area / 2 {
+    if size[0] < 320 || size[1] < 180 {
         let n = SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n == 1 || n.is_power_of_two() {
             tracing::info!(
                 width = size[0],
                 height = size[1],
                 skipped = n,
-                "[EXP] ambient_clean: skipped secondary viewport GI overwrite"
+                "[EXP] ambient_clean: skipped tiny secondary viewport GI overwrite"
             );
         }
         return true;

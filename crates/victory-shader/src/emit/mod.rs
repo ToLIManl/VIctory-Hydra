@@ -135,10 +135,158 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lds_clamped, lds_clamped_mesh, sampled_marks_on, set_host_max_wave, set_host_rdna, with_pixel_mask, with_program};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, PAIR_MISS_ENTRIES, ROOT_CBV_SPACE, SAMPLED_MARKS, SAMPLER_SPACE, SLOT_CODE_TABLE, SLOT_FAULTS, SLOT_MEET, SLOT_MEMORY, SLOT_PAIR_MISSES, SLOT_SAMPLED, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_PIXEL_MASK,
     constants_raw, program_key, raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairedLanes {
+    Off = 0,
+    BeforeWide = 1,
+    First = 2,
+    Exact = 3,
+}
+
+/// `VICTORY_PAIRED_LANES`: `0` = off, `1`/unset = try paired Wave32 before wave-wide,
+/// `first` = try paired Wave32 first on wave64 compute, `exact` = try before deep skips.
+pub fn paired_lanes() -> PairedLanes {
+    static MODE: std::sync::OnceLock<PairedLanes> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_PAIRED_LANES").ok().as_deref().map(str::trim) {
+        Some("0") => PairedLanes::Off,
+        Some("first") => PairedLanes::First,
+        Some("exact") => PairedLanes::Exact,
+        _ => PairedLanes::BeforeWide,
+    })
+}
+
+fn paired_for_digest(digest: &[u8; 16]) -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        std::env::var("VICTORY_PAIRED_FOR")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 8)
+            .collect()
+    });
+    if list.is_empty() {
+        return false;
+    }
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    list.iter().any(|prefix| hex.starts_with(prefix))
+}
+
+fn paired(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let no = |what: &'static str| {
+        if why {
+            eprintln!("WAVE64-PAIRED not tried: {what}");
+        }
+        Err(ShaderError::Unsupported { offset: 0, what })
+    };
+    if !(native.wave64 && lower::host_max_wave() == 32) {
+        return no("the paired form outside a console wave64 program on 32-lane host waves");
+    }
+    let crate::native::StageIo::Cs(cs) = native.io else {
+        return no("the paired form outside compute");
+    };
+    let threads = cs.threads.iter().product::<u32>();
+    if threads == 0 || threads > 1024 || !threads.is_multiple_of(64) {
+        return no("the paired form in a thread group that does not fill its console waves");
+    }
+    if p.blocks.first().is_some_and(|b| !b.preds.is_empty()) {
+        return no("the paired form with a loop back to the entry");
+    }
+    let lds = cs.lds_bytes();
+    if lds + 4 * u32::from(threads > 64) > 32 * 1024 {
+        return no("the paired form past the group's 32 KiB of shared memory");
+    }
+    let insts = || p.blocks.iter().flat_map(|b| &b.insts);
+    let accesses_lds = insts().any(lower::accesses_lds);
+    let unsupported = |i: &&ir::Inst| lower::accesses_lds(i) && !lower::supports_paired_lds(i.name());
+    if accesses_lds && (lds == 0 || insts().any(|i| unsupported(&i))) {
+        return no("an LDS operation the paired form does not take");
+    }
+    let waits = accesses_lds || insts().any(|i| i.name() == "s_barrier");
+    let several = threads > 64;
+    if several && p.blocks.len() > 1 && waits && !barriers_on_every_way(p) || group_sync() == 0 && (several || waits) {
+        return no("the paired form where host waves would have to meet");
+    }
+    let mut wide = std::collections::HashSet::new();
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let lanes: Vec<usize> = (0..st.exits.len())
+            .filter(|b| !wide.contains(b))
+            .filter(|&b| {
+                matches!(st.exits[b], structure::LaneExit::Branch { when, .. }
+                    if !st.bools.support(when).iter().all(|a| matches!(a, structure::Atom::Uniform(_))))
+            })
+            .collect();
+        if lanes.is_empty() {
+            break st;
+        }
+        wide.extend(lanes);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_paired_lanes(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    if why {
+        match &r {
+            Ok((_, wave)) => eprintln!("WAVE64-PAIRED {} branches taken wave-wide: wave {wave:?}", wide.len()),
+            Err(e) => eprintln!("WAVE64-PAIRED refused: {e}"),
+        }
+    }
+    r
+}
+
+fn barriers_on_every_way(p: &ir::Program) -> bool {
+    let n = p.blocks.len();
+    let barriers: Vec<usize> =
+        (0..n).filter(|&b| p.blocks[b].insts.iter().any(|i| i.name() == "s_barrier")).collect();
+    if barriers.is_empty() || p.blocks.iter().any(|b| matches!(b.exit, ir::Exit::Indirect)) {
+        return false;
+    }
+    let order = ir::reverse_postorder(&p.blocks);
+    let mut index = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        index[b] = k;
+    }
+    let idom = ir::idoms(&p.blocks, &order, &index);
+    let dominates = |a: usize, mut b: usize| loop {
+        if b == a {
+            return true;
+        }
+        if b == usize::MAX || idom[b] == b || idom[b] == usize::MAX {
+            return false;
+        }
+        b = idom[b];
+    };
+    let looped = |b: usize| {
+        let mut seen = vec![false; n];
+        let mut stack = p.blocks[b].exit.successors();
+        while let Some(x) = stack.pop() {
+            if x == b {
+                return true;
+            }
+            if !seen[x] {
+                seen[x] = true;
+                stack.extend(p.blocks[x].exit.successors());
+            }
+        }
+        false
+    };
+    let ends: Vec<usize> = (0..n)
+        .filter(|&b| index[b] != usize::MAX && matches!(p.blocks[b].exit, ir::Exit::End))
+        .collect();
+    !ends.is_empty() && barriers.iter().all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
+}
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -529,6 +677,8 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// Shader constant code table served via root SRV `SLOT_CODE_TABLE` (saves VRAM).
+    pub code_table: Vec<u32>,
 }
 
 impl HostShader {
@@ -957,6 +1107,15 @@ fn emit_strict(
         // form; no barriers), then the other exact forms; then approximate
         for exact in [true, false] {
             if !exact {
+                // Wave 8 (A3): try paired Wave32 lanes (2 console lanes per host thread, zero
+                // cross-half LDS barriers) before falling back to wave-wide / folded forms.
+                if paired_lanes() != PairedLanes::Off || paired_for_digest(&c.digest) {
+                    let again = paired(c, native, p, why);
+                    report("paired lanes", &again);
+                    if done(&again) {
+                        return again.map(|(shader, _)| shader);
+                    }
+                }
                 // Before the forms that cost group barriers (deep skips, wave-wide branches)
                 // and the approximate ones, the program folded: foliage flickered from an
                 // empty shader cache with folding off and those forms taken (v2026.11.29.02).
@@ -1868,6 +2027,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        code_table: l.code_table,
     };
     Ok((shader, wave_size))
 }

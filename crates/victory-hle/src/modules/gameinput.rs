@@ -2731,7 +2731,17 @@ mod host {
         const FULL_EVERY: u32 = 32;
 
         pub(super) fn counted(vk: u8) -> bool {
-            (0x08..=0xFE).contains(&vk) && !(0x10..=0x12).contains(&vk)
+            // Exclude modifier generics (0x10..=0x12), Windows keys (0x5B, 0x5C),
+            // Context Menu (0x5D), and PrintScreen (0x2C) so OS hotkeys never trigger in-game actions.
+            (0x08..=0xFE).contains(&vk)
+                && !(0x10..=0x12).contains(&vk)
+                && !matches!(vk, 0x2C | 0x5B | 0x5C | 0x5D)
+        }
+
+        fn win_key_held() -> bool {
+            // While LWin or RWin is held (e.g. Win+Shift+S screenshot, Win+PrtSc, Win+G),
+            // suppress game keyboard input so Shift/S/Ctrl combos never crouch/sprint in-game.
+            unsafe { GetAsyncKeyState(0x5B) < 0 || GetAsyncKeyState(0x5C) < 0 }
         }
 
         fn down(vk: u8) -> bool {
@@ -2739,6 +2749,9 @@ mod host {
         }
 
         fn all_down() -> Vec<u8> {
+            if win_key_held() {
+                return Vec::new();
+            }
             (0..=0xFF_u8).filter(|&vk| counted(vk) && down(vk)).collect()
         }
 
@@ -2790,7 +2803,7 @@ mod host {
                 Some(Raw { window: window as usize, thread: std::thread::current().id() })
             }
 
-            fn drain(&self, held: &mut [bool; 256]) {
+            fn drain(&self, held: &mut [bool; 256], tapped: &mut [bool; 256]) {
                 let mut msg: MSG = unsafe { std::mem::zeroed() };
                 while unsafe { PeekMessageW(&mut msg, self.window as HWND, WM_INPUT, WM_INPUT, PM_REMOVE) } != 0 {
                     let mut input = RAWINPUT::default();
@@ -2808,10 +2821,24 @@ mod host {
                         let k = unsafe { input.data.keyboard };
                         let flags = u32::from(k.Flags);
                         if let Some(vk) = sided(k.VKey, k.MakeCode, flags) {
-                            held[usize::from(vk)] = flags & RI_KEY_BREAK == 0;
+                            let is_down = flags & RI_KEY_BREAK == 0;
+                            held[usize::from(vk)] = is_down;
+                            // Latch sub-frame key taps so short presses (< 1 frame at 15 FPS)
+                            // are never cancelled out by a BREAK arriving in the same drain.
+                            if is_down {
+                                tapped[usize::from(vk)] = true;
+                            }
                         }
                     }
                     unsafe { DispatchMessageW(&msg) };
+                }
+            }
+        }
+
+        impl Drop for Raw {
+            fn drop(&mut self) {
+                if self.window != 0 && self.thread == std::thread::current().id() {
+                    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window as HWND) };
                 }
             }
         }
@@ -2820,6 +2847,7 @@ mod host {
             raw: Option<Raw>,
             tried: bool,
             held: [bool; 256],
+            tapped: [bool; 256],
             was_focused: bool,
             polls: u32,
             missed: u32,
@@ -2827,7 +2855,15 @@ mod host {
 
         impl Default for Keyboard {
             fn default() -> Keyboard {
-                Keyboard { raw: None, tried: false, held: [false; 256], was_focused: false, polls: 0, missed: 0 }
+                Keyboard {
+                    raw: None,
+                    tried: false,
+                    held: [false; 256],
+                    tapped: [false; 256],
+                    was_focused: false,
+                    polls: 0,
+                    missed: 0,
+                }
             }
         }
 
@@ -2849,15 +2885,16 @@ mod host {
                 let Some(raw) = &self.raw else {
                     return if focused { all_down() } else { Vec::new() };
                 };
-                raw.drain(&mut self.held);
-                if !focused {
+                raw.drain(&mut self.held, &mut self.tapped);
+                if !focused || win_key_held() {
                     self.was_focused = false;
+                    self.tapped = [false; 256];
                     return Vec::new();
                 }
                 self.polls = self.polls.wrapping_add(1);
                 if !self.was_focused || self.polls.is_multiple_of(FULL_EVERY) {
                     let all = all_down();
-                    if self.was_focused && all.iter().any(|&vk| !self.held[usize::from(vk)]) {
+                    if self.was_focused && all.iter().any(|&vk| !self.held[usize::from(vk)] && !self.tapped[usize::from(vk)]) {
                         self.missed += 1;
                         if self.missed >= 3 {
                             tracing::warn!("keyboard: raw input missed keys; every key asked at every poll from now on");
@@ -2870,16 +2907,29 @@ mod host {
                     for &vk in &all {
                         self.held[usize::from(vk)] = true;
                     }
+                    // Include any sub-frame taps that arrived before this full sync.
+                    let mut merged = all;
+                    for vk in 0..=0xFF_u8 {
+                        let i = usize::from(vk);
+                        if self.tapped[i] {
+                            self.tapped[i] = false;
+                            if counted(vk) && !self.held[i] {
+                                merged.push(vk);
+                            }
+                        }
+                    }
                     self.was_focused = true;
-                    return all;
+                    return merged;
                 }
                 (0..=0xFF_u8)
                     .filter(|&vk| {
                         let i = usize::from(vk);
+                        let tapped = self.tapped[i];
+                        self.tapped[i] = false;
                         if self.held[i] && !down(vk) {
                             self.held[i] = false;
                         }
-                        self.held[i] && counted(vk)
+                        (self.held[i] || tapped) && counted(vk)
                     })
                     .collect()
             }

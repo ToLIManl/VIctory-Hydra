@@ -85,16 +85,39 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-const RETIRED_SHARDS: usize = 16;
-static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_SHARDS] =
-    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_SHARDS];
+/// Shards retired GPU object queues across 64 cache-line-padded shards with an
+/// atomic `oldest` watermark so concurrent recording threads never false-share
+/// cache lines and `bury()` skips empty/future shards lock-free (PR #26).
+const RETIRED_SHARDS: usize = 64;
 
-fn retired_shard() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+#[repr(align(64))]
+struct RetiredShard {
+    oldest: std::sync::atomic::AtomicU64,
+    queue: Mutex<std::collections::VecDeque<(u64, Retired)>>,
+}
+
+static RETIRED: [RetiredShard; RETIRED_SHARDS] = [const {
+    RetiredShard {
+        oldest: std::sync::atomic::AtomicU64::new(u64::MAX),
+        queue: Mutex::new(std::collections::VecDeque::new()),
+    }
+}; RETIRED_SHARDS];
+
+fn retired_shard() -> &'static RetiredShard {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     thread_local! {
         static INDEX: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & (RETIRED_SHARDS - 1);
     }
-    &RETIRED[INDEX.with(|&i| i)]
+    let idx = INDEX.try_with(|&i| i).unwrap_or(0);
+    &RETIRED[idx]
+}
+
+fn push_retired(started: u64, item: Retired) {
+    let shard = retired_shard();
+    let mut q = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
+    let at = started.max(q.back().map_or(0, |e| e.0));
+    q.push_back((at, item));
+    shard.oldest.fetch_min(at, Ordering::Release);
 }
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -795,6 +818,10 @@ fn sweep() {
         send::trim();
     }
     uav_pool::sweep_uav_spare();
+    crate::ahead::trim_shared_pool(
+        crate::residency::pressured() || crate::residency::shared_pressed(),
+        crate::residency::critical_commit(),
+    );
     let video = host().and_then(|h| h.video_memory());
     crate::pool::room(video);
     memory_now(video);
@@ -841,9 +868,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    let mut q = retired_shard().lock().unwrap_or_else(|e| e.into_inner());
-    let at = started.max(q.back().map_or(0, |e| e.0));
-    q.push_back((at, Retired::Any(Box::new(object))));
+    push_retired(started, Retired::Any(Box::new(object)));
 }
 
 /// [`retire`] for a resource.
@@ -856,9 +881,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    let mut q = retired_shard().lock().unwrap_or_else(|e| e.into_inner());
-    let at = started.max(q.back().map_or(0, |e| e.0));
-    q.push_back((at, Retired::Resource(object)));
+    push_retired(started, Retired::Resource(object));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -884,8 +907,11 @@ fn bury(finished: u64) {
     let mut done: Vec<(u64, Retired)> = Vec::new();
     let mut lock_time = timing.map(|_| Duration::ZERO);
     for shard in &RETIRED {
+        if shard.oldest.load(Ordering::Acquire) > finished {
+            continue;
+        }
         let asked = timing.map(|_| Instant::now());
-        let mut retired = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let mut retired = shard.queue.lock().unwrap_or_else(|e| e.into_inner());
         if let (Some(asked), Some(total)) = (asked, lock_time.as_mut()) {
             *total += asked.elapsed();
         }
@@ -893,6 +919,9 @@ fn bury(finished: u64) {
         if n > 0 {
             done.extend(retired.drain(..n));
         }
+        shard
+            .oldest
+            .store(retired.front().map_or(u64::MAX, |e| e.0), Ordering::Release);
     }
     if done.is_empty() && timing.is_none() {
         return;
@@ -11080,8 +11109,16 @@ impl HostList {
     /// [`HostList::scratch`] and the buffer it lies in, for a descriptor
     /// slot to hold: the slot outlives the list's use of it.
     pub(crate) fn scratch_held(&self, len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-        let (buffer, gpu, _, data) = self.scratch_alloc(len, true)?;
-        Some((buffer.expect("need_buffer"), gpu, data))
+        let (buffer, _base, gpu, data) = self.scratch_held_with_base(len)?;
+        Some((buffer, gpu, data))
+    }
+
+    /// Like [`HostList::scratch_held`], also returning the chunk's base GPU
+    /// virtual address so callers avoid a redundant `GetGPUVirtualAddress` COM call (PR #26).
+    #[allow(dead_code)]
+    pub(crate) fn scratch_held_with_base(&self, len: u64) -> Option<(ID3D12Resource, u64, u64, *mut u8)> {
+        let (buffer, gpu, at, data) = self.scratch_alloc(len, true)?;
+        Some((buffer.expect("need_buffer"), gpu.saturating_sub(at), gpu, data))
     }
 
     /// [`HostList::scratch`]: the buffer, the offset in it and the CPU
@@ -14599,8 +14636,8 @@ impl Meter {
         let Some(caption) = &self.caption else { return };
         // With frame generation showing more frames than are rendered, both rates.
         let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | Portheon {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | Portheon {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
+            1 => format!(" | VIctory-Hydra {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(" | VIctory-Hydra {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
         };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
@@ -15849,6 +15886,10 @@ impl Host {
         if let Some(cut) = crate::pool::cpu_buffer(&self.device, crate::pool::CpuBuffer::Shared, size) {
             return Some(cut);
         }
+        // Bounded 8 MiB L0 SharedPool fallback (PR #27: serves 8-16 GB VRAM/RAM hosts too).
+        if let Some(made) = crate::ahead::alloc_pooled_shared(self, size) {
+            return Some(made);
+        }
         self.shared_buffer_own(size)
     }
 
@@ -16484,7 +16525,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             ex,
             CLASS,
-            w!("Portheon Leonida Edition"),
+            w!("VIctory-Hydra v2.0"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             at,
             at,

@@ -422,6 +422,55 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<RootViewBinding>,
+    /// GPU virtual address of this stage's constant code table (`SLOT_CODE_TABLE`), or 0.
+    pub(crate) code_table: u64,
+}
+
+fn code_table_address(host: &crate::host::Host, words: &[u32]) -> Option<u64> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    const CHUNK: u64 = 4 << 20;
+    struct Pool {
+        chunks: Vec<ID3D12Resource>,
+        at: *mut u8,
+        gpu: u64,
+        left: u64,
+        by: HashMap<Vec<u32>, u64>,
+    }
+    // SAFETY: `Pool` is only accessed while holding the static mutex and chunks stay alive for the process.
+    unsafe impl Send for Pool {}
+    static POOL: Mutex<Option<Pool>> = Mutex::new(None);
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| Pool {
+        chunks: Vec::new(),
+        at: std::ptr::null_mut(),
+        gpu: 0,
+        left: 0,
+        by: HashMap::new(),
+    });
+    if let Some(&gpu) = pool.by.get(words) {
+        return Some(gpu);
+    }
+    let bytes = (words.len() as u64 * 4).next_multiple_of(256);
+    if bytes > pool.left {
+        let size = bytes.max(CHUNK);
+        let (buffer, at) = host.upload_buffer(size)?;
+        // SAFETY: `buffer` is a valid D3D12 upload buffer resource.
+        pool.gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        pool.at = at;
+        pool.left = size;
+        pool.chunks.push(buffer);
+    }
+    // SAFETY: `bytes <= pool.left`, `pool.at` points to mapped upload memory, 256-byte aligned.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr(), pool.at.cast::<u32>(), words.len());
+        pool.at = pool.at.add(bytes as usize);
+    }
+    let gpu = pool.gpu;
+    pool.gpu += bytes;
+    pool.left -= bytes;
+    pool.by.insert(words.to_vec(), gpu);
+    Some(gpu)
 }
 
 impl Stage {
@@ -521,12 +570,21 @@ impl HostPipeline {
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
+            let code_table = if t.code_table.is_empty() {
+                0
+            } else {
+                match code_table_address(host, &t.code_table) {
+                    Some(gpu) => gpu,
+                    None => return refuse("could not allocate shader code table buffer", shaders),
+                }
+            };
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                code_table,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -576,6 +634,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
+                            || slot == victory_shader::emit::SLOT_CODE_TABLE
                             || slot == victory_shader::emit::SLOT_MEMORY
                     };
                     if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
@@ -1903,6 +1962,7 @@ mod tests {
                 root_srvs,
                 root_uavs,
                 root_indexed_views: Vec::new(),
+                code_table: Vec::new(),
             },
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),

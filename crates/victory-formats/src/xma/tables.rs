@@ -408,3 +408,73 @@ pub(super) const VEC1: [(u16, u8); 101] = [
     (81, 10), (43, 8), (44, 8), (24, 6), (12, 4),
 ];
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kraft sum of a code-length list: sum(2^-len).
+    ///
+    /// A canonical prefix code must satisfy sum(2^-len) <= 1.0, and a
+    /// complete one (every canonical code value is assigned) sums to
+    /// exactly 1.0. Each table here is a complete WMA Pro code.
+    fn kraft(lens: impl Iterator<Item = u8>) -> f64 {
+        lens.map(|len| 2.0f64.powi(-(len as i32))).sum()
+    }
+
+    #[test]
+    fn huffman_tables_are_complete_prefix_codes() {
+        let tables = [
+            kraft(SCALE.iter().map(|&(_, len)| len)),
+            kraft(SCALE_RL.iter().map(|&(_, len)| len)),
+            kraft(COEF1.iter().map(|&(_, len)| len)),
+            kraft(VEC2.iter().map(|&(_, len)| len)),
+            kraft(VEC1.iter().map(|&(_, len)| len)),
+            kraft(COEF0_LENS.iter().copied()),
+            kraft(VEC4_LENS.iter().copied()),
+        ];
+        for (i, sum) in tables.into_iter().enumerate() {
+            assert!((sum - 1.0).abs() < 1e-9, "table {i} is not a complete prefix code (kraft {sum})");
+        }
+    }
+
+    #[test]
+    fn huffman_tables_have_valid_code_lengths() {
+        for table in [&SCALE[..], &SCALE_RL[..], &COEF1[..], &VEC2[..], &VEC1[..]] {
+            for &(_, len) in table {
+                assert!((1..=22).contains(&len), "code length {len} out of 1..=22");
+            }
+        }
+        for lens in [&COEF0_LENS[..], &VEC4_LENS[..]] {
+            for &len in lens {
+                assert!((1..=22).contains(&len), "code length {len} out of 1..=22");
+            }
+        }
+    }
+
+    #[test]
+    fn huffman_symbols_are_unique_within_each_table() {
+        for table in [&SCALE[..], &SCALE_RL[..], &COEF1[..], &VEC2[..], &VEC1[..]] {
+            let mut syms: Vec<u16> = table.iter().map(|&(symbol, _)| symbol).collect();
+            let count = syms.len();
+            syms.sort_unstable();
+            syms.dedup();
+            assert_eq!(syms.len(), count, "duplicate symbols in a Huffman table");
+        }
+    }
+
+    #[test]
+    fn critical_frequency_bands_strictly_increase() {
+        assert!(CRITICAL_FREQ.windows(2).all(|window| window[0] < window[1]));
+    }
+
+    #[test]
+    fn coefficient_and_run_tables_open_with_zero() {
+        assert_eq!(COEF0_LEVEL[0], 0.0);
+        assert_eq!(COEF1_LEVEL[0], 0.0);
+        assert_eq!(COEF0_RUN[0], 0);
+        assert_eq!(COEF1_RUN[0], 0);
+        assert_eq!(SCALE_RL_RUN[0], 0);
+        assert_eq!(SCALE_RL_LEVEL[0], 0);
+    }
+}
+

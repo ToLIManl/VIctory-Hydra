@@ -365,6 +365,7 @@ pub(crate) fn refresh() {
         // spare scratch chunks.
         let (went, bytes) = crate::texture::let_go_staging(500);
         crate::host::drop_spare_chunks();
+        crate::ahead::trim_shared_pool(true, true);
         static TIMES: AtomicU64 = AtomicU64::new(0);
         let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
         if !shared_was || n.is_multiple_of(30) {

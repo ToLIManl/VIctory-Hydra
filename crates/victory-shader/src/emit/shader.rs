@@ -33,6 +33,10 @@ pub const SLOT_TABLE_STRIDES: u8 = 252;
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
 pub const SLOT_VIEW_ADDRESSES: u8 = 250;
+/// Root SRV `t<SLOT_CODE_TABLE>` in [`ROOT_CBV_SPACE`]: the shader's constant
+/// code table moved out of DXIL private constant globals into a shared upload buffer
+/// (`VICTORY_CODE_TABLE_PRIVATE=1` restores inline DXIL globals).
+pub const SLOT_CODE_TABLE: u8 = 249;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format

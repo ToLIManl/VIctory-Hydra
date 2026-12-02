@@ -23,8 +23,20 @@ if not defined VICTORY_GAME_DIR (
 )
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
     echo [ERROR] game_scarlett_master.exe not found! 1>&2
-    echo         Put victory.exe and Play-VIctory.cmd into your GTA 6 folder (next to game_scarlett_master.exe), 1>&2
-    echo         or set VICTORY_GAME_DIR to that folder. 1>&2
+    echo. 1>&2
+    echo Checked locations: 1>&2
+    echo   1. "%ROOT%\game_scarlett_master.exe" 1>&2
+    echo   2. "%ROOT%\..\Game\game_scarlett_master.exe" 1>&2
+    echo   3. "%ROOT%\..\..\Game\game_scarlett_master.exe" 1>&2
+    echo   4. "D:\down\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe" 1>&2
+    echo. 1>&2
+    echo How to fix: 1>&2
+    echo   - Option A: Extract/copy victory.exe and Play-VIctory.cmd directly into 1>&2
+    echo               the folder containing game_scarlett_master.exe. 1>&2
+    echo   - Option B: Set VICTORY_GAME_DIR before running, e.g.: 1>&2
+    echo               set "VICTORY_GAME_DIR=D:\Games\GTA6" 1>&2
+    echo               Play-VIctory.cmd 1>&2
+    echo. 1>&2
     pause
     exit /b 2
 )
@@ -39,7 +51,7 @@ if not exist "%RUNNER%" (
 
 :: Isolated paths (never clobbers cool_fox-main settings, logs, or shader cache)
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
-if not defined VICTORY_NATIVE_1440P set "VICTORY_NATIVE_1440P=1"
+if not defined VICTORY_NATIVE_1440P set "VICTORY_NATIVE_1440P=0"
 if not defined VICTORY_CACHE_DIR (
     if exist "%LOCALAPPDATA%\VIctory\cache-portheon-hydra" (
         set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
@@ -95,6 +107,8 @@ if not defined VICTORY_SUBMIT_SPLIT set "VICTORY_SUBMIT_SPLIT=1"
 if not defined VICTORY_OFF_LINE set "VICTORY_OFF_LINE=1"
 if not defined VICTORY_RELAY set "VICTORY_RELAY=2"
 if not defined VICTORY_RELAY_COPY set "VICTORY_RELAY_COPY=1"
+if not defined VICTORY_LATE_WAIT_LISTS set "VICTORY_LATE_WAIT_LISTS=512"
+if not defined VICTORY_WAIT_RESIDENT set "VICTORY_WAIT_RESIDENT=textures"
 if not defined VICTORY_SEND_OWN set "VICTORY_SEND_OWN=1"
 if not defined VICTORY_SEND_PASS_ASIDE set "VICTORY_SEND_PASS_ASIDE=1"
 if not defined VICTORY_COMING_AT_SUBMIT set "VICTORY_COMING_AT_SUBMIT=1"
@@ -142,6 +156,8 @@ if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_PIPELINE_PREFETCH set "VICTORY_PIPELINE_PREFETCH=1"
 if not defined VICTORY_PIPELINE_WAIT_SHARED set "VICTORY_PIPELINE_WAIT_SHARED=1"
+if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=16"
+if not defined VICTORY_PIPELINE_WAIT_FREE set "VICTORY_PIPELINE_WAIT_FREE=1"
 if not defined VICTORY_PIPELINE_BOOST set "VICTORY_PIPELINE_BOOST=1"
 if not defined VICTORY_PIPELINE_LOWEST set "VICTORY_PIPELINE_LOWEST=1"
 if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=3"
@@ -150,12 +166,12 @@ if not defined VICTORY_PIPELINE_WORKERS set "VICTORY_PIPELINE_WORKERS=3"
 if not defined VICTORY_TEXTURE_POOL set "VICTORY_TEXTURE_POOL=1"
 if not defined VICTORY_RIPE_BLOCKS set "VICTORY_RIPE_BLOCKS=0"
 if not defined VICTORY_TEXTURE_NO_WAIT set "VICTORY_TEXTURE_NO_WAIT=1"
-if not defined VICTORY_TEXTURE_CATCHUP set "VICTORY_TEXTURE_CATCHUP=0"
+if not defined VICTORY_TEXTURE_CATCHUP set "VICTORY_TEXTURE_CATCHUP=1"
 if not defined VICTORY_TEXTURE_STAGE_MS set "VICTORY_TEXTURE_STAGE_MS=14"
 if not defined VICTORY_TEXSPK_PASS_MS set "VICTORY_TEXSPK_PASS_MS=8"
 if not defined VICTORY_TEX_REF_BUDGET_MS set "VICTORY_TEX_REF_BUDGET_MS=8"
 if not defined VICTORY_PRELUDE_UPLOADS set "VICTORY_PRELUDE_UPLOADS=1"
-if not defined VICTORY_SHOW_NEW_LATER set "VICTORY_SHOW_NEW_LATER=1"
+if not defined VICTORY_SHOW_NEW_LATER set "VICTORY_SHOW_NEW_LATER=0"
 if not defined VICTORY_POOL_SMALL set "VICTORY_POOL_SMALL=1"
 if not defined VICTORY_TABLED_REREAD set "VICTORY_TABLED_REREAD=1"
 if not defined VICTORY_QUEUE_HOST_TEXTURES set "VICTORY_QUEUE_HOST_TEXTURES=0"
@@ -190,8 +206,10 @@ if not defined VICTORY_RING_INIT_GUARD set "VICTORY_RING_INIT_GUARD=1"
 
 :: ---- 6. Crisp Visuals, Input & Pacing (F1 victory-settings.txt overrides these) ----
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.8"
-if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.5"
-if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=1"
+if not defined VICTORY_AMBIENT_ONCE set "VICTORY_AMBIENT_ONCE=1"
+if not defined VICTORY_AMBIENT_RT set "VICTORY_AMBIENT_RT=0.7,1.5"
+if not defined VICTORY_AMBIENT_AIR set "VICTORY_AMBIENT_AIR=1.2"
+if not defined VICTORY_AMBIENT_SPECULAR set "VICTORY_AMBIENT_SPECULAR=0.45,0.15"
 if not defined VICTORY_DLSS set "VICTORY_DLSS=1"
 if not defined VICTORY_DLSS_MODE set "VICTORY_DLSS_MODE=performance"
 if not defined VICTORY_WATER_LIGHT set "VICTORY_WATER_LIGHT=0"
@@ -208,12 +226,14 @@ if not defined VICTORY_KBM_GTA set "VICTORY_KBM_GTA=1"
 if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
 if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
 
-:: ---- 7. [EXPERIMENTAL] Wave 5 Features (each logs [EXP] & can be toggled 0/1 independently) ----
+:: ---- 7. [EXPERIMENTAL] Wave 5-8 Features (each logs [EXP] & can be toggled 0/1 independently) ----
 if not defined VICTORY_EXP_SECTION_MB set "VICTORY_EXP_SECTION_MB=16"
 if not defined VICTORY_EXP_TITLE_SUBMIT_MERGE set "VICTORY_EXP_TITLE_SUBMIT_MERGE=1"
 if not defined VICTORY_EXP_AMBIENT_CLEAN set "VICTORY_EXP_AMBIENT_CLEAN=1"
 if not defined VICTORY_EXP_DIGEST_AES set "VICTORY_EXP_DIGEST_AES=1"
 if not defined VICTORY_EXP_GPU_ONLY set "VICTORY_EXP_GPU_ONLY=1"
+if not defined VICTORY_EXP_TAKE_BLOCKS set "VICTORY_EXP_TAKE_BLOCKS=1"
+if not defined VICTORY_PAIRED_LANES set "VICTORY_PAIRED_LANES=1"
 
 echo ============================================================================
 echo  VIctory-Hydra v2.0 (Stage 17)

@@ -2883,6 +2883,19 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &RootViewBinding { slot, param, biased } in views {
+                    if srv && slot == victory_shader::emit::SLOT_CODE_TABLE {
+                        if stage.code_table != 0 {
+                            // SAFETY: an open list; the shared code table buffer lives for the process.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, stage.code_table);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, stage.code_table);
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
