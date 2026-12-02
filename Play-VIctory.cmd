@@ -65,12 +65,26 @@ if not defined VICTORY_LOG_FILE set "VICTORY_LOG_FILE=%ROOT%\victory-console.log
 if not defined VICTORY_LOG set "VICTORY_LOG=info"
 if not defined VICTORY_MENU_PLAY set "VICTORY_MENU_PLAY=%~f0"
 
-:: NVIDIA Streamline DLSS & AMD FidelityFX SDKs
-if not defined VICTORY_STREAMLINE_DIR if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
-    set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
+:: NVIDIA Streamline DLSS & AMD FidelityFX SDKs (checks local folder AND Setup-VIctory.cmd %LOCALAPPDATA%\victory paths)
+if not defined VICTORY_STREAMLINE_DIR (
+    if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+        set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
+    ) else if exist "%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+        set "VICTORY_STREAMLINE_DIR=%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64"
+    ) else if exist "%ROOT%\sl.interposer.dll" (
+        set "VICTORY_STREAMLINE_DIR=%ROOT%"
+    )
 )
-if not defined VICTORY_FIDELITYFX_DIR if exist "%ROOT%\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" (
-    set "VICTORY_FIDELITYFX_DIR=%ROOT%\amd-sdk\FidelityFX\bin"
+if not defined VICTORY_FIDELITYFX_DIR (
+    if exist "%ROOT%\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%ROOT%\amd-sdk\FidelityFX\bin"
+    ) else if exist "%LOCALAPPDATA%\victory\amd-fidelityfx\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%LOCALAPPDATA%\victory\amd-fidelityfx"
+    ) else if exist "%ROOT%\fidelityfx\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%ROOT%\fidelityfx"
+    ) else if exist "%ROOT%\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%ROOT%"
+    )
 )
 
 :: ---- 1. Surgical Binary Hooks (Emulator Bypass) & Descriptor Sync ----
@@ -237,8 +251,10 @@ if not defined VICTORY_EXP_TAKE_BLOCKS set "VICTORY_EXP_TAKE_BLOCKS=1"
 if not defined VICTORY_PAIRED_LANES set "VICTORY_PAIRED_LANES=1"
 
 echo ============================================================================
-echo  VIctory-Hydra v2.0 (Stage 17)
+echo  VIctory-Hydra v2.0.1 (Stage 17.1)
 echo  Game    : %VICTORY_GAME_DIR%
+echo  DLSS SDK: %VICTORY_STREAMLINE_DIR%
+echo  FSR3 SDK: %VICTORY_FIDELITYFX_DIR%
 echo  Console : %VICTORY_CONSOLE%   Diag Log: %VICTORY_DIAG_LOG_PATH%
 echo  Tip     : Press F1 in-game for DLSS / FSR 3 FG / Presets / Sensitivity
 echo ============================================================================
