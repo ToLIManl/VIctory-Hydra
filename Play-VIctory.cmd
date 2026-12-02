@@ -109,6 +109,7 @@ if not defined VICTORY_FLUSH_SIFT set "VICTORY_FLUSH_SIFT=1"
 if not defined VICTORY_UNDER_THREADS set "VICTORY_UNDER_THREADS=1"
 if not defined VICTORY_SWEEP_EVERY_MS set "VICTORY_SWEEP_EVERY_MS=15000"
 if not defined VICTORY_COMMIT_GROWTH set "VICTORY_COMMIT_GROWTH=1"
+if not defined VICTORY_COMMIT_FLOOR_MB set "VICTORY_COMMIT_FLOOR_MB=1536"
 if not defined VICTORY_STORE_BESIDE set "VICTORY_STORE_BESIDE=1"
 if not defined VICTORY_MAP_RUNS set "VICTORY_MAP_RUNS=1"
 if not defined VICTORY_BAKE_SOURCES set "VICTORY_BAKE_SOURCES=1"
@@ -251,7 +252,7 @@ if not defined VICTORY_EXP_TAKE_BLOCKS set "VICTORY_EXP_TAKE_BLOCKS=1"
 if not defined VICTORY_PAIRED_LANES set "VICTORY_PAIRED_LANES=1"
 
 echo ============================================================================
-echo  VIctory-Hydra v2.0.1 (Stage 17.1)
+echo  VIctory-Hydra v2.0.2 (Stage 17.2)
 echo  Game    : %VICTORY_GAME_DIR%
 echo  DLSS SDK: %VICTORY_STREAMLINE_DIR%
 echo  FSR3 SDK: %VICTORY_FIDELITYFX_DIR%

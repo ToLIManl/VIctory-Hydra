@@ -98,10 +98,16 @@ pub(crate) fn decide(size: u64, figures: Option<Figures>, floors: Floors) -> Ver
     Verdict::Allow
 }
 
-/// The system's figures now (`crate::residency`'s own query).
+/// The system's figures now (`crate::residency`'s own query, including pagefile growth
+/// when `VICTORY_COMMIT_GROWTH` is on so a small initial system-managed pagefile does
+/// not deadlock shader/pipeline compiles into a black screen).
 pub(crate) fn figures_now() -> Option<Figures> {
     let m = crate::residency::memory_status()?;
-    Some(Figures { physical: m.ullTotalPhys, free_physical: m.ullAvailPhys, free_commit: m.ullAvailPageFile })
+    Some(Figures {
+        physical: m.ullTotalPhys,
+        free_physical: m.ullAvailPhys,
+        free_commit: crate::residency::available_commit(&m),
+    })
 }
 
 /// The floors of this run.
