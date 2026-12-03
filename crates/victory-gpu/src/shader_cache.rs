@@ -9,9 +9,10 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Condvar, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, CacheKey, Converter};
 use victory_shader::emit::{HostShader, StaticSampler, UserData};
@@ -480,20 +481,114 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+struct MemoryEntry {
+    last_used: AtomicU64,
+    len: u64,
+    shader: HostShader,
+}
+
+static MEMORY_CACHE: OnceLock<RwLock<HashMap<PathBuf, MemoryEntry>>> = OnceLock::new();
+static MEMORY_CLOCK: AtomicU64 = AtomicU64::new(1);
+
+fn memory_cache() -> &'static RwLock<HashMap<PathBuf, MemoryEntry>> {
+    MEMORY_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn mem_cache_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_MEM_CACHE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(8192)
+    })
+}
+
+fn insert_lru(mem: &mut HashMap<PathBuf, MemoryEntry>, cap: usize, path: PathBuf, len: u64, shader: HostShader) {
+    if cap == 0 {
+        return;
+    }
+    let stamp = MEMORY_CLOCK.fetch_add(1, Ordering::Relaxed);
+    if !mem.contains_key(&path) && mem.len() >= cap {
+        // Evict the least-recently-used entry under capacity pressure.
+        if let Some(victim) = mem
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+            .map(|(k, _)| k.clone())
+        {
+            mem.remove(&victim);
+        }
+    }
+    mem.insert(
+        path,
+        MemoryEntry {
+            last_used: AtomicU64::new(stamp),
+            len,
+            shader,
+        },
+    );
+}
+
+fn memory_cache_insert(path: PathBuf, len: u64, shader: HostShader) {
+    let cap = mem_cache_cap();
+    if cap == 0 {
+        return;
+    }
+    let mut mem = memory_cache().write().unwrap_or_else(|e| e.into_inner());
+    insert_lru(&mut mem, cap, path, len, shader);
+}
+
+fn cache_key_for(build: &[u8; 32], container: &[u8]) -> CacheKey {
+    struct Probe;
+    impl Converter for Probe {
+        fn id(&self) -> &'static str {
+            "shader.dxil"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+    }
+    CacheKey::from_parts(&Probe, &[build, container])
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
-    let mut converter = Translate {
-        translate,
-        produced: Mutex::new(None),
-    };
-    let key = CacheKey::new(&converter, &input);
+    let key = cache_key_for(build, container);
     let path = cache.path_for(&key);
-    if let Some(shader) = std::fs::read(&path).ok().and_then(|bytes| decode(&bytes)) {
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.is_file()
+    {
+        let hit = {
+            let mem = memory_cache().read().unwrap_or_else(|e| e.into_inner());
+            mem.get(&path).and_then(|entry| {
+                if entry.len == meta.len()
+                    && (victory_shader::emit::sampled_marks_on()
+                        || !entry.shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED))
+                {
+                    entry
+                        .last_used
+                        .store(MEMORY_CLOCK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                    Some(entry.shader.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(hit) = hit {
+            HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(hit);
+        }
+    }
+    if let Some(bytes) = std::fs::read(&path).ok()
+        && let Some(shader) = decode(&bytes)
+    {
         if !victory_shader::emit::sampled_marks_on() && shader.root_uavs.contains(&victory_shader::emit::SLOT_SAMPLED) {
             tracing::debug!(
                 path = %path.display(),
@@ -503,13 +598,25 @@ fn cached(
         } else {
             HITS.fetch_add(1, Ordering::Relaxed);
             tracing::debug!(path = %path.display(), "shader from the cache");
+            memory_cache_insert(path, bytes.len() as u64, shader.clone());
             return Ok(shader);
         }
     }
 
+    let input = [&build[..], container].concat();
+    let mut converter = Translate {
+        translate,
+        produced: Mutex::new(None),
+    };
     let published = cache.convert_and_store(&key, &converter, &input);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
+        if published.is_ok()
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.is_file()
+        {
+            memory_cache_insert(path.clone(), meta.len(), shader.clone());
+        }
         match published {
             Ok(()) => tracing::debug!(path = %path.display(), "shader translated and cached"),
             Err(error) => tracing::debug!(path = %path.display(), %error, "shader translated, cache write failed"),
@@ -1122,5 +1229,25 @@ mod tests {
         assert_eq!(miss, miss_builder_off, "a builder that is off changes nothing");
         assert_ne!(miss, neither);
         assert_eq!(neither, builder_alone, "without the switch the builder changes no translation");
+    }
+
+    #[test]
+    fn memory_cache_lru_evicts_least_recently_used_entry() {
+        let mut map = HashMap::new();
+        let p1 = PathBuf::from("s1");
+        let p2 = PathBuf::from("s2");
+        let p3 = PathBuf::from("s3");
+        let s = shader();
+        super::insert_lru(&mut map, 2, p1.clone(), 10, s.clone());
+        super::insert_lru(&mut map, 2, p2.clone(), 10, s.clone());
+        // Touch p1 so p2 becomes the least-recently-used entry.
+        map.get(&p1).unwrap().last_used.store(
+            super::MEMORY_CLOCK.fetch_add(1, Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+        super::insert_lru(&mut map, 2, p3.clone(), 10, s);
+        assert!(map.contains_key(&p1));
+        assert!(!map.contains_key(&p2));
+        assert!(map.contains_key(&p3));
     }
 }

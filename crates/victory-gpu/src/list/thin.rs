@@ -236,7 +236,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words_buf();
         let words = std::mem::replace(&mut self.words, fresh);
         self.last = None;
         CHUNKS.fetch_add(1, Relaxed);
@@ -247,12 +247,8 @@ impl Front {
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
-            {
-                let mut ready = held(&READY);
-                ready.push_back(recording.clone());
-                crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
-            }
-            WORK.notify_one();
+            crate::timeline::point("recording queued", std::sync::Arc::as_ptr(recording) as u64);
+            enqueue_ready(recording.clone());
         }
     }
 
@@ -266,11 +262,229 @@ impl Front {
     }
 }
 
-/// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
-/// Recordings with words to translate.
+/// Cache-line padded atomic index to avoid false sharing between producers and
+/// consumers on multi-core CPUs (e.g., i7-14650HX).
+#[repr(align(64))]
+struct PaddedAtomicUsize(std::sync::atomic::AtomicUsize);
+
+struct RingSlot<T> {
+    seq: std::sync::atomic::AtomicUsize,
+    val: std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
+}
+
+/// Lock-free bounded MPMC ring buffer (Vyukov sequence-numbered slots).
+struct LockFreeRing<T> {
+    slots: Box<[RingSlot<T>]>,
+    mask: usize,
+    head: PaddedAtomicUsize,
+    tail: PaddedAtomicUsize,
+}
+
+// SAFETY: `LockFreeRing<T>` transfers ownership of `T: Send` across threads via
+// release/acquire sequence handoffs on individual slots.
+unsafe impl<T: Send> Send for LockFreeRing<T> {}
+// SAFETY: concurrent push/pop synchronize via atomic `head`/`tail` and per-slot `seq`.
+unsafe impl<T: Send> Sync for LockFreeRing<T> {}
+
+impl<T> LockFreeRing<T> {
+    fn new(capacity: usize) -> Self {
+        assert!(capacity.is_power_of_two() && capacity >= 2);
+        let slots: Vec<RingSlot<T>> = (0..capacity)
+            .map(|i| RingSlot {
+                seq: std::sync::atomic::AtomicUsize::new(i),
+                val: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            })
+            .collect();
+        Self {
+            slots: slots.into_boxed_slice(),
+            mask: capacity - 1,
+            head: PaddedAtomicUsize(std::sync::atomic::AtomicUsize::new(0)),
+            tail: PaddedAtomicUsize(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn try_push(&self, val: T) -> Result<(), T> {
+        let mut pos = self.tail.0.load(Relaxed);
+        loop {
+            let slot = &self.slots[pos & self.mask];
+            let seq = slot.seq.load(Acquire);
+            let diff = seq as isize - pos as isize;
+            if diff == 0 {
+                match self.tail.0.compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed) {
+                    Ok(_) => {
+                        // SAFETY: `seq == pos` grants exclusive write access to this slot.
+                        unsafe { (*slot.val.get()).write(val) };
+                        slot.seq.store(pos.wrapping_add(1), Release);
+                        return Ok(());
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
+                return Err(val);
+            } else {
+                pos = self.tail.0.load(Relaxed);
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<T> {
+        let mut pos = self.head.0.load(Relaxed);
+        loop {
+            let slot = &self.slots[pos & self.mask];
+            let seq = slot.seq.load(Acquire);
+            let diff = seq as isize - pos.wrapping_add(1) as isize;
+            if diff == 0 {
+                match self.head.0.compare_exchange_weak(pos, pos.wrapping_add(1), Relaxed, Relaxed) {
+                    Ok(_) => {
+                        // SAFETY: `seq == pos + 1` grants exclusive read access to initialized data.
+                        let val = unsafe { (*slot.val.get()).assume_init_read() };
+                        slot.seq.store(pos.wrapping_add(self.slots.len()), Release);
+                        return Some(val);
+                    }
+                    Err(next) => pos = next,
+                }
+            } else if diff < 0 {
+                return None;
+            } else {
+                pos = self.head.0.load(Relaxed);
+            }
+        }
+    }
+}
+
+impl<T> Drop for LockFreeRing<T> {
+    fn drop(&mut self) {
+        while self.try_pop().is_some() {}
+    }
+}
+
+/// Lock-free chunk-buffer pool + thread-local cache so recording threads avoid global mutexes.
+static WORDS_RING: OnceLock<LockFreeRing<Vec<u64>>> = OnceLock::new();
+static WORDS_FALLBACK: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LOCAL_WORDS: std::cell::RefCell<Vec<Vec<u64>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn words_ring() -> &'static LockFreeRing<Vec<u64>> {
+    WORDS_RING.get_or_init(|| LockFreeRing::new(512))
+}
+
+fn take_words_buf() -> Vec<u64> {
+    if let Some(buf) = LOCAL_WORDS.with(|c| c.borrow_mut().pop()) {
+        return buf;
+    }
+    if let Some(buf) = words_ring().try_pop() {
+        return buf;
+    }
+    held(&WORDS_FALLBACK)
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+}
+
+/// Lock-free recording ring buffer + overflow queue when >1024 recordings queue at once.
+static READY_RING: OnceLock<LockFreeRing<Arc<Recording>>> = OnceLock::new();
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
+static READY_OVERFLOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WORK_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WORK_LOCK: Mutex<()> = Mutex::new(());
 static WORK: Condvar = Condvar::new();
+
+fn ready_ring() -> &'static LockFreeRing<Arc<Recording>> {
+    READY_RING.get_or_init(|| LockFreeRing::new(1024))
+}
+
+fn enqueue_ready(recording: Arc<Recording>) {
+    if let Err(recording) = ready_ring().try_push(recording) {
+        {
+            let mut ready = held(&READY);
+            ready.push_back(recording);
+            READY_OVERFLOW.fetch_add(1, Release);
+        }
+        let _guard = held(&WORK_LOCK);
+        WORK.notify_one();
+        return;
+    }
+    // Ensure a worker sleeping on `WORK` sees the push before checking `WORK_WAITERS`.
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    if WORK_WAITERS.load(Acquire) > 0 {
+        let _guard = held(&WORK_LOCK);
+        WORK.notify_one();
+    }
+}
+
+#[cfg(test)]
+fn try_dequeue_ready_for(timeout: std::time::Duration) -> Option<Arc<Recording>> {
+    let ring = ready_ring();
+    if let Some(r) = ring.try_pop() {
+        return Some(r);
+    }
+    if READY_OVERFLOW.load(Acquire) > 0 {
+        let mut ready = held(&READY);
+        if let Some(r) = ready.pop_front() {
+            READY_OVERFLOW.fetch_sub(1, Release);
+            return Some(r);
+        }
+    }
+    let guard = held(&WORK_LOCK);
+    WORK_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if let Some(r) = ring.try_pop() {
+        WORK_WAITERS.fetch_sub(1, Release);
+        return Some(r);
+    }
+    if READY_OVERFLOW.load(Acquire) > 0 {
+        let mut ready = held(&READY);
+        if let Some(r) = ready.pop_front() {
+            READY_OVERFLOW.fetch_sub(1, Release);
+            WORK_WAITERS.fetch_sub(1, Release);
+            return Some(r);
+        }
+    }
+    let (_guard, _) = WORK.wait_timeout(guard, timeout).unwrap_or_else(|e| e.into_inner());
+    WORK_WAITERS.fetch_sub(1, Release);
+    ring.try_pop().or_else(|| {
+        if READY_OVERFLOW.load(Acquire) > 0 {
+            let mut ready = held(&READY);
+            ready.pop_front().inspect(|_| {
+                READY_OVERFLOW.fetch_sub(1, Release);
+            })
+        } else {
+            None
+        }
+    })
+}
+
+fn dequeue_ready() -> Arc<Recording> {
+    let ring = ready_ring();
+    loop {
+        if let Some(r) = ring.try_pop() {
+            return r;
+        }
+        if READY_OVERFLOW.load(Acquire) > 0 {
+            let mut ready = held(&READY);
+            if let Some(r) = ready.pop_front() {
+                READY_OVERFLOW.fetch_sub(1, Release);
+                return r;
+            }
+        }
+        let guard = held(&WORK_LOCK);
+        WORK_WAITERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(r) = ring.try_pop() {
+            WORK_WAITERS.fetch_sub(1, Release);
+            return r;
+        }
+        if READY_OVERFLOW.load(Acquire) > 0 {
+            let mut ready = held(&READY);
+            if let Some(r) = ready.pop_front() {
+                READY_OVERFLOW.fetch_sub(1, Release);
+                WORK_WAITERS.fetch_sub(1, Release);
+                return r;
+            }
+        }
+        let _guard = WORK.wait(guard).unwrap_or_else(|e| e.into_inner());
+        WORK_WAITERS.fetch_sub(1, Release);
+    }
+}
 /// The recordings begun, for [`Front::bound`] (some are gone).
 static LIVE: Mutex<Vec<std::sync::Weak<Recording>>> = Mutex::new(Vec::new());
 /// Lists of ours nobody uses, closed.
@@ -459,10 +673,33 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
-    let mut words = held(&WORDS);
+    let ring = words_ring();
+    let mut overflow = Vec::new();
     for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
+        if s.capacity() <= 16 * CHUNK {
             s.clear();
+            let kept_local = LOCAL_WORDS.with(|c| {
+                let mut v = c.borrow_mut();
+                if v.len() < 16 {
+                    v.push(s);
+                    None
+                } else {
+                    Some(s)
+                }
+            });
+            if let Some(s) = kept_local
+                && let Err(s) = ring.try_push(s)
+            {
+                overflow.push(s);
+            }
+        }
+    }
+    if !overflow.is_empty() {
+        let mut words = held(&WORDS_FALLBACK);
+        for s in overflow {
+            if words.len() >= 1024 {
+                break;
+            }
             words.push(s);
         }
     }
@@ -487,22 +724,23 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+fn default_thin_threads(cpus: usize) -> usize {
+    (cpus / 2).clamp(4, 12)
+}
+
 fn start() {
-    let threads = std::env::var("VICTORY_THIN_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8usize).clamp(1, 32);
+    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let threads = std::env::var("VICTORY_THIN_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_thin_threads(cpus))
+        .clamp(1, 32);
     for i in 0..threads {
         let worker = move || {
             crate::cores::keep_list_worker("victory-list");
             crate::queue::no_drain_here();
             loop {
-                let recording = {
-                    let mut ready = held(&READY);
-                    loop {
-                        match ready.pop_front() {
-                            Some(r) => break r,
-                            None => ready = WORK.wait(ready).unwrap_or_else(|e| e.into_inner()),
-                        }
-                    }
-                };
+                let recording = dequeue_ready();
                 crate::timeline::point("recording dequeued", std::sync::Arc::as_ptr(&recording) as u64);
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| recording.run())).is_err() {
                     crate::host::fail(format_args!("a thread that translates lists panicked"));
@@ -1393,13 +1631,7 @@ mod tests {
             let stop = stop.clone();
             std::thread::spawn(move || {
                 loop {
-                    let next = {
-                        let ready = held(&READY);
-                        let (mut ready, _) = WORK
-                            .wait_timeout_while(ready, std::time::Duration::from_millis(10), |r| r.is_empty())
-                            .unwrap_or_else(|e| e.into_inner());
-                        ready.pop_front()
-                    };
+                    let next = try_dequeue_ready_for(std::time::Duration::from_millis(10));
                     match next {
                         Some(r) => {
                             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -1532,5 +1764,47 @@ mod tests {
         std::hint::black_box(&mut slot)[1] = 99;
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+
+    #[test]
+    fn lock_free_ring_preserves_all_items_under_mpmc_contention() {
+        use std::sync::atomic::AtomicU64;
+        let ring = &LockFreeRing::<u64>::new(64);
+        let producers = 4u64;
+        let per_producer = 2000u64;
+        let sum_pushed = &AtomicU64::new(0);
+        let sum_popped = &AtomicU64::new(0);
+        let remaining = &std::sync::atomic::AtomicUsize::new((producers * per_producer) as usize);
+        std::thread::scope(|s| {
+            for p in 0..producers {
+                s.spawn(move || {
+                    for i in 1..=per_producer {
+                        let v = p * per_producer + i;
+                        let mut item = v;
+                        while let Err(back) = ring.try_push(item) {
+                            item = back;
+                            std::thread::yield_now();
+                        }
+                        sum_pushed.fetch_add(v, Relaxed);
+                    }
+                });
+            }
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while remaining.load(Acquire) > 0 {
+                        if let Some(v) = ring.try_pop() {
+                            sum_popped.fetch_add(v, Relaxed);
+                            remaining.fetch_sub(1, Release);
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(sum_popped.load(Relaxed), sum_pushed.load(Relaxed));
+        assert_eq!(default_thin_threads(24), 12);
+        assert_eq!(default_thin_threads(16), 8);
+        assert_eq!(default_thin_threads(4), 4);
     }
 }

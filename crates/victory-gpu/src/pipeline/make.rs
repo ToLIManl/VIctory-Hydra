@@ -1727,14 +1727,14 @@ fn workers() -> bool {
 }
 
 /// `VICTORY_LIBRARY_SAVE_TIMER_S=N`: the library is also saved every N
-/// seconds (5 to 3600) on a thread of its own. The workers save only after a
-/// pipeline is made, and the save when the queue runs dry is skipped inside
-/// the 20 s window of the one before, so the last pipelines of a burst wait
-/// for the next pipeline to be saved; with none made before the process ends
-/// without an exit save, they are lost. A save with nothing added writes
-/// nothing. Unset (the default): no timer.
+/// seconds (5 to 3600) on a thread of its own. Defaults to 30 s when unset
+/// (`0` disables the periodic timer) so the tail of a compile burst persists
+/// across sessions even if the title exits before another batch completes.
 fn save_timer() -> Option<Duration> {
-    save_timer_from(std::env::var("VICTORY_LIBRARY_SAVE_TIMER_S").ok().as_deref())
+    match std::env::var("VICTORY_LIBRARY_SAVE_TIMER_S") {
+        Ok(v) => save_timer_from(Some(&v)),
+        Err(_) => Some(Duration::from_secs(30)),
+    }
 }
 
 fn save_timer_from(v: Option<&str>) -> Option<Duration> {

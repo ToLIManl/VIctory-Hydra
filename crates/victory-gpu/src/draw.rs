@@ -5785,24 +5785,31 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
-        for group in &plan.groups {
-            let slot = group.slot;
-            if !selected_slot(&fresh, slot) {
-                continue;
-            }
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-                continue;
-            };
-            let entries = &group.entries;
-            let Some(heap) = self.heap_of(table) else {
-                continue;
-            };
-            if heap.samplers() || (table - heap.start) % 32 != 0 {
-                continue;
-            }
-            let Some(host) = heap.host() else {
-                continue;
-            };
+        thread_local! {
+            static TABLE_COPY_BATCH: std::cell::RefCell<crate::descriptor::host::DynamicCopyBatch> =
+                std::cell::RefCell::new(crate::descriptor::host::DynamicCopyBatch::default());
+        }
+        TABLE_COPY_BATCH.with(|cell| {
+            let mut copy_batch = cell.borrow_mut();
+            copy_batch.clear();
+            for group in &plan.groups {
+                let slot = group.slot;
+                if !selected_slot(&fresh, slot) {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+                    continue;
+                };
+                let entries = &group.entries;
+                let Some(heap) = self.heap_of(table) else {
+                    continue;
+                };
+                if heap.samplers() || (table - heap.start) % 32 != 0 {
+                    continue;
+                }
+                let Some(host) = heap.host() else {
+                    continue;
+                };
             let mut selected: Few<u32, 16> = Few::default();
             for index in &group.indexed {
                 let constant = self.user_value(
@@ -5992,7 +5999,7 @@ impl State {
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(mut listed) = host.make_listed_into(recording, words, index, Some(&mut copy_batch))
                 {
                     let kind = group
                         .entry(k)
@@ -6106,6 +6113,8 @@ impl State {
             crate::copystat::stage("tables.new", &mut mark);
             made.push((slot, first * 32));
         }
+        copy_batch.flush();
+        });
         made
     }
 

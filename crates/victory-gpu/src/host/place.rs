@@ -109,11 +109,21 @@ fn parse_narrow_barriers(raw: Option<&str>) -> u8 {
 }
 
 /// Active sub-mode bitmask for `VICTORY_NARROW_BARRIERS`.
+/// When unset on a discrete NVIDIA GPU that supports Enhanced Barriers
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS12::EnhancedBarriersSupported`), enables
+/// `NARROW_ALL` automatically to avoid global `pResource == NULL` UAV stalls.
 pub(crate) fn narrow_mask() -> u8 {
     static MASK: OnceLock<u8> = OnceLock::new();
     *MASK.get_or_init(|| {
-        let raw = std::env::var("VICTORY_NARROW_BARRIERS").ok();
-        parse_narrow_barriers(raw.as_deref())
+        if let Ok(raw) = std::env::var("VICTORY_NARROW_BARRIERS") {
+            return parse_narrow_barriers(Some(&raw));
+        }
+        if crate::host::host().is_some_and(|h| h.discrete_nvidia() && enhanced_barriers(h)) {
+            tracing::info!("NVIDIA discrete GPU with Enhanced Barriers: enabling narrowed barriers by default (VICTORY_NARROW_BARRIERS=0 to opt out)");
+            NARROW_ALL
+        } else {
+            0
+        }
     })
 }
 

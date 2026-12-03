@@ -1033,17 +1033,14 @@ fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
         // Unset: 4096 when the shared budget is small and card memory can be
-        // mapped; else 3072 on a small host, by itself: Windows lets a card
-        // share at most half the RAM, and the windows filled that on a 16 GB
-        // PC (RTX 3060) about a minute into the world: `0x8007000E` on a host
-        // command list, then a driver fault (issue #1520; PR #6, the
-        // launcher's auto of 85a529b, lost when the script became a shim).
-        // An explicit `VICTORY_WINDOWS_BAR_MB` (0 included) decides as before.
-        // Bigger machines keep it off, as before.
+        // mapped (capped at 512 MiB on 8 GB class GPUs so BAR windows never
+        // starve dedicated textures/render targets); else 3072 on a small host
+        // (1024 on 8 GB GPUs). An explicit `VICTORY_WINDOWS_BAR_MB` (0 included)
+        // decides as before. Bigger machines keep it off, as before.
         let unset = if crate::residency::shared_is_small() {
-            4096
+            if crate::residency::is_8gb_class_gpu() { 512 } else { 4096 }
         } else if crate::residency::small_host_ram() {
-            3072
+            if crate::residency::is_8gb_class_gpu() { 1024 } else { 3072 }
         } else {
             0
         };
@@ -1062,10 +1059,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
-    if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
-    {
-        return None;
+    if let Some([budget, used, ..]) = host.video_memory() {
+        let cap = crate::residency::effective_vram_cap_for(budget, crate::residency::vram_soft_cap_bytes());
+        let limit = if cap > 0 { cap.min(budget / 10 * 8) } else { budget / 10 * 8 };
+        if used.saturating_add(size) > limit {
+            return None;
+        }
     }
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
@@ -4089,9 +4088,26 @@ fn writable_subranges(start: u64, len: u64) -> Option<Vec<(u64, u64)>> {
 ///   value it wrote before (a counter set to 0 again) would not go up.
 /// - Another host copy of the same bytes (a texture placed there) does not
 ///   see what shaders wrote through title memory.
+fn wc_no_back_default_from(val: Option<&std::ffi::OsStr>, test_mode: bool) -> bool {
+    match val {
+        Some(v) => v != "0",
+        None => !test_mode,
+    }
+}
+
+fn wc_no_back_min_bytes_from(val: Option<&str>, test_mode: bool) -> u64 {
+    let default_kb = if test_mode { 0 } else { 1024 };
+    val.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default_kb) * 1024
+}
+
 fn wc_no_back_cell() -> &'static std::sync::atomic::AtomicBool {
     static ON: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
-    ON.get_or_init(|| std::sync::atomic::AtomicBool::new(std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1")))
+    ON.get_or_init(|| {
+        std::sync::atomic::AtomicBool::new(wc_no_back_default_from(
+            std::env::var_os("VICTORY_WC_NO_BACK").as_deref(),
+            cfg!(test),
+        ))
+    })
 }
 
 fn wc_no_back() -> bool {
@@ -4104,14 +4120,14 @@ pub(crate) fn set_wc_no_back_live(on: bool) {
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
-/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
-/// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
-/// 2026-11-26: small results the title reads back, such as exposure, came
-/// back stale) while most of the saving is in a few ranges of hundreds of MB.
+/// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 1024 KiB default at runtime; 0 in tests).
+/// With every copy left, small results the title reads back (such as exposure)
+/// went stale, while ranges >= 1 MiB hold most of the PCIe readback traffic.
 fn wc_no_back_min() -> u64 {
     static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MIN.get_or_init(|| {
-        std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) * 1024
+        let env = std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok();
+        wc_no_back_min_bytes_from(env.as_deref(), cfg!(test))
     })
 }
 
@@ -10766,6 +10782,24 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod wc_no_back_tests {
+    use super::{wc_no_back_default_from, wc_no_back_min_bytes_from};
+    use std::ffi::OsStr;
+
+    #[test]
+    fn wc_no_back_defaults_and_cutoff_honor_runtime_and_overrides() {
+        assert!(!wc_no_back_default_from(None, true));
+        assert!(wc_no_back_default_from(None, false));
+        assert!(!wc_no_back_default_from(Some(OsStr::new("0")), false));
+        assert!(wc_no_back_default_from(Some(OsStr::new("1")), true));
+
+        assert_eq!(wc_no_back_min_bytes_from(None, true), 0);
+        assert_eq!(wc_no_back_min_bytes_from(None, false), 1024 * 1024);
+        assert_eq!(wc_no_back_min_bytes_from(Some("256"), false), 256 * 1024);
     }
 }
 

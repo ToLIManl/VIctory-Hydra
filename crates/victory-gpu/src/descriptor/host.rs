@@ -5155,12 +5155,23 @@ impl HostHeap {
         self.keep(index, kept.flatten().or(stand_in));
     }
 
+    #[cfg(test)]
+    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        self.make_listed_into(recording, words, index, None)
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
-    /// ([`ListViews`]). What is known of the record in this recording;
-    /// `None` (the slot is not made): not a view kept so.
-    pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+    /// ([`ListViews`]). When `batch` is provided, descriptor copies are queued
+    /// into it instead of issuing immediate per-slot `CopyDescriptorsSimple` calls.
+    pub(crate) fn make_listed_into(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        mut batch: Option<&mut DynamicCopyBatch>,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
@@ -5175,10 +5186,22 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at));
+            let mut emit = |made: &ListView, views: &ListViews| -> Listed {
+                let src = views.slot(made.at);
+                if let Some(batch) = batch.as_deref_mut() {
+                    self.note_written(index);
+                    batch.push(self.cpu(index), src);
+                } else {
+                    self.copy_from(index, src);
+                }
                 if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1));
+                    let twin_src = views.slot(made.at + 1);
+                    if let Some(batch) = batch.as_deref_mut() {
+                        self.note_written(self.raw + index);
+                        batch.push(self.cpu(self.raw + index), twin_src);
+                    } else {
+                        self.copy_from(self.raw + index, twin_src);
+                    }
                     self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
                 } else {
                     self.clear_twin(index);
@@ -5212,13 +5235,20 @@ impl HostHeap {
         })
     }
 
-    /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
-    /// see.
-    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    #[inline]
+    fn note_written(&self, to: u32) {
         #[cfg(feature = "diagnostics")]
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = to;
+    }
+
+    /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
+    /// see.
+    fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.note_written(to);
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -5239,7 +5269,13 @@ impl HostHeap {
 
     /// Where the raw twin of slot `index` is made.
     fn twin(&self, index: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
-        (index < self.twins.len() as u32).then(|| staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index)))
+        (index < self.twins.len() as u32).then(|| {
+            if self.is_dynamic_slot(index) {
+                self.cpu(self.raw + index)
+            } else {
+                staged(self.sampler, 1).unwrap_or_else(|| self.cpu(self.raw + index))
+            }
+        })
     }
 
     /// The raw twin of slot `index` was made by this thread ([`make_twinned`]),
@@ -5535,10 +5571,24 @@ impl HostHeap {
         true
     }
 
+    /// Whether `index` lies in this heap's exclusively-owned dynamic range
+    /// (primary slots `count..count+dynamic` or their raw twins when `raw > 0`).
+    #[inline]
+    fn is_dynamic_slot(&self, index: u32) -> bool {
+        !self.sampler
+            && ((index >= self.count && index < self.count + self.dynamic)
+                || (self.raw > 0
+                    && index >= self.raw + self.count
+                    && index < self.raw + self.count + self.dynamic))
+    }
+
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:
-    /// a slot of this thread's in a heap the card does not see
-    /// ([`staged`]), or the slot itself.
+    /// directly in the dynamic slot when exclusively owned, else a slot of this
+    /// thread's in a heap the card does not see ([`staged`]), or the slot itself.
     fn at(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        if self.is_dynamic_slot(index) {
+            return self.cpu(index);
+        }
         staged(self.sampler, 0).unwrap_or_else(|| self.cpu(index))
     }
 
@@ -5556,9 +5606,9 @@ impl HostHeap {
     }
 
     fn copy_to(&self, to: u32, which: u32) {
-        #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(to as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        self.note_written(to);
+        if self.is_dynamic_slot(to) {
+            return; // written directly in place
         }
         let (Some(from), Some(host)) = (staged(self.sampler, which), host()) else {
             return; // made in place
@@ -5927,6 +5977,63 @@ impl HostHeap {
 /// written: an RX 7900 XTX saw a texture of no size in 4 % of its reads of
 /// slots whose views a thread made over and over (the driver clears the
 /// descriptor and fills it step by step), and none in 8,500 million with the
+/// Batched CBV/SRV/UAV descriptor copies accumulated while populating dynamic
+/// descriptor tables, flushed together in one `CopyDescriptors` call.
+#[derive(Default)]
+pub(crate) struct DynamicCopyBatch {
+    dsts: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    srcs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+}
+
+impl DynamicCopyBatch {
+    /// Reset any un-flushed entries (for example after an unwind) while retaining capacity.
+    pub(crate) fn clear(&mut self) {
+        self.dsts.clear();
+        self.srcs.clear();
+    }
+
+    /// Enqueue a 1-slot CBV/SRV/UAV descriptor copy from `src` to `dst`.
+    pub(crate) fn push(&mut self, dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        self.dsts.push(dst);
+        self.srcs.push(src);
+    }
+
+    /// Flush all queued descriptor copies to the device and clear the batch.
+    pub(crate) fn flush(&mut self) {
+        let len = self.dsts.len();
+        if len == 0 {
+            return;
+        }
+        if let Some(host) = host() {
+            // SAFETY: every destination handle targets a live CBV/SRV/UAV slot on `host.device`
+            // and every source handle targets a non-shader-visible `ListViews` staging slot.
+            unsafe {
+                if len == 1 {
+                    host.device.CopyDescriptorsSimple(
+                        1,
+                        self.dsts[0],
+                        self.srcs[0],
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                } else {
+                    let count = len as u32;
+                    host.device.CopyDescriptors(
+                        count,
+                        self.dsts.as_ptr(),
+                        None,
+                        count,
+                        self.srcs.as_ptr(),
+                        None,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    );
+                }
+            }
+        }
+        self.dsts.clear();
+        self.srcs.clear();
+    }
+}
+
 /// same descriptors copied, three times as fast
 /// (`indirect::tests::descriptors_written_under_readers`). Title threads and
 /// our passes rewrite slots while submissions run whose shaders pick them;
