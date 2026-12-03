@@ -131,7 +131,7 @@ pub(super) fn give_uavs(buffers: Vec<(ID3D12Resource, u64)>) {
         }
     }
     maybe_window_trim();
-    drop(freed);
+    super::async_bury_resources(freed);
 }
 
 /// Returns `buffers` to [`UAV_SPARE`] once all currently started or queued GPU

@@ -2,80 +2,111 @@
   <img src="docs/banner.jpg" alt="VIctory-Hydra — Unified D3D12 Runtime, Shader Recompiler &amp; Engine Toolkit" width="100%">
 </p>
 
-<h1 align="center">VIctory-Hydra v2.0 (Stage 17)</h1>
+<h1 align="center">VIctory-Hydra v2.1 (Stage 18)</h1>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Platform">
   <img src="https://img.shields.io/badge/Graphics-Direct3D%2012%20(Agility%201.620.2%20%2B%20SM%206.6)-76B900?style=flat-square" alt="D3D12">
-  <img src="https://img.shields.io/badge/Release-v2.0%20(Stage%2017)-ff2e7e?style=flat-square" alt="Stage 17">
+  <img src="https://img.shields.io/badge/Release-v2.1%20(Stage%2018)-ff2e7e?style=flat-square" alt="Stage 18">
+  <img src="https://img.shields.io/badge/Boot_Time-~30s_Warm_%7C_%E2%89%A41m_Cold-00c853?style=flat-square" alt="Fast Boot">
   <img src="https://img.shields.io/badge/Language-Rust%20(MSVC%20Thin--LTO)-orange?style=flat-square" alt="Rust">
   <img src="https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square" alt="License">
 </p>
 
 <p align="center">
-  <b>Language:</b> <b>English</b> · <a href="README.ru.md">Русский (README.ru.md)</a>
+  <b>Language:</b> <b>English</b> · <a href="README.ru.md">Русский (README.ru.md)</a> · <a href="CHANGELOG.md">📜 Full Changelog</a>
 </p>
 
 <p align="center">
-  <img src="docs/progress-en.svg" alt="VIctory-Hydra v2.0 Stage 17 Progress Tracker" width="100%">
+  <img src="docs/progress-en.svg" alt="VIctory-Hydra v2.1 Stage 18 Progress Tracker" width="100%">
 </p>
 
 <p align="center">
   <a href="#quick-start"><img src="https://img.shields.io/badge/%E2%9A%A1_Quick_Start-Jump_to_Install-ff2e7e?style=for-the-badge" alt="Quick Start"></a>
   &nbsp;
-  <a href="https://github.com/ToLIManl/VIctory-Hydra/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download-v2.0_Stage_17_ZIP-00d2ff?style=for-the-badge" alt="Download v2.0 ZIP"></a>
+  <a href="https://github.com/ToLIManl/VIctory-Hydra/releases/latest"><img src="https://img.shields.io/badge/%E2%AC%87%EF%B8%8F_Download-v2.1_Stage_18_ZIP-00d2ff?style=for-the-badge" alt="Download v2.1 ZIP"></a>
   &nbsp;
   <a href="#frame-generation"><img src="https://img.shields.io/badge/%F0%9F%8E%9E_Frame_Gen-DLSS_%2B_FSR_3-ff9f43?style=for-the-badge" alt="Frame Generation"></a>
+  &nbsp;
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/%F0%9F%93%9C_Dev_History-Full_Changelog-00b894?style=for-the-badge" alt="Full Changelog"></a>
   &nbsp;
   <a href="#credits"><img src="https://img.shields.io/badge/%F0%9F%99%8F_Credits-Community-6c5ce7?style=for-the-badge" alt="Credits"></a>
 </p>
 
 ---
 
-# 🚀 MAJOR UPDATE — VIctory-Hydra v2.0 (Stage 17)
+# 🚀 MAJOR UPDATE — VIctory-Hydra v2.1 (Stage 18: 30s Fast Boot & RAM/VRAM Split)
 
 > [!IMPORTANT]
-> **MAJOR ENGINE OVERHAUL:** VIctory-Hydra v2.0 brings a completely re-engineered core runtime unified with the **Hydra Live F1 UI**, **Stage 15–17 RAGE 9 binary patches**, and **7 measured optimization waves** — preserving full console visual fidelity while slashing CPU & stutter bottlenecks!
+> ### ⚡ FASTEST BOOT INTO PLAYABLE 3D GAMEPLAY
+> - **~30 seconds warm / ≤ 1 minute cold** from double-clicking `Play-VIctory.cmd` straight into the **live 3D world with full character control** — even with the 209 GB game stored on a mechanical HDD!
+> - **Zero multi-second world-load driving freezes** thanks to the **20 GB SSD stream cache**, auto-serialized HDD reads with 4 parallel decode workers, and our new **Levels 1–3 RAM/VRAM Split Architecture**.
 
-### 📊 Measured Performance Gains (`BENCHMARK_LOG.md`)
-*Reference rig: **RTX 3060 12 GB + Ryzen 5 5600X + 32 GB RAM + HDD** (`1080p`, DLSS Performance)*
+### 🔥 What's New in v2.1 (Stage 18)
 
-| Metric | Before (Wave 3) | After (Wave 6–7) | Improvement |
+1. **⚡ Ultra-Fast ~30s Warm / ≤ 1m Cold Boot & Zero Driving Freezes**
+   - Upgraded SSD BCPack/ZLIB stream cache to **20 GB (`VICTORY_BCPACK_CACHE_MB=20480`)** with **0 evictions** + **4 parallel decode/cache workers** (`VICTORY_DSTORAGE_WORKERS=4`) while automatically serializing raw mechanical HDD disk reads (`VICTORY_DSTORAGE_HDD_SERIALIZE`).
+   - Fast shader & pipeline cache boot (`shader_cache.rs` + `Warm-Shaders.cmd`) gets you into the 3D world in **~30 seconds** after initial warmup.
+
+2. **🧠 Levels 1 + 2A + 2B + 3 — Unified-to-Discrete RAM/VRAM Split Architecture**
+   - **Level 1 (VRAM-First + Sparse CPU Mirrors):** hot shader windows go straight into fast GDDR6 VRAM (`3,200 MiB` / `84%` sweet spot on 12 GB GPUs) with automatic **20-second idle VRAM window recycling**, while read-only CPU mirrors (`VICTORY_CARD_CPU_HEAP=1`, `VICTORY_VRAM_ONLY_MIRRORS=1`) decommit to **`0 MB` RAM** (`MEM_DECOMMIT`) after upload and reclaim hot-pinned mirrors after 10s of quiet — cutting **`WDDM Shared` from `7,484 MB` down to `~2,264–2,763 MB` (−5 GB!)**.
+   - **Level 2A (Texture RAM Reclamation):** settled full-res VRAM-resident BC1–BC7 textures release their duplicate physical DDR4 RAM pages back to Windows via `kernel32!DiscardVirtualMemory` (`VICTORY_VRAM_DISCARD_TEXTURES=1`) after full 576-frame stability verification (`~400–860 MB` RAM freed).
+   - **Level 2B (Zero-Copy Overflow):** `OpenExistingHeapFromAddress1` mapped-view overflow fallback (`VICTORY_INPLACE_VIEWS=1`) strictly when local VRAM is full.
+   - **Level 3A & 3B (RAGE 9 Engine-Level Memory Control):** real title-only memory accounting in `XMemGetWorkingSetStatistics` & `GlobalMemoryStatusEx` (`VICTORY_TITLE_MEMORY_REAL=1`, fixing `26+ GB` host-commit inflation & engine underflow), plus verified Series X/S physical streaming pool control (`VICTORY_STREAM_POOL_MB`, `+0x24796bc` — full `6,236 MiB` default on 32 GB PCs, optional `4608 MiB` for 16 GB PCs without lowering graphics!).
+
+3. **🎨 Major Texture & Streaming Reliability Fixes**
+   - **8× larger `RemapQueue` (`REMAP_LIMIT`: `32,768 → 262,144`)** — slashed lost texture-memory history events by **7.6×** (`541K → 71K`) and eliminated texture queue stalls (**`0 due / oldest 0 frames ago`** vs `189 due / 221 frames ago`).
+   - Fixed VRAM texture starvation under **FSR 3 Frame Generation (`80%` VRAM cap)** (`no_room = 0`, `host_memory_pressure = 0`) and preserved all `RECHECK_FRAMES` passes so road/sign mip0 textures never get stuck blurry after HDD streaming.
+
+4. **⚡ Wave A Core & Shader Upgrades + Smart Hardware Auto-Tune & Auto-Updater**
+   - **🧠 Automatic Hardware Auto-Tune (`Auto-Tune.ps1` + `user-overrides.txt`):** automatically detects your **GPU model, exact 64-bit VRAM, CPU thread count, system RAM, and HDD vs SSD game drive** at launch to pick the optimal golden-middle settings for *your* rig (8 GB vs 12 GB vs 16–24 GB VRAM, 16 GB vs 32 GB RAM, RTX 40/50 DLSS FG vs RTX 20/30 FSR 3 FG, HDD 20 GB SSD cache vs native SSD). Override any setting cleanly in `user-overrides.txt` — survives updates!
+   - **🔔 Loading-Screen Update Alert + 1-Click `Update-VIctory.cmd`:** checks GitHub Releases asynchronously on a background thread (0 ms boot cost) and shows an update notice **only on the loading screen** (automatically hidden in 3D gameplay) if a newer version exists; double-click `Update-VIctory.cmd` to update in one click while keeping your settings.
+   - Wave32 paired-lanes DXIL lowering (`VICTORY_PAIRED_LANES=1`), zero-lock `take_blocks` (`VICTORY_EXP_TAKE_BLOCKS=1`), `SLOT_CODE_TABLE`, fence/watch/UAV-pool speedups — keeping **100% Series X visual fidelity** (RT, crisp roads, high trees, full vehicle LODs).
+
+### 📊 Measured Performance & Memory Gains
+*Reference rig: **RTX 3060 12 GB + Ryzen 5 5600X + 32 GB RAM + 2 TB HDD** (Series X profile, DLSS Performance)*
+
+| Metric | Before (v2.0 Stock Memory) | After (v2.1 Stage 18) | Improvement |
 | :--- | :---: | :---: | :---: |
-| **p10 Low FPS (Real)** | `9.9 FPS` | **`13.5 FPS`** | **+36% smoother lows** |
-| **Median FPS (Real / FSR 3 FG 2×)** | `13.6 FPS` | **`15.9 FPS` / `~32 FPS`** | **+17% real · 2× with FG** |
-| **Stutters ≥ 100 ms** | `11.9%` | **`2.6%`** | **3.5× fewer hitches** |
-| **Freezes ≥ 1,000 ms** | `1135 ms` peak | **`0` frames** (`392 ms` max) | **Zero 1-second freezes** |
-| **CPU `prep` / `refreshes` / `guard`** | `48.5 / 28.0 / 6.2 ms` | **`38.4 / 18.9 / 1.4 ms`** | **−21% / −33% / −77%** |
+| **Boot to Live 3D World** | `~2–4+ min` | **`~30 s` warm / `≤ 1 min` cold** | **Fastest boot to gameplay** |
+| **WDDM Shared RAM (PCIe Spill)** | `7,484 MB` | **`2,264–2,763 MB`** | **−4.7 to −5.2 GB saved** |
+| **VRAM Under FSR Frame Gen** | `9,110+ MB` (`no_room` 38×) | **`8,220–8,480 MB` (`no_room = 0`)** | **Zero texture-queue stalls** |
+| **Texture Queue Backlog** | `189 due (221f old)` | **`0 due (0f old)`** | **7.6× fewer remap evictions** |
+| **World-Load Driving Freezes (HDD)** | Frequent 2–5 s pauses | **`0` freezes** | **Smooth continuous driving** |
+| **Gameplay FPS (Native / FSR 3 FG 2×)** | `13.6 FPS` med | **`15.8–22.2 FPS` / `32–44 FPS`** | **Steady + higher lows** |
 
 ---
 
-### 🔥 Key Highlights
+### 🔥 Core Features Carried Over from v2.0
 
 - **🎛 Hydra Live `F1` Menu** — live-toggle **DLSS Super Resolution**, **AMD FSR 3 Frame Generation (1× ↔ 2×)**, **Reflex**, **VRS**, **Ambient / Specular / Chroma Scrub**, **Mouse Sensitivity (`0.2..3.0`)**, and **Invert Y** without restarting.
 - **🎨 Graphics Presets + `[ UNDO PRESET ]`** — dedicated preset tab (`LOW / MEDIUM / HIGH / ULTRA`) with instant one-click rollback so you never lose custom tuning.
-- **🖱 Native Mouse & Raw Keyboard Input** — instant `F1` cursor release/re-capture (`VICTORY_NATIVE_MOUSE=1`), fixed 33× sensitivity scaling bug, and Raw Keyboard Input (eliminates 30,000 `GetAsyncKeyState/s`, −0.4 CPU core).
-- **💾 HDD-Safe Streaming + 8 GB SSD Cache** — `DSTORAGE_WORKERS=1` + `DECODE_WORKERS=4` eliminates 5–10 s HDD driving pauses, paired with an 8 GB SSD BCPack stream cache and offline multi-thread `Warm-Shaders.cmd`.
+- **🖱 Native Mouse & Raw Keyboard Input** — instant `F1` cursor release/re-capture (`VICTORY_NATIVE_MOUSE=1`), fixed 33× sensitivity scaling bug, and Raw Keyboard Input (−0.4 CPU core).
+- **💾 HDD-Safe Streaming + 20 GB SSD Cache** — automatic HDD raw-read serialization with 4 parallel ZLIB/BCPack decode workers, 20 GB SSD stream cache, and offline multi-thread `Warm-Shaders.cmd`.
 
 ---
 
-### 🧪 Experimental `[EXP]` Engine Flags
-*All flags live at the bottom of `Play-VIctory.cmd`, print `[EXP]` status lines to `victory-console.log`, and can be toggled `0` / `1` independently:*
+### 🧪 Engine & Memory Flags (`Play-VIctory.cmd`)
+*All flags live in `Play-VIctory.cmd`, log their status to `victory-console.log`, and can be toggled `0` / `1` independently:*
 
 | Flag | Default | What it does |
 | :--- | :---: | :--- |
-| `VICTORY_EXP_SECTION_MB` | `16` | Splits 6.1 GiB physical allocations into 16 MiB sections, eliminating Windows kernel section-lock driving stalls |
-| `VICTORY_EXP_TITLE_SUBMIT_MERGE` | `1` | Surgical RAGE 9 `1.0.2.1` (`+0x248211b`) patch merging split cache-flush `ExecuteCommandListsX` batches into one call |
-| `VICTORY_EXP_GPU_ONLY` | `1` | Excludes the 2.2 GB GPU-only RT aliasing pool from `watch` & `Shadow::refresh` |
-| `VICTORY_EXP_DIGEST_AES` | `1` | 8-lane hardware **AES-NI** texture hashing (`70–143 GB/s` vs `23.5 GB/s`) |
-| `VICTORY_EXP_AMBIENT_CLEAN` | `1` | Prevents small secondary / PIP viewports from overwriting main GI buffers |
+| `VICTORY_CARD_CPU_HEAP` / `VICTORY_VRAM_ONLY_MIRRORS` | `1` / `1` | Level 1: VRAM-first windows + sparse `MEM_DECOMMIT` CPU mirrors with 10s idle reclaim |
+| `VICTORY_VRAM_DISCARD_TEXTURES` | `1` | Level 2A: `DiscardVirtualMemory` for settled (576f) VRAM-resident BC1–BC7 textures |
+| `VICTORY_INPLACE` | `1` | Level 2B: zero-copy overflow views when local VRAM is full |
+| `VICTORY_TITLE_MEMORY_REAL` | `1` | Level 3A: accurate title-only memory reporting to RAGE 9 (`XMemGetWorkingSetStatistics` / `GlobalMemoryStatusEx`) |
+| `VICTORY_STREAM_POOL_MB` | `0` *(6236 MiB)* | Level 3B: Series X/S RAGE 9 physical streaming pool override (`4608` recommended for 16 GB RAM PCs) |
+| `VICTORY_EXP_SECTION_MB` | `16` | Splits physical allocations into 16 MiB sections, eliminating Windows kernel section-lock stalls |
+| `VICTORY_EXP_TITLE_SUBMIT_MERGE` | `1` | RAGE 9 `1.0.2.1` (`+0x248211b`) patch merging split `ExecuteCommandListsX` batches |
+| `VICTORY_EXP_GPU_ONLY` / `VICTORY_EXP_DIGEST_AES` | `1` / `1` | Excludes 2.2 GB GPU-only RT aliasing pool from CPU watch; hardware AES-NI texture hashing |
+| `VICTORY_EXP_TAKE_BLOCKS` / `VICTORY_PAIRED_LANES` | `1` / `1` | Zero-lock block taking (`−18.9 MB/frame`) + Wave32 paired-lanes DXIL lowering |
 
 <details>
-<summary><b>🔧 Deep Technical Changelog (Waves 1–7 Architecture Details)</b></summary>
+<summary><b>🔧 Deep Technical Summary (Stage 17–18 Architecture Details)</b></summary>
 
-- **CPU & Descriptor Hot-Path:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown (`host/release.rs`, `pool.rs`), `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet` + `GROUP=512`, `HEAP_ROUND=64`, thread-local `Layout::walk` `RUNS`.
-- **Lock-Free & Sync:** lock-free `kept_raw` atomic slot check (−0.2 CPU core), `KEPT_TOUCHES` / `KEPT_LISTS` TLS reuse, `VICTORY_MAP_RUNS=1`.
-- **GPU & Memory:** `VICTORY_BVH_MISS=1` (−8–15 ms GPU), `VICTORY_STORE_BESIDE=1` (−60–77% guard fault overhead), `wholly_unmapped` >4 MB VRAM leak fix, full vehicle LODs restored (`LOD_SCALE=0.75`), Thin-LTO (`lto = "thin"`) release build.
+- **RAM/VRAM Split (Levels 1–3):** `default_window_card_mb(10..=12 GiB) = 3200 MiB` (`84%`), `card_windows_idle_ms = 20_000 ms` on ≤ 12 GiB GPUs, `CardCpu::Private` with `hot_streak >= 4` + `permanently_pinned` guard + `reclaim_idle_mirrors(10_000)`, `DiscardVirtualMemory` gated at final `RECHECK_FRAMES` pass + `used <= room_line * 88%`, `REMAP_LIMIT = 1 << 18`, `TITLE_PHYSICAL_COMMITTED` + `TITLE_VIRTUAL_COMMITTED` + `procmem::heap_bytes()` in `xmem.rs`, and `STREAM_POOL_BUDGET_SX` at `+0x24796bc` in `engine.rs`.
+- **CPU & Descriptor Hot-Path:** 2-level `Slots` summary bitmap, 8,192-slot 4-way TLS `PLACED_SHAPE_CACHE`, 3-thread `victory-aside-0..2` pool + `VICTORY_COMING_AT_SUBMIT=1`, lock-split parallel `texback::land_many` + `TICKETS` `RwLock`, async `victory-release` COM teardown, `LOOSE.read()` fast-path + 4,096-slot `FOUND` TLS cache, `xmem` O(1) `PageSet`, lock-free `kept_raw`.
+- **GPU & Shaders:** `VICTORY_BVH_MISS=1`, `VICTORY_STORE_BESIDE=1`, `VICTORY_NAN_SCRUB=1`, `wholly_unmapped` VRAM leak fix, full vehicle LODs (`LOD_SCALE=0.75`), Thin-LTO (`lto = "thin"`) release build.
 
 </details>
 
@@ -113,20 +144,22 @@ Built upon the incredible open-source VIctory community work — huge thanks to 
 ---
 
 <a id="quick-start"></a>
-## ⚡ Quick Start: How to Install & Run (v2.0 / Stage 17)
+## ⚡ Quick Start: How to Install & Run (v2.1 / Stage 18)
 
 > [!TIP]
-> **Nothing to compile — 1 ZIP archive, 4 steps to play!**
+> **Nothing to compile — 1 ZIP archive, 4 steps to play (~30s warm boot straight into the 3D world)!**
 
 ### 📦 Step 1 — Download & Extract the Single ZIP
-Download **`VIctory-Hydra-v2.0-Stage17.zip`** from the **[Latest Release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest)** and extract **all files** into your GTA 6 (`v1.0.2.1`) folder right next to `game_scarlett_master.exe`:
+Download **`VIctory-Hydra-v2.1-Stage18.zip`** from the **[Latest Release](https://github.com/ToLIManl/VIctory-Hydra/releases/latest)** and extract **all files** into your GTA 6 (`v1.0.2.1`) folder right next to `game_scarlett_master.exe`:
 
 | File inside ZIP | Purpose |
 | :--- | :--- |
-| **`victory.exe`** | VIctory-Hydra v2.0 Thin-LTO engine |
+| **`victory.exe`** | VIctory-Hydra v2.1 Thin-LTO engine (Levels 1–3 RAM/VRAM Split + Wave A) |
 | **`Setup-VIctory.cmd`** | **1-click installer** for official D3D12 Agility SDK + NVIDIA DLSS + AMD FSR 3 DLLs |
 | **`Warm-Shaders.cmd`** | *(Recommended once)* Offline multi-thread shader & pipeline precompiler |
-| **`Play-VIctory.cmd`** | Main tuned launcher (Waves 1–7 + Stage 15 RAGE 9 patches + `[EXP]` flags) |
+| **`Play-VIctory.cmd`** | Main launcher with **Smart Hardware Auto-Tune** (`Auto-Tune.ps1`), Levels 1–3 RAM/VRAM Split & RAGE 9 patches |
+| **`Update-VIctory.cmd`** | **1-click Auto-Updater** — fetches latest release from GitHub while keeping your settings |
+| **`user-overrides.txt`** | Simple key=value config to override any Auto-Tune setting without editing `.cmd` scripts |
 | **`Get-*.cmd`** | Individual standalone downloaders (`DLSS` / `FSR` / `D3D12`) |
 | **`README-INSTALL.txt`** | Quick offline install cheat-sheet |
 
@@ -142,13 +175,15 @@ Double-click **`Warm-Shaders.cmd`** to compile all `VICTORY_BVH_MISS=1` DXIL sha
 
 ### ▶ Step 4 — Launch & Tune In-Game
 Double-click **`Play-VIctory.cmd`** (if Windows SmartScreen appears, click *"More info" → "Run anyway"*).
+- After initial warmup, expect **~30 seconds** straight into the playable 3D world (≤ 1 minute cold).
 - Press **`F1`** in-game for the **Hydra Live Settings Menu** (DLSS, FSR 3 FG `1× ↔ 2×`, Graphics Presets + `[ UNDO PRESET ]`, Mouse Sensitivity).
 - Press **`F3`** in-game for the live performance stats overlay.
 
 > [!NOTE]
 > **Hardware Tips:**
-> - **SSD Users:** you can raise `VICTORY_DSTORAGE_WORKERS=2` in `Play-VIctory.cmd` (keep `1` on mechanical HDDs to prevent streaming stalls).
-> - **RTX 20 / 30 Users:** keep `VICTORY_PORT_CONSTANTS=0` (PCIe bottleneck on Ampere) and enable **FSR 3 Frame Generation** in `F1`.
+> - **HDD & SSD Users:** `Play-VIctory.cmd` auto-detects HDDs and serializes raw disk seeks while running 4 parallel SSD-cache + ZLIB/BCPack decode workers (`VICTORY_DSTORAGE_WORKERS=4`).
+> - **16 GB RAM PCs:** set `VICTORY_STREAM_POOL_MB=4608` in `Play-VIctory.cmd` to trim `−1.6 GB` directly out of RAGE 9's Series X streaming pool while keeping Series X graphics! (Leave `0` = full `6,236 MiB` on 32 GB RAM PCs.)
+> - **RTX 20 / 30 Users:** keep `VICTORY_PORT_CONSTANTS=0` and enable **FSR 3 Frame Generation** in `F1`.
 > - **RTX 40 / 50 Users:** switch `FRAME GEN TYPE` to **DLSS** in `F1`.
 
 ---
@@ -696,6 +731,29 @@ A tree of other people's work with a little on top; the history is kept.
   from a folder you supply.
 - Much of this fork's code was written with
   [Claude Code](https://claude.com/claude-code).
+
+## 📜 Development History & Update Log
+
+Want to trace the entire journey from Stage 1 to v2.1 (Stage 18)? Open the dedicated **[CHANGELOG.md](CHANGELOG.md)** page on GitHub or expand the quick timeline below:
+
+<details>
+<summary><b>🗂 Click to expand full stage-by-stage development timeline (Stages 1 → 18)</b></summary>
+
+- **🚀 v2.1 (Stage 18 — Current):** ~30s warm / ≤ 1m cold fast boot straight into the 3D world, **Levels 1 + 2A + 2B + 3 RAM/VRAM Split** (`WDDM Shared` `7.5 GB → ~2.3–2.7 GB`, sparse `MEM_DECOMMIT` mirrors + 10s idle reclaim, `DiscardVirtualMemory` texture RAM reclamation, zero-copy view overflow, real title-only `XMemGetWorkingSetStatistics`/`GlobalMemoryStatusEx`, Series X `VICTORY_STREAM_POOL_MB`), 8× `REMAP_LIMIT` (`0 due / 0f` texture queue), 20 GB SSD stream cache, Wave A optimizations.
+- **🛠 v2.0.2 (Stage 17.2):** Fixed 32 GB RAM black-screen compile deadlock (`#31`) and fresh-install SDK auto-detection (`#30`).
+- **⚡ v2.0.1 (Stage 17.1):** Wave 8 (`A1`/`A2`/`A3` zero-lock `take_blocks` + `PAIRED_LANES`), PRs `#25–#28`, `NAN_SCRUB`, unstarved pipeline workers.
+- **🔥 v2.0 (Stage 17):** Major unified overhaul — Hydra Live F1 UI, Graphics Presets + `[ UNDO PRESET ]`, live FSR 3 FG `1× ↔ 2×`, Waves 1–7 (`SECTION_MB=16`, `TITLE_SUBMIT_MERGE`, `GPU_ONLY`, `DIGEST_AES`, `AMBIENT_CLEAN`).
+- **🎛 Stage 16 / 16.1:** Modern mouse F1 GUI, GTA 5 KBM + native mouse + Raw Keyboard Input, fast Pause/Map, 8 GB SSD BCPack v2 cache, Waves 1–3A anti-stutter & memory guards.
+- **🔧 Stage 15:** Verified RAGE 9 `1.0.2.1` engine-level patches (shadows, volumetrics, trees, grass, tessellation, LODs, ring-init guard), live GPU shader-name + barrier profiler.
+- **📐 Stages 12–14:** RAGE 9 LOD/cull knobs, `split_lds` barrier elision, Enhanced Barriers, VRS Tier 2, `VICTORY_BVH_MISS=1`, one-click `Setup-VIctory.cmd`.
+- **🧱 Stages 8–10:** NVIDIA DLSS SR, AMD FSR 3 FG, `WC_NO_BACK`, batched GPU detile, WavePairs, DXIL optimizations.
+- **🌱 Stages 1–7B:** Initial unified VIctory-Hydra fork (`cool_fox` + `foxhound` + `VIctory-NVIDIA` + community runtime).
+
+➡️ **[Open full detailed CHANGELOG.md](CHANGELOG.md)**
+
+</details>
+
+---
 
 ## License
 

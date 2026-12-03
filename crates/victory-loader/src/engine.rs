@@ -266,20 +266,21 @@ pub fn asked_low_iter_tier() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off"))
 }
 
-/// Parses `VICTORY_STREAM_POOL_MB` (`1536..=3968` MiB, rounded to 16 MiB; stock Series S = `3977` MiB).
+/// Parses `VICTORY_STREAM_POOL_MB` (`1536..=6224` MiB, rounded to 16 MiB;
+/// stock Series S = `3977` MiB, stock Series X = `6236` MiB).
 pub fn parse_stream_pool_mb(spec: &str) -> Option<u32> {
     let s = spec.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" {
         return None;
     }
     let mb = s.parse::<u32>().ok()?;
-    if !(1536..=3968).contains(&mb) {
+    if !(1536..=6224).contains(&mb) {
         return None;
     }
     Some(mb & !15)
 }
 
-/// Reads `VICTORY_STREAM_POOL_MB` (Series S physical streaming pool budget in MiB, `1536..=3968`).
+/// Reads `VICTORY_STREAM_POOL_MB` (physical streaming pool budget in MiB, `1536..=6224`).
 pub fn asked_stream_pool_mb() -> Option<u32> {
     let spec = std::env::var("VICTORY_STREAM_POOL_MB").ok()?;
     let trimmed = spec.trim();
@@ -288,7 +289,7 @@ pub fn asked_stream_pool_mb() -> Option<u32> {
     }
     let val = parse_stream_pool_mb(trimmed);
     if val.is_none() {
-        eprintln!("VIctory: VICTORY_STREAM_POOL_MB={spec}: expected 0/stock or MiB 1536..=3968");
+        eprintln!("VIctory: VICTORY_STREAM_POOL_MB={spec}: expected 0/stock or MiB 1536..=6224");
     }
     val
 }
@@ -660,6 +661,16 @@ pub const WORLD_LOD_TABLE_RVA: usize = 0x7453e24;
 /// Verified image RVA of `dword_1484DCE38` (active shadow cascade count, stock `4`).
 pub const SHADOW_CASCADE_COUNT_GLOBAL_RVA: usize = 0x84dce38;
 
+/// `+0x24796bc`..`+0x24796c6` (`game_scarlett_master.exe` `1.0.2.1`):
+/// `sub_142479690` setting Series X `qword_149C3E060` (main 64 KiB physical streaming pool, stock `0x185C00000` = 6236 MiB).
+pub const STREAM_POOL_BUDGET_SX: Site = Site {
+    at: 0x24796bc,
+    what: "Series X physical streaming pool budget",
+    bytes: &[
+        0x49, 0xbb, 0x00, 0x00, 0xc0, 0x85, 0x01, 0x00, 0x00, 0x00, // mov r11, 185C00000h (6236 MiB)
+    ],
+};
+
 /// `+0x24796d3`..`+0x24796e6` (`game_scarlett_master.exe` `1.0.2.1`):
 /// `sub_142479690` setting Series S `qword_149C3E060` (main 64 KiB physical streaming pool, stock `0xF8900000` = 3977 MiB).
 pub const STREAM_POOL_BUDGET_SS: Site = Site {
@@ -753,9 +764,17 @@ pub fn ring_init_guard_call_code() -> Vec<u8> {
     code
 }
 
-/// Replacement bytes for [`STREAM_POOL_BUDGET_SS`]: sets `r9d = mb << 20` (16 MiB-aligned).
+/// Replacement bytes for [`STREAM_POOL_BUDGET_SX`]: sets `r11 = (mb & !15) << 20` (16 MiB-aligned).
+pub fn stream_pool_budget_sx_code(mb: u32) -> Vec<u8> {
+    let bytes = u64::from(mb & !15) << 20;
+    let mut code = STREAM_POOL_BUDGET_SX.bytes.to_vec();
+    code[2..10].copy_from_slice(&bytes.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`STREAM_POOL_BUDGET_SS`]: sets `r9d = mb.min(3968) << 20` (16 MiB-aligned).
 pub fn stream_pool_budget_ss_code(mb: u32) -> Vec<u8> {
-    let bytes = (mb & !15) << 20;
+    let bytes = (mb.min(3968) & !15) << 20;
     let mut code = STREAM_POOL_BUDGET_SS.bytes.to_vec();
     code[2..6].copy_from_slice(&bytes.to_le_bytes());
     code
@@ -1126,14 +1145,23 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     }
 
     if let Some(mb) = asked_stream_pool_mb() {
-        let changes = [Change {
-            site: &STREAM_POOL_BUDGET_SS,
-            code: stream_pool_budget_ss_code(mb),
-        }];
+        let changes = [
+            Change {
+                site: &STREAM_POOL_BUDGET_SX,
+                code: stream_pool_budget_sx_code(mb),
+            },
+            Change {
+                site: &STREAM_POOL_BUDGET_SS,
+                code: stream_pool_budget_ss_code(mb),
+            },
+        ];
         // SAFETY: the caller's promise.
         let done = unsafe { crate::patch::apply_set(base, size, &changes) };
         record_status("VICTORY_ENGINE_STATUS_STREAM_POOL_MB", done);
-        println!("engine         {} ({mb} MiB) at title+{:#x}: {done:?}", STREAM_POOL_BUDGET_SS.what, STREAM_POOL_BUDGET_SS.at);
+        println!(
+            "engine         Series X/S physical streaming pool budget ({mb} MiB) at title+{:#x}/{:#x}: {done:?}",
+            STREAM_POOL_BUDGET_SX.at, STREAM_POOL_BUDGET_SS.at
+        );
     }
 
     if let Some(scale) = asked_world_dist_scale() {
@@ -1323,6 +1351,7 @@ mod tests {
             &SHADOW_DIST_CASCADES,
             &FOLIAGE_LOD_TIER,
             &SUBSYSTEM_ITER_TIER,
+            &STREAM_POOL_BUDGET_SX,
             &STREAM_POOL_BUDGET_SS,
             &WORLD_LOD_DIST_SCALE,
             &SHADOW_CASCADE_COUNT,
@@ -1432,12 +1461,20 @@ mod tests {
         assert_eq!(ShadowPreset::parse("768"), Some(ShadowPreset::Micro768));
         assert_eq!(parse_stream_pool_mb("2560"), Some(2560));
         assert_eq!(parse_stream_pool_mb("2570"), Some(2560));
+        assert_eq!(parse_stream_pool_mb("4608"), Some(4608));
         assert_eq!(parse_stream_pool_mb("512"), None);
+        assert_eq!(parse_stream_pool_mb("7000"), None);
         assert_eq!(parse_world_dist_scale("0.60"), Some(0.60));
         assert_eq!(parse_world_dist_scale("1.0"), None);
         assert_eq!(parse_shadow_cascades("2"), Some(2));
         assert_eq!(parse_shadow_cascades("4"), None);
 
+        assert_eq!(STREAM_POOL_BUDGET_SX.bytes.len(), 10);
+        assert_eq!(stream_pool_budget_sx_code(4608).len(), 10);
+        assert_eq!(
+            u64::from_le_bytes(stream_pool_budget_sx_code(4608)[2..10].try_into().unwrap()),
+            4608u64 << 20
+        );
         assert_eq!(STREAM_POOL_BUDGET_SS.bytes.len(), 19);
         assert_eq!(stream_pool_budget_ss_code(2560).len(), 19);
         assert_eq!(

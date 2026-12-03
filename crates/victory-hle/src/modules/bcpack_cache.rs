@@ -36,8 +36,8 @@ const RECORD_ALIGN: u64 = 64;
 const DEFAULT_CAP_MB: u64 = 8192;
 const MIN_CAP_BYTES: u64 = 64 << 20;
 const MAX_CAP_BYTES: u64 = 64 << 30;
-/// Always leave at least 2 GiB free on the cache drive so we never fill C:.
-const MIN_DRIVE_FREE_BYTES: u64 = 2 << 30;
+/// Always leave at least 4 GiB free on the cache drive so we never fill C:.
+const MIN_DRIVE_FREE_BYTES: u64 = 4 << 30;
 /// Skip caching individual chunks larger than 32 MiB.
 const MAX_ENTRY_BYTES: usize = 32 << 20;
 /// Bound in-flight background write copies so 16 GiB RAM systems never spike.
@@ -314,10 +314,17 @@ impl BcpackCache {
             requested_cap.max(4096)
         };
 
-        let index = std::fs::read(&idx_path)
+        let mut index = std::fs::read(&idx_path)
             .ok()
             .and_then(|bytes| Index::from_bytes(&bytes, dat_len, cap_bytes))
             .unwrap_or_default();
+        // When the cache cap has grown beyond the current `.dat` file length,
+        // jump `write_pos` to the aligned end so newly added capacity fills
+        // first with zero evictions of existing cached entries.
+        let aligned_end = (dat_len + (RECORD_ALIGN - 1)) & !(RECORD_ALIGN - 1);
+        if aligned_end < cap_bytes && index.write_pos < aligned_end {
+            index.write_pos = aligned_end;
+        }
         let loaded_entries = index.by_key.len();
 
         let shared = Arc::new(Shared {
@@ -737,7 +744,7 @@ fn replace_file_atomic(src: &Path, dst: &Path) -> io::Result<()> {
 
 /// Queries `StorageDeviceSeekPenaltyProperty` (no admin rights needed) to
 /// distinguish a spinning HDD (`Some(true)`) from an SSD (`Some(false)`).
-fn drive_is_hdd(dir: &Path) -> Option<bool> {
+pub(crate) fn drive_is_hdd(dir: &Path) -> Option<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -797,6 +804,40 @@ fn drive_is_hdd(dir: &Path) -> Option<bool> {
     }
     let incurs_seek_penalty = u32::from_le_bytes(out[8..12].try_into().ok()?) != 0;
     Some(incurs_seek_penalty)
+}
+
+/// Resolves the real host path of an open `File` handle via `GetFinalPathNameByHandleW`
+/// (works for virtual game drives like `G:\levels.rpf` backed by `D:\...`) and
+/// checks whether its backing drive is a spinning HDD (`Some(true)`) or SSD (`Some(false)`).
+pub(crate) fn file_is_hdd(file: &File) -> Option<bool> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    let mut buf = vec![0u16; 512];
+    // SAFETY: valid open file handle and properly sized output buffer.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    if len == 0 {
+        return None;
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        // SAFETY: resized buffer fits the full path + NUL.
+        let len2 = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return None;
+        }
+        buf.truncate(len2);
+    } else {
+        buf.truncate(len);
+    }
+    let path = PathBuf::from(OsString::from_wide(&buf));
+    drive_is_hdd(&path)
 }
 
 fn drive_free_bytes(dir: &Path) -> Option<u64> {

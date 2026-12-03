@@ -1416,6 +1416,9 @@ struct Hosted {
     slot_returned: std::sync::atomic::AtomicU64,
     /// Whether lazy depth-UAV twin creation was already attempted.
     twin_tried: std::sync::atomic::AtomicBool,
+    /// True after XMem physical RAM pages of this settled VRAM-resident texture were
+    /// reclaimed via `DiscardVirtualMemory`; prevents VRAM eviction while still mapped.
+    ram_discarded: std::sync::atomic::AtomicBool,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1710,6 +1713,18 @@ impl Drop for Held {
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
 /// texture leaves the table before it is freed.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn phase0_tex_report() {
+    let total = TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let placed = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let made = TARGET_TEXTURES[0].load(std::sync::atomic::Ordering::Relaxed);
+    let freed = TARGET_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(
+        "PHASE0_MEM_TEXTURES: alive_textures={total}, rt_ds_uav_targets_at={targets}, placed_textures={placed}, target_tex_made={made}, target_tex_freed={freed}"
+    );
+}
+
 #[cfg(windows)]
 static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
@@ -2783,6 +2798,24 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
 }
 
+/// Returns true if a placed texture description uses a DXGI BC1–BC7 block-compressed format
+/// (streamed GPU-only textures that CPU code never paints or reads back).
+#[cfg(windows)]
+pub(crate) fn is_block_compressed(desc: &[u32; 14]) -> bool {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    matches!(d.format, 70..=84 | 94..=99)
+}
+
+/// Marks a settled VRAM-resident texture whose XMem physical RAM pages were discarded so
+/// neither idle sweeps nor `slot_evict` evict its VRAM copy while its title memory stays mapped.
+#[cfg(windows)]
+pub(crate) fn mark_ram_discarded(this: This) {
+    if !this.is_null() {
+        resource(this).host.ram_discarded.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// For the card accounting line: whether title texture `this` has a host
 /// copy now (2), had one that was let go and not made again (1), or never
 /// had one (0); the bytes (its host copy's on the card, or without one
@@ -3300,7 +3333,12 @@ pub(crate) fn let_go_idle() {
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        if used == 0
+            || !fills(&r.desc)
+            || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+            || crate::texture::host_wrote(at)
+            || (!unmapped_only && r.host.ram_discarded.load(Relaxed))
+        {
             continue;
         }
         if unmapped_only {
@@ -3736,7 +3774,7 @@ fn slot_evict(video: Option<[u64; 4]>, idle_ms: u64, frames: u64, flush: u8) -> 
     for &at in all.iter() {
         // SAFETY: as in `let_go_idle`.
         let r = unsafe { &*(at as *const Resource) };
-        if !fills(&r.desc) || crate::texture::host_wrote(at) {
+        if !fills(&r.desc) || crate::texture::host_wrote(at) || r.host.ram_discarded.load(Relaxed) {
             continue;
         }
         let back = r.host.slot_returned.load(Relaxed);
@@ -4600,6 +4638,7 @@ fn hand_out_resource(
             slot_evicted: std::sync::atomic::AtomicU64::new(0),
             slot_returned: std::sync::atomic::AtomicU64::new(0),
             twin_tried: std::sync::atomic::AtomicBool::new(false),
+            ram_discarded: std::sync::atomic::AtomicBool::new(false),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).

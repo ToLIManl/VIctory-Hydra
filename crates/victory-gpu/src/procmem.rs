@@ -51,6 +51,11 @@ pub fn heap_block(size: usize, made: bool) {
     }
 }
 
+/// Total live bytes allocated through the title's `XMemAlloc` heap path.
+pub fn heap_bytes() -> u64 {
+    HEAP_BLOCKS[1].load(Relaxed)
+}
+
 /// A section of physical pages of `bytes` bytes was made.
 pub fn section_made(bytes: u64) {
     SECTIONS[0].fetch_add(1, Relaxed);
@@ -84,6 +89,9 @@ pub(crate) struct Census {
     pub(crate) image: u64,
     /// The largest regions at host addresses: address, bytes, kind.
     pub(crate) biggest: Vec<(usize, u64, Kind)>,
+    /// Histogram of host-address (`>= HOST`) `MEM_PRIVATE` regions:
+    /// `[<64K, 64K..1M, 1M..16M, >=16M]` as `(count, bytes)`.
+    pub(crate) host_private_buckets: [(u64, u64); 4],
 }
 
 /// Sorts committed `regions` by owner; `in_title` says whether an address
@@ -95,7 +103,20 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
         let title = r.kind != Kind::Image && in_title(r.base);
         match (r.kind, title) {
             (Kind::Private, true) => c.private[0] += r.size,
-            (Kind::Private, false) => c.private[1] += r.size,
+            (Kind::Private, false) => {
+                c.private[1] += r.size;
+                let idx = if r.size < (64 << 10) {
+                    0
+                } else if r.size < (1 << 20) {
+                    1
+                } else if r.size < (16 << 20) {
+                    2
+                } else {
+                    3
+                };
+                c.host_private_buckets[idx].0 += 1;
+                c.host_private_buckets[idx].1 += r.size;
+            }
             (Kind::Mapped, true) => c.mapped[0] += r.size,
             (Kind::Mapped, false) => c.mapped[1] += r.size,
             (Kind::Image, _) => c.image += r.size,
@@ -224,17 +245,24 @@ fn log() {
     let (free, _) = system_memory();
     let [shaders, shader_bytes, translated, translated_bytes, library, saved, trimmed] = crate::pipeline::kept();
     let copies = crate::shadow::live_copies();
+    let reclaimed_mirrors = (
+        crate::shadow::RECLAIMED_MIRROR_COUNT.load(Relaxed),
+        crate::shadow::RECLAIMED_MIRROR_BYTES.load(Relaxed),
+        crate::shadow::PRIVATE_CPU_BYTES.load(Relaxed),
+    );
     let staging = crate::texture::live_staging_bytes();
     let [lists_held, lists_held_bytes] = [crate::host::ALIVE[6].load(Relaxed), crate::host::ALIVE[7].load(Relaxed)];
     let heap = [HEAP_BLOCKS[0].load(Relaxed), HEAP_BLOCKS[1].load(Relaxed)];
     let sections = [SECTIONS[0].load(Relaxed), SECTIONS[1].load(Relaxed)];
     // The pipeline library's file is mapped: file pages, not commit.
     let mapped_other = census.mapped[1].saturating_sub(library);
-    // Ours, in the process's own commit. The texture staging and the upload
-    // buffers are the card driver's (system memory it shares with the card).
-    let ours = shader_bytes + translated_bytes + copies[1] + heap[1];
-    let found = census.private[0] + census.mapped[0] + ours;
+    // Ours, in the process's own private commit. Note: `census.mapped[0]` is
+    // `MEM_MAPPED` (XMem pagefile sections), not `MEM_PRIVATE` (`PagefileUsage`).
+    let ours = shader_bytes + translated_bytes + reclaimed_mirrors.2 + heap[1];
+    let found = census.private[0] + ours;
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
+    let tex_discarded = crate::discarded_texture_ram_stats();
+    let b = census.host_private_buckets;
     let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
         format!(
@@ -255,9 +283,10 @@ fn log() {
         n = N.fetch_add(1, Relaxed) + 1,
         "process memory: {} MB private by the system ({} MB in memory), {} MB committed found by address in {} regions \
          ({} ms): at console addresses (the title's own) {} MB private and {} MB mapped ({} sections made, {} MB \
-         reserved), at host addresses {} MB private (the layer's heap, stacks, the driver) and {} MB mapped (without the \
-         pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
-         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB), XMem \
+         reserved), at host addresses {} MB private [<64K: {} / {} MB, 64K-1M: {} / {} MB, 1M-16M: {} / {} MB, >=16M: {} / {} MB] \
+         and {} MB mapped (without the pipeline library's file, {} MB), images {} MB; the PC has {} MB free | held by us, in the process: shader \
+         containers {} ({} MB), translated shaders {} ({} MB host code), host copies of title memory {} ({} MB; \
+         VRAM-only mirrors decommitted: {} / {} MB, private CPU mirrors committed: {} MB), XMem texture RAM discarded: {} / {} MB (gates={:?} xmem={:?}), XMem \
          heap blocks {} ({} MB); the pipeline library file {} MB, last save {} MB, {} MB let go from memory | in the \
          PC's memory shared with the card: staging of textures {} MB, upload buffers held by lists {} ({} MB) | named \
          {} MB, unnamed {} MB of the private bytes; largest at host addresses: {}{heaps}",
@@ -271,6 +300,10 @@ fn log() {
         sections[0],
         mb(sections[1]),
         mb(census.private[1]),
+        b[0].0, mb(b[0].1),
+        b[1].0, mb(b[1].1),
+        b[2].0, mb(b[2].1),
+        b[3].0, mb(b[3].1),
         mb(mapped_other),
         mb(library),
         mb(census.image),
@@ -281,6 +314,13 @@ fn log() {
         mb(translated_bytes),
         copies[0],
         mb(copies[1]),
+        reclaimed_mirrors.0,
+        mb(reclaimed_mirrors.1),
+        mb(reclaimed_mirrors.2),
+        tex_discarded.0,
+        mb(tex_discarded.1),
+        tex_discarded.2,
+        crate::discard_xmem_sub_stats(),
         heap[0],
         mb(heap[1]),
         mb(library),

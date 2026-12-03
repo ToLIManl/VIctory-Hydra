@@ -49,6 +49,21 @@ if not exist "%RUNNER%" (
     exit /b 2
 )
 
+:: ---- 0a. Load optional user-overrides.txt (always wins over Auto-Tune & defaults) ----
+if exist "%ROOT%\user-overrides.txt" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%ROOT%\user-overrides.txt") do (
+        if not "%%~A"=="" if not defined %%~A set "%%~A=%%~B"
+    )
+)
+
+:: ---- 0b. Smart Hardware Auto-Tune (GPU/VRAM/CPU/RAM/HDD-SSD -> golden middle) ----
+if not defined VICTORY_AUTO_TUNE set "VICTORY_AUTO_TUNE=1"
+if "%VICTORY_AUTO_TUNE%"=="1" if exist "%ROOT%\Auto-Tune.ps1" (
+    for /f "usebackq tokens=1,* delims==" %%A in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\Auto-Tune.ps1" "%VICTORY_GAME_DIR%"`) do (
+        if not "%%~A"=="" if not defined %%~A set "%%~A=%%~B"
+    )
+)
+
 :: Isolated paths (never clobbers cool_fox-main settings, logs, or shader cache)
 if not defined VICTORY_CONSOLE set "VICTORY_CONSOLE=series-x"
 if not defined VICTORY_NATIVE_1440P set "VICTORY_NATIVE_1440P=0"
@@ -141,6 +156,10 @@ if not defined VICTORY_CARD_REHASH_RUNS set "VICTORY_CARD_REHASH_RUNS=1"
 if not defined VICTORY_JOIN_COPIES set "VICTORY_JOIN_COPIES=1"
 if not defined VICTORY_WIDE_BACK set "VICTORY_WIDE_BACK=1"
 if not defined VICTORY_CARD_BUFFERS_MIN_KB set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+if not defined VICTORY_CARD_CPU_HEAP set "VICTORY_CARD_CPU_HEAP=1"
+if not defined VICTORY_VRAM_ONLY_MIRRORS set "VICTORY_VRAM_ONLY_MIRRORS=1"
+if not defined VICTORY_VRAM_DISCARD_TEXTURES set "VICTORY_VRAM_DISCARD_TEXTURES=1"
+if not defined VICTORY_INPLACE set "VICTORY_INPLACE=1"
 if not defined VICTORY_RESIDENCY_HIGH set "VICTORY_RESIDENCY_HIGH=1"
 if not defined VICTORY_WAIT_SPIN set "VICTORY_WAIT_SPIN=0"
 if not defined VICTORY_PASSES_HOT set "VICTORY_PASSES_HOT=1"
@@ -169,6 +188,8 @@ if not defined VICTORY_BVH_MISS set "VICTORY_BVH_MISS=1"
 if not defined VICTORY_LEAVE_OUT set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
 if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
 if not defined VICTORY_NAN_SCRUB set "VICTORY_NAN_SCRUB=1"
+if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=511"
+if not defined VICTORY_FAST_FLOAT set "VICTORY_FAST_FLOAT=1"
 if not defined VICTORY_PIPELINE_BOOK set "VICTORY_PIPELINE_BOOK=1"
 if not defined VICTORY_PIPELINE_PREFETCH set "VICTORY_PIPELINE_PREFETCH=1"
 if not defined VICTORY_PIPELINE_WAIT_SHARED set "VICTORY_PIPELINE_WAIT_SHARED=1"
@@ -195,12 +216,11 @@ if not defined VICTORY_LEVELS_ON_DEMAND set "VICTORY_LEVELS_ON_DEMAND=auto"
 if not defined VICTORY_GPU_DETILE set "VICTORY_GPU_DETILE=1"
 if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 if not defined VICTORY_SHOW_AFTER set "VICTORY_SHOW_AFTER=1"
-:: HDD-optimal: 1 sequential reader (zero head thrashing!) + 4 parallel CPU decoders
-if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=1"
-if not defined VICTORY_DSTORAGE_DECODE_WORKERS set "VICTORY_DSTORAGE_DECODE_WORKERS=4"
+:: HDD-optimal: 4 workers decode ZLIB/BCPack & read SSD cache in parallel; raw HDD disk reads auto-serialize per drive
+if not defined VICTORY_DSTORAGE_WORKERS set "VICTORY_DSTORAGE_WORKERS=4"
 :: Reuse existing BCPack/ZLIB SSD cache if present, otherwise store under VICTORY_CACHE_DIR\bcpack-cache
 if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=1"
-if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=8192"
+if not defined VICTORY_BCPACK_CACHE_MB set "VICTORY_BCPACK_CACHE_MB=20480"
 if not defined VICTORY_BCPACK_CACHE_DIR (
     if exist "%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache" (
         set "VICTORY_BCPACK_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache"
@@ -211,14 +231,19 @@ if not defined VICTORY_BCPACK_CACHE_DIR (
 :: Auto-skip startup logos & non-looping intro Bink movies
 if not defined VICTORY_SKIP_BINK set "VICTORY_SKIP_BINK=1"
 
-:: ---- 5b. Stage 15 RAGE 9 Binary Patches (cuts ~40% of draws, shadows & tessellation without blur) ----
-if not defined VICTORY_VOLUMETRIC_QUALITY set "VICTORY_VOLUMETRIC_QUALITY=0"
+:: ---- 5b. Stage 15 RAGE 9 Binary Patches (high fidelity: keep road deepsurface/tessellation & crisp trees) ----
+if not defined VICTORY_VOLUMETRIC_QUALITY set "VICTORY_VOLUMETRIC_QUALITY=1"
 if not defined VICTORY_TREE_TESS set "VICTORY_TREE_TESS=0"
-if not defined VICTORY_TREE_QUALITY set "VICTORY_TREE_QUALITY=med"
+if not defined VICTORY_TREE_QUALITY set "VICTORY_TREE_QUALITY=high"
 if not defined VICTORY_GRASS_SHADOWS set "VICTORY_GRASS_SHADOWS=0"
 if not defined VICTORY_SHADOW_EXTRAS set "VICTORY_SHADOW_EXTRAS=0"
-if not defined VICTORY_TESS_LOW set "VICTORY_TESS_LOW=1"
+if not defined VICTORY_TESS_LOW set "VICTORY_TESS_LOW=0"
 if not defined VICTORY_RING_INIT_GUARD set "VICTORY_RING_INIT_GUARD=1"
+:: Level 3 RAM/VRAM Split: real title-only XMem accounting (`VICTORY_TITLE_MEMORY_REAL=1`).
+:: Stock Series X physical streaming pool (6236 MiB) stays intact on 32 GB RAM PCs so RAGE 9
+:: never evicts streamed road mip0 / vehicle LOD0 back to HDD; set VICTORY_STREAM_POOL_MB=4608 on 16 GB PCs.
+if not defined VICTORY_TITLE_MEMORY_REAL set "VICTORY_TITLE_MEMORY_REAL=1"
+if not defined VICTORY_STREAM_POOL_MB set "VICTORY_STREAM_POOL_MB=0"
 
 :: ---- 6. Crisp Visuals, Input & Pacing (F1 victory-settings.txt overrides these) ----
 if not defined VICTORY_AMBIENT set "VICTORY_AMBIENT=0.9"
@@ -252,12 +277,13 @@ if not defined VICTORY_EXP_TAKE_BLOCKS set "VICTORY_EXP_TAKE_BLOCKS=1"
 if not defined VICTORY_PAIRED_LANES set "VICTORY_PAIRED_LANES=1"
 
 echo ============================================================================
-echo  VIctory-Hydra v2.0.2 (Stage 17.2)
+echo  VIctory-Hydra v2.1 (Stage 18 — 30s Fast Boot ^& RAM/VRAM Split)
 echo  Game    : %VICTORY_GAME_DIR%
+if defined VICTORY_AUTOTUNE_SUMMARY echo  AutoTune: %VICTORY_AUTOTUNE_SUMMARY%
 echo  DLSS SDK: %VICTORY_STREAMLINE_DIR%
 echo  FSR3 SDK: %VICTORY_FIDELITYFX_DIR%
 echo  Console : %VICTORY_CONSOLE%   Diag Log: %VICTORY_DIAG_LOG_PATH%
-echo  Tip     : Press F1 in-game for DLSS / FSR 3 FG / Presets / Sensitivity
+echo  Tip     : Press F1 in-game for Menu ^| Edit user-overrides.txt to customize
 echo ============================================================================
 cd /d "%ROOT%"
 "%RUNNER%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console %VICTORY_CONSOLE% --execute %*

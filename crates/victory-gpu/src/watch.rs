@@ -137,6 +137,7 @@ fn next_asking() -> u64 {
 /// the time follows the megabytes, not the number of askings), to find the
 /// few pages `crate::memory` itself had just written.
 static OWNED: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+static HAS_OWNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether memory of ours is taken out of the kernel's askings when its
 /// owner tells its writes (`VICTORY_MEMORY_OWNED=0`: asked of the kernel, as
@@ -155,6 +156,7 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
     }
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.push((start / PAGE, (start + len) / PAGE));
+    HAS_OWNED.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
@@ -162,10 +164,14 @@ pub(crate) fn own(start: usize, len: usize) -> bool {
 pub(crate) fn disown(start: usize) {
     let mut owned = OWNED.write().unwrap_or_else(|e| e.into_inner());
     owned.retain(|r| r.0 != start / PAGE);
+    HAS_OWNED.store(!owned.is_empty(), std::sync::atomic::Ordering::Release);
 }
 
 /// Whether the pages `[first, last)` lie in one range that is [`own`]ed.
 fn owned(first: usize, last: usize) -> bool {
+    if !HAS_OWNED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
     owned_in(&owned, first, last)
 }
@@ -176,7 +182,20 @@ fn owned_in(owned: &[(usize, usize)], first: usize, last: usize) -> bool {
 }
 
 fn owned_snapshot() -> Vec<(usize, usize)> {
+    if !HAS_OWNED.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
     OWNED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Reusable snapshot of [`OWNED`] into `out` (zero allocation & zero lock when empty).
+pub(crate) fn owned_snapshot_into(out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    if !HAS_OWNED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let owned = OWNED.read().unwrap_or_else(|e| e.into_inner());
+    out.extend_from_slice(&owned);
 }
 
 /// The owner of memory wrote `[at, at + len)` of it: noted as a write found
@@ -258,10 +277,13 @@ pub(crate) fn is_kept() -> bool {
 }
 
 /// Snapshot of the current `ahead` page ranges into a reusable buffer so
-/// batched `nothing_new_with` checks avoid locking [`JOURNAL`] or allocating.
-pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) {
+/// batched `nothing_new_fast` / `writes_fast_into` checks avoid locking
+/// [`JOURNAL`] or allocating. Returns `j.ahead_asked`.
+pub(crate) fn ahead_snapshot_into(out: &mut Vec<(usize, usize)>) -> u64 {
     out.clear();
-    out.extend_from_slice(&journal().ahead);
+    let j = journal();
+    out.extend_from_slice(&j.ahead);
+    j.ahead_asked
 }
 
 /// 3-level lock-free page-write epoch table mirroring [`Journal::written`] for 128 TiB of 64 KiB pages.
@@ -387,6 +409,67 @@ impl PageEpochs {
             }
         }
         true
+    }
+
+    /// Collects all non-zero `(page, epoch)` entries in `first..last` into `out`
+    /// completely lock-free, mirroring `Journal::written.range(first..last)`.
+    fn collect_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
+        use std::sync::atomic::Ordering::Acquire;
+        out.clear();
+        let end = last.min(Self::MAX_PAGES);
+        if first >= end {
+            return;
+        }
+        if end == first + 1 {
+            let l0 = first >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let leaf_ptr = mid[(first >> Self::L1_SHIFT) & (Self::L1_LEN - 1)].load(Acquire);
+            if leaf_ptr.is_null() {
+                return;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let leaf = unsafe { &*leaf_ptr };
+            let w = leaf[first & (Self::L2_LEN - 1)].load(Acquire);
+            if w != 0 {
+                out.push((first, w));
+            }
+            return;
+        }
+        let mut page = first;
+        while page < end {
+            let l0 = page >> Self::L0_SHIFT;
+            let mid_ptr = self.0[l0].load(Acquire);
+            if mid_ptr.is_null() {
+                page = ((l0 + 1) << Self::L0_SHIFT).min(end);
+                continue;
+            }
+            // SAFETY: non-null and permanently allocated.
+            let mid = unsafe { &*mid_ptr };
+            let l0_end = ((l0 + 1) << Self::L0_SHIFT).min(end);
+            while page < l0_end {
+                let l1 = (page >> Self::L1_SHIFT) & (Self::L1_LEN - 1);
+                let l1_end = (((page >> Self::L1_SHIFT) + 1) << Self::L1_SHIFT).min(l0_end);
+                let leaf_ptr = mid[l1].load(Acquire);
+                if leaf_ptr.is_null() {
+                    page = l1_end;
+                    continue;
+                }
+                // SAFETY: non-null and permanently allocated.
+                let leaf = unsafe { &*leaf_ptr };
+                while page < l1_end {
+                    let w = leaf[page & (Self::L2_LEN - 1)].load(Acquire);
+                    if w != 0 {
+                        out.push((page, w));
+                    }
+                    page += 1;
+                }
+            }
+        }
     }
 }
 
@@ -1408,6 +1491,45 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     writes_with(start, end, guarded, |pages| pages.map(|(&p, &w)| (p, w)).collect())
 }
 
+/// Zero-lock, zero-allocation fast path for [`writes`] when a batch has already
+/// snapshotted `ahead` (with its `ahead_asked` epoch) and `owned` and called
+/// `heap_hooks::tell_watch()` once. Reads page epochs directly from lock-free
+/// [`WRITTEN_EPOCHS`] into `out`; falls back to [`writes`] only if the range
+/// is not covered by `ahead`, `owned`, or `published`.
+pub(crate) fn writes_fast_into(
+    ahead: &[(usize, usize)],
+    ahead_asked: u64,
+    owned: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    guarded: bool,
+    out: &mut Vec<(usize, u64)>,
+) -> Option<u64> {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if last <= PageEpochs::MAX_PAGES {
+        if ahead_contains(ahead, first, last) {
+            WRITTEN_EPOCHS.collect_into(first, last, out);
+            return Some(ahead_asked);
+        }
+        if owned_in(owned, first, last) {
+            WRITTEN_EPOCHS.collect_into(first, last, out);
+            return Some(next_asking());
+        }
+        if guarded && published_after_tell(start, end) {
+            #[cfg(feature = "diagnostics")]
+            {
+                tally(2, 1);
+                crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
+            }
+            WRITTEN_EPOCHS.collect_into(first, last, out);
+            return Some(next_asking());
+        }
+    }
+    let (now, vec) = writes(start, end, guarded)?;
+    *out = vec;
+    Some(now)
+}
+
 /// Asks the same journal as [`writes`] when only the presence of a newer
 /// write matters. Texture refreshes avoid collecting the page records.
 pub(crate) fn writes_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
@@ -1551,6 +1673,36 @@ pub(crate) fn nothing_new_single(
     }
     let known = known || owned(first, last);
     if !known && !ahead_contains(&journal().ahead, first, last) {
+        return false;
+    }
+    let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {
+        return false;
+    };
+    WRITTEN_EPOCHS.all_within(first, last, taken, ranged)
+}
+
+/// Completely lock-free batch [`nothing_new_with`]: caller has already invoked
+/// `crate::heap_hooks::tell_watch()`, `ahead_snapshot_into`, and
+/// `owned_snapshot_into` once before scanning a batch of spans.
+/// Acquires zero locks and performs zero `tell_watch()` checks per span.
+#[inline]
+pub(crate) fn nothing_new_fast(
+    ahead: &[(usize, usize)],
+    owned: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    base: usize,
+    copied_at: &[std::sync::atomic::AtomicU64],
+    ranged: u64,
+) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    let known = published_after_tell(start, end);
+    #[cfg(feature = "diagnostics")]
+    if known {
+        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+    }
+    let known = known || owned_in(owned, first, last);
+    if !known && !ahead_contains(ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied_at.get(from..last - base)) else {

@@ -120,9 +120,19 @@ fn build() -> [u8; 32] {
         // Which group barriers wait is part of the translation too.
         bytes.push(victory_shader::emit::group_sync());
         // So are the switches that pick the form of a translation ([`KEYED`]).
+        #[cfg(feature = "diagnostics")]
+        let bypass_active = phase0_bypass_active();
+        #[cfg(not(feature = "diagnostics"))]
+        let bypass_active = false;
         for name in KEYED {
             bytes.extend_from_slice(name.as_bytes());
-            append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
+            if bypass_active && matches!(name, "VICTORY_PAIRED_FOR" | "VICTORY_WAVE_PAIR_NOT" | "VICTORY_WAVE_PAIR") {
+                append_setting_value(&mut bytes, None);
+            } else if bypass_active && name == "VICTORY_PAIRED_LANES" {
+                append_setting_value(&mut bytes, Some(std::ffi::OsStr::new("1")));
+            } else {
+                append_setting_value(&mut bytes, std::env::var_os(name).as_deref());
+            }
         }
         // `VICTORY_BVH_MISS` is in that list by its value, but whether rays
         // miss every node is that and the title's builder being off
@@ -171,6 +181,13 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::constants_raw() {
             bytes.extend_from_slice(b"VICTORY_PORT_CBV=1");
         }
+        // Fast-float lowering / DXIL FastMathFlags (`VICTORY_FAST_FLOAT`).
+        // Keyed only when non-zero so default caches stay valid.
+        let ff = victory_shader::emit::fast_float();
+        if ff != 0 {
+            bytes.extend_from_slice(b"VICTORY_FAST_FLOAT=");
+            bytes.extend_from_slice(&ff.to_le_bytes());
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
@@ -190,6 +207,60 @@ fn append_setting_value(bytes: &mut Vec<u8>, value: Option<&std::ffi::OsStr>) {
         bytes.extend_from_slice(value.as_encoded_bytes());
     }
     bytes.push(0);
+}
+
+#[cfg(feature = "diagnostics")]
+fn phase0_bypass_list() -> &'static Vec<String> {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_PHASE0_SHADER_BYPASS")
+            .unwrap_or_default()
+            .split([',', ';', ' '])
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| s.len() >= 8)
+            .collect()
+    })
+}
+
+#[cfg(feature = "diagnostics")]
+fn phase0_bypass_active() -> bool {
+    !phase0_bypass_list().is_empty()
+}
+
+#[cfg(feature = "diagnostics")]
+fn phase0_should_bypass(container: &[u8]) -> bool {
+    let list = phase0_bypass_list();
+    if list.is_empty() {
+        return false;
+    }
+    let hex = blake3::hash(container).to_hex();
+    let h = hex.as_str();
+    list.iter().any(|p| h.starts_with(p.as_str()))
+}
+
+#[cfg(feature = "diagnostics")]
+fn phase0_maybe_dump_container(container: &[u8]) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        let d = std::env::var_os("VICTORY_DUMP_CONTAINERS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)?;
+        let _ = std::fs::create_dir_all(&d);
+        Some(d)
+    }) else {
+        return;
+    };
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let hash = blake3::hash(container).to_hex()[..16].to_owned();
+    let seen = SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    {
+        let mut g = seen.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.insert(hash.clone()) {
+            return;
+        }
+    }
+    let path = dir.join(format!("{hash}.bin"));
+    if !path.exists() {
+        let _ = std::fs::write(&path, container);
+    }
 }
 
 /// What tells one set of translations from another ([`build`]).
@@ -360,10 +431,26 @@ fn shader_variant_as(container: &[u8], link: Option<MeshLink<'_>>, masked: bool)
         .map_err(|e| e.to_string())
     };
     let key = variant_key(build(), link.as_ref(), masked);
-    let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &key, container, translate),
-        None => translate(container),
-    }?;
+    #[cfg(feature = "diagnostics")]
+    let bypass_this = if link.is_none() {
+        phase0_maybe_dump_container(container);
+        phase0_should_bypass(container)
+    } else {
+        false
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let bypass_this = false;
+    let shader = if bypass_this {
+        let hash = blake3::hash(container).to_hex();
+        let sh = translate(container)?;
+        tracing::info!(shader = %&hash[..16], stage = ?sh.stage, dxil_bytes = sh.dxil.len(), "PHASE0_SHADER_BYPASS translated uncached");
+        sh
+    } else {
+        match CACHE.get() {
+            Some(cache) => cached(cache, &key, container, translate),
+            None => translate(container),
+        }?
+    };
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
@@ -953,6 +1040,7 @@ mod tests {
             "VICTORY_RDNA_FLOAT",
             // #404: keyed only when on, beside VICTORY_BVH_NO_HIT.
             "VICTORY_PORT_CBV",
+            "VICTORY_FAST_FLOAT",
         ];
         // What it says or writes out beside a translation, the host it is told
         // of (`host_settings` holds what it learns of it), where its tools are,

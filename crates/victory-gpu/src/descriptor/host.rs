@@ -1120,7 +1120,10 @@ pub(crate) fn page_written(at: usize, len: usize) {
 
 /// Recent title memory mappings, unmaps and writes, shared by all view heaps.
 static REMAPPED: Mutex<RemapQueue> = Mutex::new(RemapQueue::new());
-const REMAP_LIMIT: usize = 1 << 15;
+/// 262,144 entries (~6 MB cap): eliminates the 540K+ history evictions observed
+/// during HDD streaming bursts so `refresh_remapped` does not force spurious
+/// full-heap rescans (`stale=4-6 ms/frame`) or stall mip0 texture updates.
+const REMAP_LIMIT: usize = 1 << 18;
 
 struct RemapQueue {
     ranges: VecDeque<(u64, (u64, u64))>,

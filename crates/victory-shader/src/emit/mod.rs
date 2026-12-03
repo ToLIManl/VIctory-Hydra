@@ -580,6 +580,53 @@ pub mod rdna {
     pub const ALL: u32 = 15;
 }
 
+/// Bitmask for `VICTORY_FAST_FLOAT` (off by default, `0`):
+/// - `1` / `all` -> `ALL` (`63`): full fast-float bundle for NVIDIA/non-RDNA hosts
+/// - `safe` -> `39` (`LEGACY | FMAD | FMF_SAFE | RDNA_ALL`)
+/// - explicit bitmask (decimal or `0x` hex) for bisection.
+pub mod fast_float {
+    /// Emit plain `fmul` / `fmad` for `v_mul_legacy_f32`, `v_mac_legacy_f32`, `v_mad_legacy_f32`.
+    pub const LEGACY: u32 = 1;
+    /// Emit `dx.op.tertiary.f32(FMad)` for `v_mac_f32`, `v_mad_f32`, `v_madak_f32`, `v_madmk_f32`.
+    pub const FMAD: u32 = 2;
+    /// Emit LLVM 3.7 FastMathFlags `0x19` (`UnsafeAlgebra | NoSignedZeros | AllowReciprocal`) on FP binops.
+    pub const FMF_SAFE: u32 = 4;
+    /// Emit LLVM 3.7 FastMathFlags `0x1f` (`fast`, standard HLSL default without `precise`) on FP binops.
+    pub const FMF_FULL: u32 = 8;
+    /// Compact `trig_turns` without zero/half-turn select guards.
+    pub const TRIG: u32 = 16;
+    /// Enable `rdna_float` rewrites (`MAX_MIN | LEGACY | MED3 | FRACT`) on non-RDNA hosts too.
+    pub const RDNA_ALL: u32 = 32;
+    pub const ALL: u32 = LEGACY | FMAD | FMF_SAFE | FMF_FULL | TRIG | RDNA_ALL;
+    pub const SAFE: u32 = LEGACY | FMAD | FMF_SAFE | RDNA_ALL;
+}
+
+/// Active `VICTORY_FAST_FLOAT` bitmask (0 when unset or `"0"`).
+pub fn fast_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let raw = std::env::var("VICTORY_FAST_FLOAT").ok();
+        match raw.as_deref().map(str::trim) {
+            None | Some("") | Some("0") => 0,
+            Some("1") | Some("all") => fast_float::ALL,
+            Some("safe") => fast_float::SAFE,
+            other => parse_set(other, 0, fast_float::ALL),
+        }
+    })
+}
+
+/// LLVM 3.7 `FUNC_CODE_INST_BINOP` fast-math flags byte for floating-point binary ops.
+pub(crate) fn fast_float_fmf() -> u8 {
+    let bits = fast_float();
+    if bits & fast_float::FMF_FULL != 0 {
+        0x1f
+    } else if bits & fast_float::FMF_SAFE != 0 {
+        0x19
+    } else {
+        0
+    }
+}
+
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
 /// testing.
 fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {

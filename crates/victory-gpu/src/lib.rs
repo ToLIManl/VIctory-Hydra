@@ -257,6 +257,88 @@ fn world_reached(before: u64, drawn: u64) -> bool {
 
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+
+#[cfg(windows)]
+static DISCARD_PHYSICAL_HOOK: std::sync::OnceLock<fn(usize, usize, fn(u64, u64) -> bool) -> u64> =
+    std::sync::OnceLock::new();
+#[cfg(windows)]
+static DISCARDED_TEXTURE_RAM_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(windows)]
+static DISCARDED_TEXTURE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Diagnostic counters for Level 2A texture discard gates:
+/// `[attempts, not_placed_or_mip, not_bc, shadow_overlap, xmem_zero, discarded_ok]`.
+#[cfg(windows)]
+pub(crate) static DISCARD_GATES: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Sub-gate counters inside `xmem::discard_vram_resident_pages`:
+/// `[lock_busy, no_slice, aliases_bad, shadow_alias, mbi_not_rw, discard_err, ok_pages, sample_val]`.
+#[cfg(windows)]
+static DISCARD_XMEM_SUB: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(windows)]
+pub fn note_discard_xmem_sub(idx: usize, val: u64) {
+    if let Some(slot) = DISCARD_XMEM_SUB.get(idx) {
+        if idx == 7 {
+            slot.store(val, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            slot.fetch_add(val, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn discard_xmem_sub_stats() -> [u64; 8] {
+    std::array::from_fn(|i| DISCARD_XMEM_SUB[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Registers the XMem hook that discards physical RAM pages of settled VRAM-resident textures.
+#[cfg(windows)]
+pub fn use_discard_physical_pages(f: fn(usize, usize, fn(u64, u64) -> bool) -> u64) {
+    let _ = DISCARD_PHYSICAL_HOOK.set(f);
+}
+
+/// Whether settled VRAM-resident textures reclaim their XMem physical RAM via `DiscardVirtualMemory`
+/// (`VICTORY_VRAM_DISCARD_TEXTURES=1`, on by default unless set to `0`).
+#[cfg(windows)]
+pub(crate) fn vram_discard_textures_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VRAM_DISCARD_TEXTURES").is_none_or(|v| v != "0");
+        if on {
+            tracing::info!("VRAM-resident XMem texture RAM reclamation active (VICTORY_VRAM_DISCARD_TEXTURES=1)");
+        }
+        on
+    })
+}
+
+/// Discards strictly interior whole 64 KiB XMem physical pages for a settled VRAM-resident texture.
+#[cfg(windows)]
+pub(crate) fn discard_physical_pages(start: usize, end: usize) -> u64 {
+    if !vram_discard_textures_on() {
+        return 0;
+    }
+    let Some(&hook) = DISCARD_PHYSICAL_HOOK.get() else {
+        return 0;
+    };
+    let freed = hook(start, end, crate::shadow::overlaps_any);
+    if freed > 0 {
+        DISCARDED_TEXTURE_RAM_BYTES.fetch_add(freed, std::sync::atomic::Ordering::Relaxed);
+        DISCARDED_TEXTURE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    freed
+}
+
+/// `(textures_discarded, total_bytes_discarded, [attempts, mip_or_unknown, not_bc, shadow_overlap, xmem_zero, ok])`.
+#[cfg(windows)]
+pub(crate) fn discarded_texture_ram_stats() -> (u64, u64, [u64; 6]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (
+        DISCARDED_TEXTURE_COUNT.load(Relaxed),
+        DISCARDED_TEXTURE_RAM_BYTES.load(Relaxed),
+        std::array::from_fn(|i| DISCARD_GATES[i].load(Relaxed)),
+    )
+}
 #[cfg(windows)]
 pub use shadow::{
     title_memory_gpu_readonly, title_memory_gpu_writable, title_memory_write_combined,

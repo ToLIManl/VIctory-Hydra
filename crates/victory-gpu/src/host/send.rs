@@ -170,9 +170,9 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 fn kept() -> u64 {
     match (on_card(), crate::residency::small_host_ram()) {
         (true, true) => 64 << 20,
-        (true, false) => 256 << 20,
-        (false, true) => 128 << 20,
-        (false, false) => 768 << 20,
+        (true, false) => 128 << 20,
+        (false, true) => 64 << 20,
+        (false, false) => 192 << 20,
     }
 }
 
@@ -220,9 +220,14 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    // By doubles up to 128 MiB so steady submissions reuse spares; above that
+    // round to 32 MiB instead of doubling (avoiding a 4 GiB allocation on a
+    // 2.1 GiB first-frame VRAM window burst).
+    let size = if size <= 128 << 20 {
+        size.max(8 << 20).next_power_of_two()
+    } else {
+        size.next_multiple_of(32 << 20)
+    };
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -278,6 +283,10 @@ pub(super) struct Own {
 fn beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+}
+
+pub(super) fn beside_on() -> bool {
+    beside()
 }
 
 /// Runs whose pairs are one piece of work.

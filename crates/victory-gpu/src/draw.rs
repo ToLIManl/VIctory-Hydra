@@ -4281,6 +4281,46 @@ impl State {
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
+                    // Level 2A: once a full-res (first_mip == 0) BC1–BC7 streamed placed texture
+                    // has survived ALL scheduled rechecks (`looks >= 4`, 576 frames / ~28s unchanged
+                    // so HDD-streamed mip0 arrivals are never missed) and is not aliased by any
+                    // Shadow buffer, discard its XMem physical RAM frames (`DiscardVirtualMemory`).
+                    // Pause pinning new textures when VRAM is already >= 88% of `room_line` so
+                    // `slot_evict` always retains evictable headroom on 12 GB GPUs under Frame Gen.
+                    let final_recheck = usize::from(looks) + 1 >= RECHECK_FRAMES.len();
+                    let vram_headroom_ok = crate::host::host()
+                        .and_then(|h| h.video_memory())
+                        .is_none_or(|[budget, used, ..]| used <= crate::resource::room_line(budget) * 88 / 100);
+                    if looks != PAINTED
+                        && final_recheck
+                        && len >= (64 << 10)
+                        && vram_headroom_ok
+                        && crate::vram_discard_textures_on()
+                    {
+                        crate::DISCARD_GATES[0].fetch_add(1, Ordering::Relaxed);
+                        if let Some(View::Placed(false, resource, desc)) =
+                            heap.handle(index).and_then(crate::descriptor::view)
+                            && resource[0] != 1
+                            && crate::resource::first_mip(&desc) == 0
+                            && let Some(res) = crate::resource::placed_known(
+                                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                                &resource,
+                            )
+                        {
+                            if !crate::resource::is_block_compressed(&resource) {
+                                crate::DISCARD_GATES[2].fetch_add(1, Ordering::Relaxed);
+                            } else if crate::shadow::overlaps_any(at, at.saturating_add(len)) {
+                                crate::DISCARD_GATES[3].fetch_add(1, Ordering::Relaxed);
+                            } else if crate::discard_physical_pages(at as usize, at.saturating_add(len) as usize) > 0 {
+                                crate::resource::mark_ram_discarded(res);
+                                crate::DISCARD_GATES[5].fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                crate::DISCARD_GATES[4].fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            crate::DISCARD_GATES[1].fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     let next = if looks == PAINTED && painted_every() > 0 {
                         Some((painted_every(), PAINTED))
                     } else {

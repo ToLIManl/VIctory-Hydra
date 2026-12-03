@@ -1,0 +1,43 @@
+# ============================================================================
+# VIctory-Hydra — Personal Overrides (user-overrides.txt)
+# ============================================================================
+# Play-VIctory.cmd automatically detects your GPU, VRAM, CPU threads, RAM,
+# and HDD/SSD to choose the optimal golden-middle settings for your PC.
+#
+# To override ANY setting without editing Play-VIctory.cmd, simply remove
+# the leading "#" on a line below and save! Your settings survive updates.
+#
+# Play-VIctory.cmd сам определяет видеокарту, VRAM, процессор, ОЗУ и HDD/SSD
+# и подбирает золотую середину под твой ПК.
+# Чтобы вручную переопределить любой параметр — просто убери "#" в начале
+# строки и сохрани файл (он сохраняется при обновлении через Update-VIctory.cmd).
+# ============================================================================
+
+# --- Disable Hardware Auto-Tune (0 = use static defaults instead) ---
+# VICTORY_AUTO_TUNE=0
+
+# --- Disable loading-screen update check (0 = offline / never check GitHub) ---
+# VICTORY_UPDATE_CHECK=0
+
+# --- Console profile: series-x (high fidelity) or series-s (lighter, for 8 GB GPUs) ---
+# VICTORY_CONSOLE=series-x
+
+# --- RAGE 9 Physical Streaming Pool (0 = stock 6236 MiB; 4608 = saves 1.6 GB RAM on 16 GB PCs) ---
+# VICTORY_STREAM_POOL_MB=0
+
+# --- VRAM Window Budget in MiB (1024 for 8 GB GPU, 3200 for 12 GB GPU, 3584+ for 16+ GB GPU) ---
+# VICTORY_CARD_WINDOWS_MB=3200
+
+# --- Idle VRAM window recycle in ms (20000 = 20s on <=12 GB GPUs; 0 = off on 16+ GB GPUs) ---
+# VICTORY_CARD_WINDOWS_IDLE_MS=20000
+
+# --- Frame Generation backend (RTX 40/50: FRAMEGEN=1; RTX 20/30: FSR_FRAMEGEN=1) ---
+# VICTORY_FRAMEGEN=0
+# VICTORY_FSR_FRAMEGEN=1
+
+# --- DirectStorage decode workers & SSD BCPack stream cache size (MB) ---
+# VICTORY_DSTORAGE_WORKERS=4
+# VICTORY_BCPACK_CACHE_MB=20480
+
+# --- Pipeline compiler background workers (2 for 4C/8T, 4 for 6C/12T, 6 for 8C/16T+) ---
+# VICTORY_PIPELINE_WORKERS=4

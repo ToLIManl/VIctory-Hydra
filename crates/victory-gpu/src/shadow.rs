@@ -128,12 +128,55 @@ pub(crate) struct Shadow {
 /// and advantyx/VIctyx 7f5497c8. The GPU reads the submission's snapshot, so a two-sided
 /// shadow's CPU mirror can use pageable process memory. Single-sided buffers
 /// and the upload checker still need a D3D12 resource.
+///
+/// Level 1 RAM/VRAM Split (`VICTORY_VRAM_ONLY_MIRRORS`, on by default with
+/// `VICTORY_CARD_CPU_HEAP=1`): read-only `Card` windows reserve their CPU mirror
+/// (`MEM_RESERVE`), commit only dirty pages during `Shadow::copy`, and `MEM_DECOMMIT`
+/// immediately after `send::take` snapshots the dirty bytes into the submission's
+/// upload buffer — keeping ~2.5–3.0 GiB of VRAM windows at 0 MB RAM commit/working set.
 enum CardCpu {
     Shared(ID3D12Resource),
-    Private { address: usize, size: u64 },
+    Private {
+        address: usize,
+        size: u64,
+        /// True if this mirror was allocated as a read-only sparse-eligible mirror (windows >= 64 KiB
+        /// or large title buffers >= 256 KiB). Non-reclaimable mirrors stay committed for life.
+        reclaimable: bool,
+        /// True while this mirror is in VRAM-only sparse mode (decommitted between uploads).
+        sparse: std::sync::atomic::AtomicBool,
+        /// Permanently set `true` if shaders write to this shadow or readback/writeback touches it;
+        /// prevents periodic idle reclaim from ever decommitting it.
+        permanently_pinned: std::sync::atomic::AtomicBool,
+        /// Currently committed bytes for this mirror (protected by `Shadow::copy_lock` on transitions).
+        committed: AtomicU64,
+        /// Frame number when this mirror was last decommitted (`0` if never).
+        last_decommit_frame: AtomicU64,
+        /// `crate::host::moment()` timestamp when CPU bytes were last modified/committed.
+        last_dirty_ms: AtomicU64,
+        /// Consecutive quick-recommit streak (re-committed within 4 frames of decommit);
+        /// once `>= 4`, this mirror auto-pins while active, and idle-reclaims after 10s of quiet.
+        hot_streak: std::sync::atomic::AtomicU32,
+    },
 }
 
 pub(crate) static PRIVATE_CPU_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RECLAIMED_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(crate) static RECLAIMED_MIRROR_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn vram_only_mirrors() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = CardCpu::private_enabled()
+            && !send_changed()
+            && std::env::var_os("VICTORY_VRAM_ONLY_MIRRORS").is_none_or(|v| v != "0");
+        if enabled {
+            tracing::info!(
+                "VRAM-only read-only window mirrors active (VICTORY_CARD_CPU_HEAP=1, VICTORY_VRAM_ONLY_MIRRORS=1): CPU mirrors decommit to 0 MB after upload"
+            );
+        }
+        enabled
+    })
+}
 
 impl CardCpu {
     fn private_enabled() -> bool {
@@ -141,17 +184,205 @@ impl CardCpu {
     }
 
     fn allocate(size: u64) -> Option<(Self, *mut u8)> {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        Self::allocate_mode(size, false)
+    }
+
+    fn allocate_mode(size: u64, allow_sparse: bool) -> Option<(Self, *mut u8)> {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+        };
         if Self::private_enabled() {
-            // SAFETY: fresh, zero-filled process pages owned until this mirror drops.
-            let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+            // Never sparse-decommit tiny <64 KiB mirrors: syscalls & TLB shootdowns outweigh RAM saved.
+            let sparse = allow_sparse && size >= (64 << 10) && vram_only_mirrors();
+            let (alloc_type, protect) = if sparse {
+                (MEM_RESERVE, PAGE_NOACCESS)
+            } else {
+                (MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+            };
+            // SAFETY: fresh process virtual range owned until this mirror drops.
+            let data = unsafe { VirtualAlloc(std::ptr::null(), usize::try_from(size).ok()?, alloc_type, protect) };
             if !data.is_null() {
-                PRIVATE_CPU_BYTES.fetch_add(size, Ordering::Relaxed);
-                return Some((Self::Private { address: data as usize, size }, data.cast()));
+                let committed = if sparse { 0 } else { size };
+                if committed != 0 {
+                    PRIVATE_CPU_BYTES.fetch_add(committed, Ordering::Relaxed);
+                } else {
+                    RECLAIMED_MIRROR_BYTES.fetch_add(size, Ordering::Relaxed);
+                    RECLAIMED_MIRROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+                return Some((
+                    Self::Private {
+                        address: data as usize,
+                        size,
+                        reclaimable: sparse,
+                        sparse: std::sync::atomic::AtomicBool::new(sparse),
+                        permanently_pinned: std::sync::atomic::AtomicBool::new(!sparse),
+                        committed: AtomicU64::new(committed),
+                        last_decommit_frame: AtomicU64::new(0),
+                        last_dirty_ms: AtomicU64::new(crate::host::moment()),
+                        hot_streak: std::sync::atomic::AtomicU32::new(0),
+                    },
+                    data.cast(),
+                ));
             }
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         Some((Self::Shared(buffer), data))
+    }
+
+    fn is_sparse(&self) -> bool {
+        match self {
+            Self::Private { sparse, .. } => sparse.load(Ordering::Acquire),
+            Self::Shared(_) => false,
+        }
+    }
+
+    fn is_hot_dynamic(&self) -> bool {
+        match self {
+            Self::Private { hot_streak, .. } => hot_streak.load(Ordering::Relaxed) >= 4,
+            Self::Shared(_) => false,
+        }
+    }
+
+    fn touch_dirty(&self) {
+        if let Self::Private { last_dirty_ms, .. } = self {
+            last_dirty_ms.store(crate::host::moment(), Ordering::Relaxed);
+        }
+    }
+
+    /// Ensures `[off, end)` (rounded to 4 KiB pages) is committed before writing.
+    /// Caller holds `Shadow::copy_lock` (or exclusive access during init).
+    fn commit_range(&self, off: usize, end: usize) {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let Self::Private { address, size, sparse, committed, last_decommit_frame, last_dirty_ms, hot_streak, .. } = self else {
+            return;
+        };
+        if off < end {
+            last_dirty_ms.store(crate::host::moment(), Ordering::Relaxed);
+        }
+        if !sparse.load(Ordering::Acquire) || off >= end {
+            return;
+        }
+        let max = *size as usize;
+        let lo = (off & !(KERNEL_PAGE - 1)).min(max);
+        let hi = end.next_multiple_of(KERNEL_PAGE).min(max);
+        if lo >= hi {
+            return;
+        }
+        // SAFETY: `lo..hi` lies strictly within the `MEM_RESERVE` range owned by this `CardCpu`.
+        let ok = unsafe { VirtualAlloc((*address + lo) as *mut _, hi - lo, MEM_COMMIT, PAGE_READWRITE) };
+        if !ok.is_null() {
+            let prev = committed.load(Ordering::Relaxed);
+            let next = (prev + (hi - lo) as u64).min(*size);
+            if next > prev {
+                committed.store(next, Ordering::Relaxed);
+                PRIVATE_CPU_BYTES.fetch_add(next - prev, Ordering::Relaxed);
+                if prev == 0 {
+                    let last = last_decommit_frame.load(Ordering::Relaxed);
+                    let now = crate::frame::current();
+                    // Only count distinct consecutive frames (ignore multi-submission bursts within 1 frame).
+                    if last != 0 && now > last && now.saturating_sub(last) <= 4 {
+                        hot_streak.fetch_add(1, Ordering::Relaxed);
+                    } else if now > last {
+                        hot_streak.store(0, Ordering::Relaxed);
+                    }
+                    RECLAIMED_MIRROR_BYTES.fetch_sub(*size, Ordering::Relaxed);
+                    RECLAIMED_MIRROR_COUNT.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    /// Commits the whole mirror and exits sparse mode.
+    /// When `permanent` is `true` (shader writes / readback / stores-kept), the mirror can never
+    /// be reclaimed by periodic idle sweeps; when `false` (temporary hot-dynamic pin), it can
+    /// return to sparse mode once idle for `idle_ms`.
+    /// Returns `true` if it transitioned from sparse -> committed (caller should refresh bytes).
+    fn pin_all_mode(&self, permanent: bool) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
+        let Self::Private { address, size, sparse, permanently_pinned, committed, last_dirty_ms, .. } = self else {
+            return false;
+        };
+        if permanent {
+            permanently_pinned.store(true, Ordering::Release);
+        }
+        last_dirty_ms.store(crate::host::moment(), Ordering::Relaxed);
+        if !sparse.load(Ordering::Acquire) {
+            return false;
+        }
+        // SAFETY: commits the entire owned `MEM_RESERVE` range.
+        let ok = unsafe { VirtualAlloc(*address as *mut _, *size as usize, MEM_COMMIT, PAGE_READWRITE) };
+        if ok.is_null() {
+            return false;
+        }
+        let prev = committed.swap(*size, Ordering::Relaxed);
+        if *size > prev {
+            PRIVATE_CPU_BYTES.fetch_add(*size - prev, Ordering::Relaxed);
+        }
+        if prev == 0 {
+            RECLAIMED_MIRROR_BYTES.fetch_sub(*size, Ordering::Relaxed);
+            RECLAIMED_MIRROR_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+        sparse.store(false, Ordering::Release);
+        true
+    }
+
+    #[cfg(test)]
+    fn pin_all(&self) -> bool {
+        self.pin_all_mode(true)
+    }
+
+    fn needs_permanent_pin(&self) -> bool {
+        match self {
+            Self::Private { permanently_pinned, .. } => !permanently_pinned.load(Ordering::Acquire),
+            Self::Shared(_) => false,
+        }
+    }
+
+    /// Reclaims a hot-pinned read-only mirror back to 0 MB RAM once it has been completely quiet
+    /// for at least `idle_ms` milliseconds and `idle_frames` frames. Caller holds `Shadow::copy_lock`.
+    fn reclaim_if_idle(&self, idle_ms: u64, idle_frames: u64) -> u64 {
+        let Self::Private { reclaimable, sparse, permanently_pinned, committed, last_dirty_ms, hot_streak, .. } = self else {
+            return 0;
+        };
+        if !*reclaimable || permanently_pinned.load(Ordering::Acquire) {
+            return 0;
+        }
+        if committed.load(Ordering::Relaxed) == 0 {
+            return 0;
+        }
+        if !crate::host::long_ago(last_dirty_ms.load(Ordering::Relaxed), idle_ms, idle_frames) {
+            return 0;
+        }
+        hot_streak.store(0, Ordering::Relaxed);
+        sparse.store(true, Ordering::Release);
+        self.decommit_all()
+    }
+
+    /// Decommits all physical RAM & commit charge for a clean read-only sparse mirror.
+    /// Caller holds `Shadow::copy_lock` and verified no dirty ranges or active readers exist.
+    fn decommit_all(&self) -> u64 {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, VirtualFree};
+        let Self::Private { address, size, sparse, committed, last_decommit_frame, .. } = self else {
+            return 0;
+        };
+        if !sparse.load(Ordering::Acquire) {
+            return 0;
+        }
+        let prev = committed.load(Ordering::Relaxed);
+        if prev == 0 {
+            return 0;
+        }
+        // SAFETY: decommits pages inside the owned `MEM_RESERVE` range while keeping virtual address valid.
+        let ok = unsafe { VirtualFree(*address as *mut _, *size as usize, MEM_DECOMMIT) };
+        if ok != 0 {
+            committed.store(0, Ordering::Relaxed);
+            last_decommit_frame.store(crate::frame::current().max(1), Ordering::Relaxed);
+            PRIVATE_CPU_BYTES.fetch_sub(prev, Ordering::Relaxed);
+            RECLAIMED_MIRROR_BYTES.fetch_add(*size, Ordering::Relaxed);
+            RECLAIMED_MIRROR_COUNT.fetch_add(1, Ordering::Relaxed);
+            return prev;
+        }
+        0
     }
 
     fn shared(&self) -> Option<&ID3D12Resource> {
@@ -161,11 +392,17 @@ impl CardCpu {
 
 impl Drop for CardCpu {
     fn drop(&mut self) {
-        if let Self::Private { address, size } = self {
+        if let Self::Private { address, size, sparse, committed, .. } = self {
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            let prev = committed.load(Ordering::Relaxed);
+            if prev != 0 {
+                PRIVATE_CPU_BYTES.fetch_sub(prev, Ordering::Relaxed);
+            } else if sparse.load(Ordering::Relaxed) {
+                RECLAIMED_MIRROR_BYTES.fetch_sub(*size, Ordering::Relaxed);
+                RECLAIMED_MIRROR_COUNT.fetch_sub(1, Ordering::Relaxed);
+            }
             // SAFETY: the base of this mirror's VirtualAlloc reservation, released once.
             unsafe { VirtualFree(*address as *mut _, 0, MEM_RELEASE) };
-            PRIVATE_CPU_BYTES.fetch_sub(*size, Ordering::Relaxed);
         }
     }
 }
@@ -175,10 +412,19 @@ impl Drop for CardCpu {
 fn buffer_sides(size: u64, make_card: fn(u64) -> Option<ID3D12Resource>, counted: &AtomicU64)
     -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)>
 {
+    buffer_sides_mode(size, make_card, counted, false)
+}
+
+fn buffer_sides_mode(
+    size: u64,
+    make_card: fn(u64) -> Option<ID3D12Resource>,
+    counted: &AtomicU64,
+    allow_sparse: bool,
+) -> Option<(ID3D12Resource, *mut u8, Option<CardCpu>)> {
     let host = host()?;
     if CardCpu::private_enabled() {
         if let Some(gpu) = make_card(size) {
-            if let Some((cpu, data)) = CardCpu::allocate(size) {
+            if let Some((cpu, data)) = CardCpu::allocate_mode(size, allow_sparse) {
                 return Some((gpu, data, Some(cpu)));
             }
             counted.fetch_sub(size, Ordering::Relaxed);
@@ -671,7 +917,8 @@ fn window_card_most() -> u64 {
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
         Some(mb) if mb >= 20 * 1024 => 5120,
-        Some(mb) if mb > 12 * 1024 => 2560,
+        Some(mb) if mb > 12 * 1024 => 3584,
+        Some(mb) if mb >= 10 * 1024 => 3200,
         Some(mb) if mb >= 8 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -698,6 +945,7 @@ fn default_window_card_percent(budget: u64) -> u64 {
     match budget >> 20 {
         mb if mb >= 20 * 1024 => 91,
         mb if mb > 12 * 1024 => 89,
+        mb if mb >= 10 * 1024 => 84,
         _ => 80,
     }
 }
@@ -1018,7 +1266,13 @@ static WINDOW_ROOM_REFUSED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 fn card_windows_idle_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        if let Some(ms) = std::env::var("VICTORY_CARD_WINDOWS_IDLE_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            return ms;
+        }
+        // On <= 12 GiB VRAM cards, recycle idle VRAM windows after 20s so newly streamed
+        // world & vehicle textures never hit `no room, new textures wait` under FSR Frame Gen.
+        let budget_mb = crate::host::host().and_then(|h| h.video_memory()).map(|[b, ..]| b >> 20);
+        if budget_mb.is_some_and(|mb| mb <= 12 * 1024) { 20_000 } else { 0 }
     })
 }
 
@@ -4888,6 +5142,84 @@ fn trim(windows: impl Iterator<Item = (u64, u64, [u64; 2], bool)>) -> [u64; 3] {
 /// For the memory line: the windows let go since the start and their
 /// bytes, and of the bytes of the windows alive, how many lie between the
 /// lowest and the highest address ever asked for in each.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn phase0_mem_report() {
+    let mut gpu_only_c = 0u64;
+    let mut gpu_only_b = 0u64;
+    let mut uav_c = 0u64;
+    let mut uav_b = 0u64;
+    let mut uav_copied = 0u64;
+    let mut uav_card = 0u64;
+    let mut ro_big_c = 0u64;
+    let mut ro_big_b = 0u64;
+    let mut ro_big_copied = 0u64;
+    let mut ro_big_card = 0u64;
+    let mut ro_sm_c = 0u64;
+    let mut ro_sm_b = 0u64;
+    let mut ro_sm_copied = 0u64;
+    {
+        let bufs = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for e in bufs.values() {
+            let Some(s) = e.shadow.as_ref() else { continue };
+            if !seen.insert(Arc::as_ptr(s) as usize) {
+                continue;
+            }
+            let pages = s.copied.iter().filter(|at| at.load(Ordering::Relaxed) != 0).count() as u64;
+            let copied_b = (pages * PAGE as u64).min(s.len);
+            let carded = s.card.is_some() || s.mapped;
+            if crate::watch::gpu_only(s.start as usize, s.start.saturating_add(s.len) as usize) {
+                gpu_only_c += 1;
+                gpu_only_b += s.len;
+            } else if s.written.load(Ordering::Relaxed) {
+                uav_c += 1;
+                uav_b += s.len;
+                uav_copied += copied_b;
+                if carded { uav_card += s.len; }
+            } else if s.len > 256 * 1024 {
+                ro_big_c += 1;
+                ro_big_b += s.len;
+                ro_big_copied += copied_b;
+                if carded { ro_big_card += s.len; }
+            } else {
+                ro_sm_c += 1;
+                ro_sm_b += s.len;
+                ro_sm_copied += copied_b;
+            }
+        }
+    }
+    let mut lw_w_c = 0u64;
+    let mut lw_w_b = 0u64;
+    let mut lw_ro_c = 0u64;
+    let mut lw_ro_b = 0u64;
+    let mut lw_card_b = 0u64;
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let mut seen = std::collections::HashSet::new();
+        for s in loose.values().filter(|s| seen.insert(Arc::as_ptr(s) as usize)) {
+            if s.written.load(Ordering::Relaxed) {
+                lw_w_c += 1;
+                lw_w_b += s.len;
+            } else {
+                lw_ro_c += 1;
+                lw_ro_b += s.len;
+            }
+            if s.card.is_some() || s.mapped {
+                lw_card_b += s.len;
+            }
+        }
+    }
+    let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
+    tracing::info!(
+        "PHASE0_MEM_SHADOWS: buffers[gpu_only={} ({:.1}MB), uav_written={} ({:.1}MB, copied={:.1}MB, card={:.1}MB), ro_gt256k={} ({:.1}MB, copied={:.1}MB, card={:.1}MB), ro_le256k={} ({:.1}MB, copied={:.1}MB)] loose_windows[written={} ({:.1}MB), ro={} ({:.1}MB), card={:.1}MB]",
+        gpu_only_c, mb(gpu_only_b),
+        uav_c, mb(uav_b), mb(uav_copied), mb(uav_card),
+        ro_big_c, mb(ro_big_b), mb(ro_big_copied), mb(ro_big_card),
+        ro_sm_c, mb(ro_sm_b), mb(ro_sm_copied),
+        lw_w_c, mb(lw_w_b), lw_ro_c, mb(lw_ro_b), mb(lw_card_b)
+    );
+}
+
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) fn windows() -> [u64; 3] {
     let asked: u64 = {
@@ -4991,6 +5323,57 @@ pub(crate) fn let_go_idle() {
         // Nothing runs now and nothing names it: freed at once unless a
         // submission is running after all.
         crate::host::retire(shadow);
+    }
+    reclaim_idle_mirrors(10_000);
+}
+
+/// Periodically decommits hot-pinned read-only `CardCpu::Private` mirrors that have had no CPU
+/// writes for `idle_ms` milliseconds, keeping DDR4 RAM free across long drives without per-frame
+/// VirtualAlloc/VirtualFree churn.
+fn reclaim_idle_mirrors(idle_ms: u64) {
+    if !vram_only_mirrors() {
+        return;
+    }
+    let mut candidates: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for s in loose.values() {
+            if s.card.is_some() && !s.written.load(Ordering::Relaxed) && !s.changes_only.load(Ordering::Relaxed) {
+                candidates.push(s.clone());
+            }
+        }
+    }
+    {
+        let buffers = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        for entry in buffers.values() {
+            if let Some(s) = &entry.shadow
+                && s.card.is_some()
+                && !s.written.load(Ordering::Relaxed)
+                && !s.changes_only.load(Ordering::Relaxed)
+            {
+                candidates.push(s.clone());
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::with_capacity(candidates.len());
+    let mut freed = 0u64;
+    let mut count = 0u64;
+    for s in candidates {
+        if !seen.insert(Arc::as_ptr(&s) as usize) {
+            continue;
+        }
+        let bytes = s.reclaim_idle_mirror(idle_ms, 8);
+        if bytes > 0 {
+            freed += bytes;
+            count += 1;
+        }
+    }
+    if freed > 0 {
+        tracing::debug!(
+            reclaimed_mirrors = count,
+            reclaimed_mb = freed >> 20,
+            "idle read-only CPU mirrors decommitted back to 0 MB RAM"
+        );
     }
 }
 
@@ -5394,11 +5777,13 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back_cutoff().is_some_and(|min| self.len >= min) || self.mapped && !self.window)
             && self.write_combined()
         {
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
+            self.pin_cpu_mirror();
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
+        self.pin_cpu_mirror();
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
@@ -5416,7 +5801,8 @@ impl Shadow {
         if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
             && self.write_combined()
         {
-            self.written.store(true, Ordering::Relaxed);
+            self.written.store(true, Ordering::Release);
+            self.pin_cpu_mirror();
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
@@ -5445,7 +5831,8 @@ impl Shadow {
                 }
             }
             if !ranges.is_empty() {
-                self.written.store(true, Ordering::Relaxed);
+                self.written.store(true, Ordering::Release);
+                self.pin_cpu_mirror();
                 for (a, b) in ranges {
                     #[cfg(feature = "diagnostics")]
                     crate::host::wide_write(a, b - a, pipeline);
@@ -5454,7 +5841,8 @@ impl Shadow {
             }
             return;
         }
-        self.written.store(true, Ordering::Relaxed);
+        self.written.store(true, Ordering::Release);
+        self.pin_cpu_mirror();
         #[cfg(feature = "diagnostics")]
         crate::host::wide_write(address, len, pipeline);
         list.defer_gpu_write(self, address as usize, len as usize);
@@ -6272,13 +6660,35 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        let n = self.update_ranges(address, len);
+        let n = self.update_ranges(address, len, None);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n
     }
 
-    fn update_ranges(&self, address: usize, len: usize) -> usize {
+    /// Lock-free batched [`Shadow::update`] using pre-snapshotted `ahead`
+    /// (with `ahead_asked`) and `owned` ranges so dirty refreshes avoid
+    /// locking `JOURNAL` / `OWNED` or allocating a per-call `written` Vec.
+    pub(crate) fn update_fast(
+        &self,
+        ahead: &[(usize, usize)],
+        ahead_asked: u64,
+        owned: &[(usize, usize)],
+        address: usize,
+        len: usize,
+    ) -> usize {
+        let n = self.update_ranges(address, len, Some((ahead, ahead_asked, owned)));
+        #[cfg(feature = "diagnostics")]
+        crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
+        n
+    }
+
+    fn update_ranges(
+        &self,
+        address: usize,
+        len: usize,
+        snap: Option<(&[(usize, usize)], u64, &[(usize, usize)])>,
+    ) -> usize {
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -6305,17 +6715,17 @@ impl Shadow {
                 let (mut at, mut bytes) = (from, 0);
                 for (a, e) in busy {
                     if a > at {
-                        bytes += self.update_free(at, a);
+                        bytes += self.update_free(at, a, snap);
                     }
                     at = at.max(e);
                 }
                 if at < to {
-                    bytes += self.update_free(at, to);
+                    bytes += self.update_free(at, to, snap);
                 }
                 return bytes;
             }
         }
-        self.update_free(from, to)
+        self.update_free(from, to, snap)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
@@ -6409,6 +6819,42 @@ impl Shadow {
         same
     }
 
+    /// Zero-lock batch [`Shadow::nothing_new`] using pre-snapshotted `ahead` and
+    /// `owned` lists (and a single `heap_hooks::tell_watch()` done once per flush).
+    #[inline]
+    pub(crate) fn nothing_new_fast(
+        &self,
+        ahead: &[(usize, usize)],
+        owned: &[(usize, usize)],
+        address: usize,
+        len: usize,
+    ) -> bool {
+        if self.place.is_some() {
+            return true;
+        }
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let (from, to) = (address.max(start), (address + len).min(end));
+        if from >= to {
+            return true;
+        }
+        if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
+            return false;
+        }
+        let same = crate::watch::nothing_new_fast(ahead, owned, from, to, start / PAGE, &self.copied, self.ranged_lockfree(from, to));
+        #[cfg(feature = "diagnostics")]
+        if same {
+            use crate::copystat::{C, add};
+            add(C::Checked, (to - from) as u64);
+            add(C::Unchanged, (to - from) as u64);
+        }
+        same
+    }
+
     /// Lock-free SeqLock read of `ranged` for [`Shadow::nothing_new_with`].
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
         loop {
@@ -6449,16 +6895,37 @@ impl Shadow {
     }
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(
+        &self,
+        from: usize,
+        to: usize,
+        snap: Option<(&[(usize, usize)], u64, &[(usize, usize)])>,
+    ) -> usize {
+        thread_local! {
+            static WRITTEN_BUF: std::cell::RefCell<Vec<(usize, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let copied_opt = WRITTEN_BUF.with_borrow_mut(|written| {
+                let now = match snap {
+                    Some((ahead, ahead_asked, owned)) => {
+                        crate::watch::writes_fast_into(ahead, ahead_asked, owned, from, to, true, written)?
+                    }
+                    None => {
+                        let (now, vec) = crate::watch::writes(from, to, true)?;
+                        *written = vec;
+                        now
+                    }
+                };
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
                     self.watched.store(next, Ordering::Relaxed);
                 }
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, written);
+                Some(copied)
+            });
+            if let Some(copied) = copied_opt {
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -6847,7 +7314,7 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let Some(card) = self.card.as_ref().filter(|_| self.changes_only.load(Ordering::Relaxed) || send_changed()) else {
-            if known && self.card.is_some() && !crate::host::upcheck::on() {
+            if known && self.card.is_some() && !self.is_sparse_mirror() && !crate::host::upcheck::on() {
                 let blocks = Self::exp_take_blocks();
                 if blocks || (self.landing.load(Ordering::Acquire) && land_echo()) {
                     return self.take_landed(from, to, blocks);
@@ -6924,7 +7391,10 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
+        if let Some(card) = &self.card {
+            card.staging.commit_range(from - start, to - start);
+        }
+        // SAFETY: inside the mapping (`from` and `to` are within the buffer; committed above if sparse).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
@@ -6948,10 +7418,98 @@ impl Shadow {
         self.card.is_some()
     }
 
+    /// Whether this shadow uses a sparse VRAM-only CPU mirror that decommits
+    /// between uploads (`VICTORY_VRAM_ONLY_MIRRORS=1`).
+    #[inline]
+    fn is_sparse_mirror(&self) -> bool {
+        self.card.as_ref().is_some_and(|c| c.staging.is_sparse())
+    }
+
+    /// Permanently commits the full CPU mirror if it was sparse (e.g., if a
+    /// shader ever writes to this shadow), restoring title bytes so diffs stay exact.
+    pub(crate) fn pin_cpu_mirror(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if !card.staging.needs_permanent_pin() {
+            return;
+        }
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if card.staging.pin_all_mode(true) {
+            crate::host::copy_mapped(self.data, self.start as *const u8, self.len as usize, false);
+        }
+    }
+
+    /// Reclaims physical RAM and Windows commit charge (`MEM_DECOMMIT`) of a
+    /// read-only sparse `Card` window mirror immediately after `send::take` has
+    /// copied its dirty bytes into the submission's transient upload buffer.
+    pub(crate) fn reclaim_ro_mirror(&self) {
+        if !self.is_sparse_mirror()
+            || self.written.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Acquire)
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(card) = &self.card else {
+            return;
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !card.staging.is_sparse()
+            || self.written.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Acquire)
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let dirty_empty = !card.touched.load(Ordering::Acquire)
+            && card.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if dirty_empty {
+            // Static read-only VRAM windows & large buffers decommit to 0 MB RAM.
+            // Any window or buffer written across 4+ distinct consecutive frames auto-pins
+            // while active, then idle-reclaims once quiet for 10+ seconds (`let_go_idle`).
+            if card.staging.is_hot_dynamic() {
+                if card.staging.pin_all_mode(false) {
+                    crate::host::copy_mapped(self.data, self.start as *const u8, self.len as usize, false);
+                }
+            } else {
+                card.staging.decommit_all();
+            }
+        }
+    }
+
+    /// Reclaims a hot-pinned read-only mirror once it has had no CPU writes for `idle_ms`.
+    fn reclaim_idle_mirror(&self, idle_ms: u64, idle_frames: u64) -> u64 {
+        if self.written.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Acquire)
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let Some(card) = &self.card else {
+            return 0;
+        };
+        let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.written.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Acquire)
+            || self.has_pending.load(Ordering::Acquire)
+        {
+            return 0;
+        }
+        let dirty_empty = !card.touched.load(Ordering::Acquire)
+            && card.dirty.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if dirty_empty {
+            card.staging.reclaim_if_idle(idle_ms, idle_frames)
+        } else {
+            0
+        }
+    }
+
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
     pub(crate) fn keep_stores(&self) {
-        self.changes_only.store(true, Ordering::Relaxed);
+        self.changes_only.store(true, Ordering::Release);
+        self.pin_cpu_mirror();
     }
 
     /// Whether shaders store in it by address what is not declared
@@ -6980,6 +7538,7 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
+        card.staging.touch_dirty();
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         push_dirty_runs(&mut dirty, runs);
         // (Under the lock: what takes the list sees it or finds it set.)
@@ -7009,6 +7568,7 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            self.pin_cpu_mirror();
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -7070,6 +7630,7 @@ impl Shadow {
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
     pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+        self.pin_cpu_mirror();
         let Some(card) = &self.card else {
             return false;
         };
@@ -8009,7 +8570,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data, cpu) = buffer_sides(size, card_for, &CARD_BYTES[0])?;
+        // Only large (>= 256 KiB) read-only title buffers use sparse VRAM-only mirrors;
+        // smaller dynamic buffers stay permanently committed (zero VirtualAlloc/VirtualFree churn).
+        let (buffer, data, cpu) = buffer_sides_mode(size, card_for, &CARD_BYTES[0], size >= (256 << 10))?;
         let card = cpu.map(|staging| {
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if let Some(cpu) = staging.shared() {
@@ -8443,6 +9006,37 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Returns true if any live title buffer or loose window overlaps `[start, end)`.
+/// Used before reclaiming VRAM-resident texture pages in XMem so shared buffer pages are never discarded.
+pub(crate) fn overlaps_any(start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    {
+        let map = buffers_read();
+        for (&(b_start, _), entry) in map.range(..(end, 0)).rev() {
+            if entry.end > start {
+                return true;
+            }
+            if b_start + (64 << 20) < start {
+                break;
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (&(w_start, w_len), _) in map.range(..(end, 0)).rev() {
+            if w_start + w_len > start {
+                return true;
+            }
+            if w_start + (64 << 20) < start {
+                break;
+            }
+        }
+    }
+    false
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = named_window(address, end, unsized_ask, window(), reach());
@@ -8525,9 +9119,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// A new copy of the window `[start, start + len)` of title memory outside
 /// buffers (not yet in [`LOOSE`]).
 fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
-    // In place, if asked for and the window's memory can be opened: the
-    // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
+    // Renderer port #1 (32-bit constant heap) if explicitly enabled.
+    if let Some(placed) = crate::port::place_for(start, len, true) {
         return Some(Arc::new(Shadow::placed(placed, start, len, true)));
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -8540,11 +9133,33 @@ fn made_window(start: u64, len: u64) -> Option<Arc<Shadow>> {
         shadow.mapped = true;
         return Some(Arc::new(shadow));
     }
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the CPU's side beside it. With `card_late`, later.
+    // Prefer fast local VRAM (`window_card_for`) BEFORE `inplace` (system RAM
+    // over PCIe): with `VICTORY_VRAM_ONLY_MIRRORS=1` VRAM windows cost 0 MB
+    // RAM AND run at full local VRAM bandwidth instead of 4-9 GB/s PCIe stalls.
     let card_side: fn(u64) -> Option<ID3D12Resource> =
         |len| if card_late() > 0 && !windows_own() { None } else { window_card_for(len) };
-    let (buffer, data, cpu) = buffer_sides(len, card_side, &WINDOW_CARD_BYTES)?;
+    let vram_gpu = card_side(len);
+    if vram_gpu.is_none()
+        && let Some(placed) = crate::inplace::place_for(start, len, true)
+    {
+        return Some(Arc::new(Shadow::placed(placed, start, len, true)));
+    }
+    let (buffer, data, cpu) = if let Some(gpu) = vram_gpu {
+        if CardCpu::private_enabled() {
+            if let Some((cpu, data)) = CardCpu::allocate_mode(len, true) {
+                (gpu, data, Some(cpu))
+            } else {
+                WINDOW_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+                return None;
+            }
+        } else {
+            let (shared, data) = host()?.shared_buffer(len)?;
+            (gpu, data, Some(CardCpu::Shared(shared)))
+        }
+    } else {
+        let (shared, data) = host()?.shared_buffer(len)?;
+        (shared, data, None)
+    };
     let card = cpu.map(|staging| {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on the card"));
         if let Some(cpu) = staging.shared() {
@@ -9569,13 +10184,78 @@ mod window_tests {
         assert_eq!(super::default_window_card_mb(None), 0);
         assert_eq!(super::default_window_card_mb(Some(6 * GIB)), 0);
         assert_eq!(super::default_window_card_mb(Some(8 * GIB)), 737);
-        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 1010);
-        assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 1024);
+        // 12 GB cards (RTX 3060 / 4070 SUPER, budget ~11,229 MB): keep 3.125 GiB for loose windows
+        // (hot shader buffers stay in GDDR6 while leaving headroom under FSR Frame Gen's 80% line).
+        assert_eq!(super::default_window_card_mb(Some(11229 << 20)), 3200);
+        assert_eq!(super::default_window_card_mb(Some(12 * GIB)), 3200);
         // 16 GB cards (an RX 9060 XT's budget: 15,450 MB), and 24 GB and more.
-        assert_eq!(super::default_window_card_mb(Some(13 * GIB)), 2560);
-        assert_eq!(super::default_window_card_mb(Some(15450 << 20)), 2560);
+        assert_eq!(super::default_window_card_mb(Some(13 * GIB)), 3584);
+        assert_eq!(super::default_window_card_mb(Some(15450 << 20)), 3584);
         assert_eq!(super::default_window_card_mb(Some(20 * GIB)), 5120);
         assert_eq!(super::default_window_card_mb(Some(24 * GIB)), 5120);
+    }
+
+    #[test]
+    fn sparse_card_cpu_reserve_commit_decommit_and_pin() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+
+        const SIZE: u64 = 256 << 10; // 256 KiB
+        // SAFETY: isolated test virtual reservation owned by `cpu`.
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), SIZE as usize, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!ptr.is_null());
+        super::RECLAIMED_MIRROR_BYTES.fetch_add(SIZE, Ordering::Relaxed);
+        super::RECLAIMED_MIRROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        let cpu = super::CardCpu::Private {
+            address: ptr as usize,
+            size: SIZE,
+            reclaimable: true,
+            sparse: AtomicBool::new(true),
+            permanently_pinned: AtomicBool::new(false),
+            committed: AtomicU64::new(0),
+            last_decommit_frame: AtomicU64::new(0),
+            last_dirty_ms: AtomicU64::new(0),
+            hot_streak: AtomicU32::new(0),
+        };
+        assert!(cpu.is_sparse());
+        assert!(!cpu.is_hot_dynamic());
+        // Commit a 64 KiB slice in the middle, write & read back.
+        cpu.commit_range(64 << 10, 128 << 10);
+        // SAFETY: `[64 KiB, 128 KiB)` was just committed READWRITE.
+        unsafe {
+            let slice = std::slice::from_raw_parts_mut((ptr as *mut u8).add(64 << 10), 64 << 10);
+            slice.fill(0xA5);
+            assert_eq!(slice[0], 0xA5);
+            assert_eq!(slice[65535], 0xA5);
+        }
+        // Reclaim (MEM_DECOMMIT) returns physical RAM & commit charge to 0.
+        let freed = cpu.decommit_all();
+        assert_eq!(freed, 64 << 10);
+        assert!(cpu.is_sparse());
+        // Re-commit another range cleanly after decommit.
+        cpu.commit_range(0, 4096);
+        // SAFETY: `[0, 4096)` was just committed READWRITE.
+        unsafe {
+            *(ptr as *mut u8) = 0x5A;
+            assert_eq!(*(ptr as *const u8), 0x5A);
+        }
+        // Temporary hot-dynamic pin commits whole range, then idle-reclaims back to 0 MB when quiet.
+        assert!(cpu.pin_all_mode(false));
+        assert!(!cpu.is_sparse());
+        assert_eq!(cpu.reclaim_if_idle(0, 0), SIZE);
+        assert!(cpu.is_sparse());
+        // Permanent pin transitions sparse -> false, commits whole range, and blocks idle reclaim.
+        assert!(cpu.pin_all());
+        assert!(!cpu.is_sparse());
+        assert!(!cpu.pin_all(), "pinning twice is a no-op");
+        assert_eq!(cpu.decommit_all(), 0, "pinned mirror must never decommit");
+        assert_eq!(cpu.reclaim_if_idle(0, 0), 0, "permanently pinned mirror must never idle-reclaim");
+        // SAFETY: whole `[0, SIZE)` is committed after `pin_all`.
+        unsafe {
+            *((ptr as *mut u8).add((SIZE as usize) - 1)) = 0xEE;
+            assert_eq!(*((ptr as *const u8).add((SIZE as usize) - 1)), 0xEE);
+        }
+        drop(cpu);
     }
 
     #[test]
@@ -9584,15 +10264,19 @@ mod window_tests {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
         assert_eq!(default_window_card_percent(7400 * MIB), 80);
-        assert_eq!(default_window_card_percent(11229 * MIB), 80);
-        assert_eq!(default_window_card_percent(12 * GIB), 80);
+        assert_eq!(default_window_card_percent(11229 * MIB), 84);
+        assert_eq!(default_window_card_percent(12 * GIB), 84);
         assert_eq!(default_window_card_percent(15450 * MIB), 89);
         assert_eq!(default_window_card_percent(24 * GIB), 91);
         const ANY: u64 = u64::MAX;
-        // Up to 12 GiB: four fifths, whatever is kept, as before.
+        // 8 GB card: four fifths, whatever is kept.
+        let b8 = 7400 * MIB;
+        assert_eq!(window_line(b8, 80, 0, ANY), b8 / 100 * 80);
+        assert_eq!(window_line(b8, 80, 3 * GIB, ANY), b8 / 100 * 80);
+        // 12 GB card: 85 % once nothing is kept, four fifths while targets are kept.
         let b = 11229 * MIB;
-        assert_eq!(window_line(b, 80, 0, ANY), b / 100 * 80);
-        assert_eq!(window_line(b, 80, 3 * GIB, ANY), b / 100 * 80);
+        assert_eq!(window_line(b, 85, 0, ANY), b / 100 * 85);
+        assert_eq!(window_line(b, 85, 3 * GIB, ANY), b / 100 * 80);
         // A 16 GB card: 89 % once nothing is kept, four fifths while the
         // targets' 3,072 MiB are.
         let b = 15450 * MIB;

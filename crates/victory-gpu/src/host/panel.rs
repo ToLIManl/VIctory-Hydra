@@ -660,6 +660,197 @@ impl Notice {
     }
 }
 
+/// Release tag compiled into this binary (compared against GitHub `/releases/latest`).
+const CURRENT_RELEASE_TAG: &str = "stage18";
+const UPDATE_BANNER_COLUMNS: u32 = 62;
+const WORLD_ENTERED_DRAWS: u64 = 300;
+
+/// Parses tags like `stage18`, `stage17.2`, `v2.1` into a comparable `(major, minor)` pair.
+fn parse_stage_version(tag: &str) -> Option<(u32, u32)> {
+    let cleaned = tag.trim().to_ascii_lowercase();
+    let rest = cleaned
+        .strip_prefix("stage")
+        .or_else(|| cleaned.strip_prefix('v'))?;
+    let mut parts = rest.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts
+        .next()
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+/// Returns `true` when `remote` is strictly newer than `local`.
+fn is_newer_release(local: &str, remote: &str) -> bool {
+    match (parse_stage_version(local), parse_stage_version(remote)) {
+        (Some(l), Some(r)) => r > l,
+        _ => false,
+    }
+}
+
+/// Extracts `"tag_name":"..."` from a GitHub Releases API JSON response without external parsers.
+fn extract_tag_name(json: &str) -> Option<String> {
+    let key = "\"tag_name\"";
+    let start = json.find(key)? + key.len();
+    let rest = &json[start..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let quoted = after_colon.strip_prefix('"')?;
+    let end = quoted.find('"')?;
+    let tag = quoted[..end].trim();
+    if tag.is_empty() || tag.len() > 32 {
+        return None;
+    }
+    Some(tag.to_owned())
+}
+
+static UPDATE_CHECK_STARTED: AtomicBool = AtomicBool::new(false);
+static NEWER_TAG: OnceLock<String> = OnceLock::new();
+
+fn start_update_check() {
+    if UPDATE_CHECK_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if std::env::var_os("VICTORY_UPDATE_CHECK").is_some_and(|v| v == "0") {
+        return;
+    }
+    if let Ok(forced) = std::env::var("VICTORY_TEST_UPDATE_BANNER") {
+        let trimmed = forced.trim();
+        if !trimmed.is_empty() && trimmed != "0" {
+            let _ = NEWER_TAG.set(trimmed.to_owned());
+            return;
+        }
+    }
+    let _ = std::thread::Builder::new()
+        .name("victory-update-check".into())
+        .spawn(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let local = std::env::var("VICTORY_BUILD_TAG")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| CURRENT_RELEASE_TAG.to_owned());
+            let Ok(out) = std::process::Command::new("curl.exe")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "4",
+                    "-H",
+                    "User-Agent: VIctory-Hydra",
+                    "https://api.github.com/repos/ToLIManl/VIctory-Hydra/releases/latest",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+            else {
+                return;
+            };
+            if !out.status.success() {
+                return;
+            }
+            let Ok(body) = std::str::from_utf8(&out.stdout) else {
+                return;
+            };
+            let Some(remote) = extract_tag_name(body) else {
+                return;
+            };
+            if is_newer_release(&local, &remote) {
+                tracing::info!(
+                    current = %local,
+                    latest = %remote,
+                    "a newer VIctory-Hydra release is available on GitHub (run Update-VIctory.cmd)"
+                );
+                let _ = NEWER_TAG.set(remote);
+            }
+        });
+}
+
+/// Bottom-center loading-screen banner shown ONLY while loading/menu (`!entered_world`)
+/// when a newer GitHub release is detected; permanently hidden once the 3D world starts.
+pub(super) struct UpdateBanner {
+    lines: Vec<String>,
+    shape: Shape,
+    buffers: Option<Buffers>,
+    written: bool,
+    last_draws_ever: u64,
+    entered_world: bool,
+}
+
+impl UpdateBanner {
+    pub(super) fn new() -> UpdateBanner {
+        start_update_check();
+        UpdateBanner {
+            lines: Vec::new(),
+            shape: Shape { columns: 0, lines: 0, graphs: 0 },
+            buffers: None,
+            written: false,
+            last_draws_ever: crate::list::draws_ever(),
+            entered_world: false,
+        }
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        host: &Host,
+        list: &HostList,
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+        format: DXGI_FORMAT,
+    ) {
+        if self.entered_world {
+            return;
+        }
+        let now_draws = crate::list::draws_ever();
+        let frame_draws = now_draws.saturating_sub(self.last_draws_ever);
+        self.last_draws_ever = now_draws;
+        if frame_draws >= WORLD_ENTERED_DRAWS {
+            std::mem::forget(self.buffers.take());
+            self.entered_world = true;
+            return;
+        }
+        let Some(latest) = NEWER_TAG.get() else {
+            return;
+        };
+        if self.lines.is_empty() {
+            let local = std::env::var("VICTORY_BUILD_TAG")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| CURRENT_RELEASE_TAG.to_owned());
+            let raw = [
+                format!("OLD VERSION ({} -> {} AVAILABLE)", local.to_ascii_uppercase(), latest.to_ascii_uppercase()),
+                "RUN UPDATE-VICTORY.CMD TO UPDATE AUTOMATICALLY".to_owned(),
+                "OR DOWNLOAD LATEST ON GITHUB: ToLIManl/VIctory-Hydra".to_owned(),
+            ];
+            self.lines = raw.into_iter().map(|l| l.to_ascii_uppercase()).collect();
+            let columns = self
+                .lines
+                .iter()
+                .map(|l| l.len() as u32)
+                .max()
+                .unwrap_or(0)
+                .min(UPDATE_BANNER_COLUMNS);
+            self.shape = Shape { columns, lines: self.lines.len() as u32, graphs: 0 };
+        }
+        #[cfg(feature = "diagnostics")]
+        let _ours = crate::replay::record::unrecorded();
+        let scale = scale(height);
+        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+            std::mem::forget(self.buffers.take());
+            self.buffers = Buffers::new(host, self.shape, format, scale);
+            self.written = false;
+            if self.buffers.is_none() {
+                return;
+            }
+        }
+        let Some(buffers) = &mut self.buffers else { return };
+        if !std::mem::replace(&mut self.written, true) {
+            buffers.write(&self.lines, &[]);
+        }
+        let (w, h) = size(self.shape, scale);
+        let at = (width.saturating_sub(w) / 2, height.saturating_sub(h + 32 * scale));
+        buffers.copy(&list.list, back, at, (width, height));
+    }
+}
+
 /// Whether the performance explainer is shown (`VICTORY_ADVISOR=1`; the settings menu's
 /// "WHAT LIMITS FPS" changes it).
 pub(super) fn advisor_shown() -> &'static AtomicBool {
@@ -1089,6 +1280,32 @@ mod tests {
         let first = FIRST_START.map(str::to_owned);
         for line in lines.iter().chain(&cpu).chain(&busy).chain(&skipped).chain(&capped).chain(&compiling).chain(&first) {
             assert!(line.len() <= ADVISOR.columns as usize, "{line}");
+            assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
+        }
+    }
+
+    #[test]
+    fn update_banner_version_compare_and_tag_extract() {
+        assert_eq!(parse_stage_version("stage18"), Some((18, 0)));
+        assert_eq!(parse_stage_version("stage17.2"), Some((17, 2)));
+        assert_eq!(parse_stage_version("v2.1"), Some((2, 1)));
+        assert!(is_newer_release("stage18", "stage19"));
+        assert!(is_newer_release("stage18", "stage18.1"));
+        assert!(!is_newer_release("stage18", "stage18"));
+        assert!(!is_newer_release("stage18", "stage17.2"));
+        assert_eq!(
+            extract_tag_name(r#"{"id":123,"tag_name":"stage19","name":"Stage 19"}"#),
+            Some("stage19".to_owned())
+        );
+        assert_eq!(extract_tag_name(r#"{"tag_name": "stage18.1"}"#), Some("stage18.1".to_owned()));
+        assert_eq!(extract_tag_name(r#"{"name":"no tag"}"#), None);
+        // Verify all banner strings only use printable glyphs in `font::glyph`.
+        for line in [
+            "OLD VERSION (STAGE18 -> STAGE19 AVAILABLE)",
+            "RUN UPDATE-VICTORY.CMD TO UPDATE AUTOMATICALLY",
+            "OR DOWNLOAD LATEST ON GITHUB: TOLIMANL/VICTORY-HYDRA",
+        ] {
+            assert!(line.len() <= UPDATE_BANNER_COLUMNS as usize, "{line}");
             assert!(line.bytes().all(|b| b == b' ' || glyph(b) != glyph(b'~')), "{line}");
         }
     }

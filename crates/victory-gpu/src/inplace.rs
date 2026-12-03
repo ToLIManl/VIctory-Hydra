@@ -103,6 +103,25 @@ fn most() -> u64 {
 /// because of [`most`]; and what was let go because its memory changed.
 static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Owns a private `MapViewOfFile` view opened for a single-section view-memory
+/// `Placed` buffer; placed as the LAST field of [`Placed`] so `buffer` and `heap`
+/// are always released before `UnmapViewOfFile` executes.
+pub(crate) struct MappedView(usize);
+
+impl Drop for MappedView {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: view created by `MapViewOfFile` and owned exclusively by this `Placed`;
+            // D3D12 `buffer` and `heap` fields declared before this field have already dropped.
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.0 as *mut c_void,
+                })
+            };
+        }
+    }
+}
+
 /// A buffer placed over title memory, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
@@ -111,6 +130,81 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    /// Optional private section view (dropped strictly AFTER `buffer` and `heap`).
+    pub(crate) _view: Option<MappedView>,
+}
+
+fn inplace_views_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INPLACE_VIEWS").is_none_or(|v| v != "0"))
+}
+
+fn all_committed(at: usize, len: usize) -> bool {
+    let mut here = at;
+    while here < at + len {
+        // SAFETY: plain query of our own mapped view.
+        let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { mem::VirtualQuery(here as *const _, &mut info, size_of_val(&info)) } == 0
+            || info.State != mem::MEM_COMMIT
+        {
+            return false;
+        }
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= here {
+            return false;
+        }
+        here = next;
+    }
+    true
+}
+
+/// Level 2B: opens a contiguous single-section `XMem` physical-page view window
+/// zero-copy via a private `MapViewOfFile` + `OpenExistingHeapFromAddress1`.
+/// Only called as a fallback after local VRAM (`window_card_for`) is full, so it
+/// eliminates duplicate WDDM Shared copies & write-watch churn without ever displacing VRAM.
+fn place_view(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let at = start & !(K64 as u64 - 1);
+    let bytes = (start + len.max(1)).next_multiple_of(K64 as u64) - at;
+    let Some(stretch) = native_stretch(at as usize, bytes as usize) else {
+        return Err(None);
+    };
+    let (first, s_bytes, s_off) = (stretch.first as u64, stretch.bytes as u64, stretch.offset);
+    if first > at || first + s_bytes < at + bytes {
+        return Err(None);
+    }
+    let offset = s_off + (at - first);
+    if !offset.is_multiple_of(K64 as u64) {
+        return Err(None);
+    }
+    // SAFETY: `stretch.section` is a duplicated handle to a live native-importable section.
+    let view = unsafe {
+        mem::MapViewOfFile(
+            stretch.section,
+            mem::FILE_MAP_WRITE,
+            (offset >> 32) as u32,
+            offset as u32,
+            bytes as usize,
+        )
+    }
+    .Value as usize;
+    if view == 0 {
+        return Err(None);
+    }
+    let mapped = MappedView(view);
+    if !all_committed(view, bytes as usize) {
+        return Err(None);
+    }
+    let heap = open(device, From::Part(view, bytes as usize)).map_err(Some)?;
+    let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+    Ok(Placed {
+        buffer,
+        heap,
+        gpu,
+        bias: start - at,
+        _view: Some(mapped),
+    })
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -127,7 +221,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, _view: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -137,17 +231,21 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
     }
-    // View memory: known from the runtime without asking Windows.
-    if cover(start as usize, len as usize) != Cover::None {
-        STATS[4].fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
         STATS[6].fetch_add(1, Ordering::Relaxed);
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    let result = if cover(start as usize, len as usize) != Cover::None {
+        if window && inplace_views_on() {
+            place_view(&host.device, start, len)
+        } else {
+            Err(None)
+        }
+    } else {
+        place_part(&host.device, start, len)
+    };
+    match result {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);

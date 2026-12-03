@@ -451,6 +451,28 @@ impl Io {
     const DEFAULT: Io = Io::Handles;
 }
 
+/// Serializes raw disk reads to spinning HDDs so multiple `dstorage` workers can
+/// serve SSD `bcpack-cache` hits and run ZLIB/BCPack CPU decoding in parallel
+/// without causing HDD head seek thrashing (`VICTORY_DSTORAGE_HDD_SERIALIZE`:
+/// `auto` [default], `1`/`force` = always serialize, `0`/`off` = never).
+static HDD_READ_LOCK: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HddSerialize {
+    Auto,
+    Always,
+    Off,
+}
+
+fn hdd_serialize_mode() -> HddSerialize {
+    static MODE: OnceLock<HddSerialize> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_DSTORAGE_HDD_SERIALIZE").as_deref().map(str::trim) {
+        Ok("0" | "off" | "false" | "no") => HddSerialize::Off,
+        Ok("1" | "on" | "force" | "always" | "true") => HddSerialize::Always,
+        _ => HddSerialize::Auto,
+    })
+}
+
 /// A file as the workers read it: the handle the title opened, and those
 /// made from it when a worker first reads.
 struct Files {
@@ -458,6 +480,7 @@ struct Files {
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
     cache_id: u64,
+    is_hdd: bool,
 }
 
 impl Files {
@@ -469,7 +492,21 @@ impl Files {
             Io::Handles | Io::Direct => workers,
         };
         let cache_id = super::bcpack_cache::file_cache_id(&first, name);
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, cache_id }
+        let is_hdd = match hdd_serialize_mode() {
+            HddSerialize::Off => false,
+            HddSerialize::Always => true,
+            HddSerialize::Auto => super::bcpack_cache::file_is_hdd(&first) == Some(true),
+        };
+        if is_hdd {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    file = name,
+                    "dstorage: HDD detected; serializing raw disk reads while SSD cache hits and ZLIB/BCPack decode run in parallel (VICTORY_DSTORAGE_HDD_SERIALIZE)"
+                );
+            }
+        }
+        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io, cache_id, is_hdd }
     }
 
     #[cfg(test)]
@@ -480,6 +517,7 @@ impl Files {
     /// Reads at `offset`; as [`FileExt::seek_read`].
     fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
+        let _hdd_guard = self.is_hdd.then(|| HDD_READ_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
         let flags = match self.io {
             Io::One | Io::Handles => 0,
             Io::Overlapped => FILE_FLAG_OVERLAPPED,

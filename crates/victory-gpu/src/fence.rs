@@ -213,6 +213,8 @@ fn block_until(this: This, value: u64) -> HRESULT {
     loop {
         let current = fence.value.load(Ordering::Acquire);
         if current >= value {
+            #[cfg(feature = "diagnostics")]
+            crate::host::phase0::note_fence_call("fence_block_until", start.elapsed().as_micros() as u64);
             return S_OK;
         }
         let waited = start.elapsed();
