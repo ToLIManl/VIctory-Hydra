@@ -5,8 +5,14 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
+/// Strict dedicated VRAM soft cap for 8 GB GPUs (6.8 GiB = 6963.2 MiB) to leave
+/// headroom for WDDM/DWM, render targets, and DLSS scratch without PCIe thrashing.
+pub(crate) const DEFAULT_VRAM_SOFT_CAP_BYTES: u64 = 6963 * MIB;
+const DEFAULT_VRAM_CRITICAL_BYTES: u64 = 7372 * MIB;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
+static VRAM_DEMOTIONS: AtomicU64 = AtomicU64::new(0);
+static VRAM_MIP_CLAMPS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn memory_status() -> Option<MEMORYSTATUSEX> {
     // SAFETY: the API initializes the fields of a correctly sized structure.
@@ -229,6 +235,133 @@ pub(crate) fn shared_is_small() -> bool {
 
 fn small_budget(budget: u64) -> bool {
     budget != 0 && budget < 10 * GIB
+}
+
+/// Configured dedicated VRAM soft cap in bytes (`VICTORY_VRAM_SOFT_CAP_MB`,
+/// default 6963 MiB ≈ 6.8 GiB; `0` disables automatic demotion/mip clamping).
+pub(crate) fn vram_soft_cap_bytes() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_VRAM_SOFT_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(DEFAULT_VRAM_SOFT_CAP_BYTES, |mb| mb.saturating_mul(MIB))
+    })
+}
+
+/// True when the adapter's local VRAM budget corresponds to an 8 GB class GPU
+/// (`<= 8.5 GiB` DXGI local budget; Windows typically exposes ~7.1–7.3 GiB).
+pub(crate) fn is_8gb_class_gpu() -> bool {
+    static EIGHT_GB: OnceLock<bool> = OnceLock::new();
+    *EIGHT_GB.get_or_init(|| {
+        crate::host::host()
+            .and_then(|h| h.video_memory())
+            .is_some_and(|[budget, ..]| budget > 0 && budget <= 8704 * MIB)
+    })
+}
+
+/// Samples `(budget, current_usage)` for `DXGI_MEMORY_SEGMENT_GROUP_LOCAL` via
+/// `IDXGIAdapter3::QueryVideoMemoryInfo`, cached for up to 50 ms so hot allocation
+/// hooks do not hammer DXGI on every resource call.
+pub(crate) fn sampled_local_vram() -> Option<(u64, u64)> {
+    static NEXT_MS: AtomicU64 = AtomicU64::new(0);
+    static BUDGET: AtomicU64 = AtomicU64::new(0);
+    static USED: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::coarse_ms();
+    let next = NEXT_MS.load(Ordering::Relaxed);
+    if now >= next
+        && NEXT_MS
+            .compare_exchange(next, now.saturating_add(50), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        && let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory())
+    {
+        BUDGET.store(budget, Ordering::Relaxed);
+        USED.store(used, Ordering::Relaxed);
+    }
+    let budget = BUDGET.load(Ordering::Relaxed);
+    (budget > 0).then(|| (budget, USED.load(Ordering::Relaxed)))
+}
+
+/// Forces an immediate `QueryVideoMemoryInfo` refresh when large allocations occur.
+pub(crate) fn refresh_local_vram_if_large(size: u64) {
+    if size < 4 * MIB {
+        return;
+    }
+    if let Some([budget, used, ..]) = crate::host::host().and_then(|h| h.video_memory()) {
+        let cap = effective_vram_cap_for(budget, vram_soft_cap_bytes());
+        if cap > 0 && used >= cap {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    used_mib = used >> 20,
+                    budget_mib = budget >> 20,
+                    cap_mib = cap >> 20,
+                    "dedicated VRAM exceeded 6.8 GiB budget; demoting non-critical allocations to L0 system RAM and clamping mips"
+                );
+            }
+        }
+    }
+}
+
+/// Computes the effective VRAM soft cap given DXGI `budget` and `configured_cap`.
+/// On 8 GB class cards (`budget <= 8.5 GiB`) this enforces `min(configured_cap, budget * 95 / 100)`;
+/// on larger cards it uses `configured_cap.max(budget * 85 / 100)`.
+pub(crate) fn effective_vram_cap_for(budget: u64, configured_cap: u64) -> u64 {
+    if configured_cap == 0 || budget == 0 {
+        return 0;
+    }
+    if budget <= 8704 * MIB {
+        configured_cap.min(budget / 100 * 95)
+    } else {
+        configured_cap.max(budget / 100 * 85)
+    }
+}
+
+/// Demotion tier for dedicated VRAM pressure:
+/// `0` = normal, `1` = over 6.8 GiB soft cap (clamp to 1024px & demote non-critical),
+/// `2` = critical >= 7.2 GiB / >= 95% budget (clamp to 512px & aggressively demote).
+pub(crate) fn vram_pressure_tier_for(budget: u64, used: u64, configured_cap: u64) -> u8 {
+    let cap = effective_vram_cap_for(budget, configured_cap);
+    if cap == 0 {
+        return 0;
+    }
+    let critical = DEFAULT_VRAM_CRITICAL_BYTES.max(cap.saturating_add(409 * MIB));
+    if used >= critical || used >= budget / 100 * 96 {
+        2
+    } else if used >= cap {
+        1
+    } else {
+        0
+    }
+}
+
+/// Current VRAM pressure tier (`0`, `1`, or `2`) from `QueryVideoMemoryInfo`.
+pub(crate) fn vram_pressure_tier() -> u8 {
+    let cap = vram_soft_cap_bytes();
+    if cap == 0 {
+        return 0;
+    }
+    let Some((budget, used)) = sampled_local_vram() else {
+        return 0;
+    };
+    vram_pressure_tier_for(budget, used, cap)
+}
+
+pub(crate) fn vram_over_soft_cap() -> bool {
+    vram_pressure_tier() >= 1
+}
+
+pub(crate) fn note_vram_demotion() {
+    VRAM_DEMOTIONS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_vram_mip_clamp() {
+    VRAM_MIP_CLAMPS.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+pub(crate) fn vram_guard_counts() -> (u64, u64) {
+    (VRAM_DEMOTIONS.load(Ordering::Relaxed), VRAM_MIP_CLAMPS.load(Ordering::Relaxed))
 }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
@@ -566,5 +699,19 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn vram_pressure_tiers_enforce_6_8_gb_cap_on_8gb_gpus() {
+        let cap = DEFAULT_VRAM_SOFT_CAP_BYTES;
+        let budget_8gb = 7350 * MIB;
+        assert_eq!(vram_pressure_tier_for(budget_8gb, 6000 * MIB, cap), 0);
+        assert_eq!(vram_pressure_tier_for(budget_8gb, 6963 * MIB, cap), 1);
+        assert_eq!(vram_pressure_tier_for(budget_8gb, 7250 * MIB, cap), 2);
+        // 0 disables the cap.
+        assert_eq!(vram_pressure_tier_for(budget_8gb, 7300 * MIB, 0), 0);
+        // Larger cards scale cap to 85% of budget.
+        let budget_16gb = 15 * GIB;
+        assert_eq!(vram_pressure_tier_for(budget_16gb, 7500 * MIB, cap), 0);
     }
 }

@@ -4265,7 +4265,7 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| !cfg!(test) && std::env::var_os("VICTORY_RELAY_COPY").is_none_or(|v| v != "0"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -4613,7 +4613,8 @@ fn split_send() -> bool {
     // The copy queue is asked for last: only a run with the switch on makes
     // it here, before the first submission is published, and the answer
     // stays (the thread that lands flights takes the same one).
-    crate::asked_for!("VICTORY_SUBMIT_SPLIT")
+    !cfg!(test)
+        && crate::toggled!("VICTORY_SUBMIT_SPLIT")
         && relay_exact()
         && relay_copy()
         && send::own()
@@ -9041,8 +9042,27 @@ impl Host {
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
-        // One submission at a time from preparation to copy-back: snapshots
-        // and the ranges shaders write are per host copy, not per submission.
+        // Prepare read-only batch spans, background heap sync, and initial write-watch
+        // queries BEFORE acquiring `self.submitted.lock()` so the critical section is
+        // minimized and background workers overlap with lock acquisition.
+        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
+        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
+        let ahead = Split::begin();
+        let mut batch = Batch::reused();
+        let precollected = crate::watch::once() || (late && crate::watch::first() && !upcheck::on());
+        if precollected {
+            batch.collect_watch_ranges(runs);
+        }
+        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
+            SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
+            let first = crate::watch::ask_first(batch.ranges.clone());
+            ahead.part(0);
+            first
+        });
+        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len() + 2);
+        let mut firsts = Vec::with_capacity(runs.len() + 1);
+        // One submission at a time from state/snapshot handoff to queue ordering:
+        // snapshots and ranges shaders write are per host copy.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
@@ -9076,38 +9096,7 @@ impl Host {
         }
         let was_working = working(true);
         submitting(1, runs.len());
-        // The round of the heaps' records asked for when the title submitted
-        // these lists, if that is known (`crate::heap_marks`, 0: not).
-        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
-        // Else with [`heap_sync_first`]: the heaps' records begun now, beside
-        // the planning of steps done on the card and the look at flights.
-        let first_heaps = (late && heaps_mark == 0 && heap_sync_first()).then(crate::descriptor::begin_sync_heaps);
-        let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        let mut batch = Batch::reused();
-        // `VICTORY_ASK_FIRST`: the submission's one asking begun now, on a
-        // thread of its own, beside the planning and the look at flights
-        // below; it is waited for where it was made before.
-        let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
-            batch.copy_spans(runs);
-            let mut ranges: Vec<(usize, usize)> = batch.spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)).collect();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Texture(staging) = step
-                        && !staging.is_once()
-                    {
-                        let (addr, len) = staging.memory();
-                        if len > 0 && !crate::watch::guarded(addr, addr + len) {
-                            ranges.push((addr, addr + len));
-                        }
-                    }
-                }
-            }
-            SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
-            let first = crate::watch::ask_first(ranges);
-            ahead.part(0);
-            first
-        });
         // Whether flights were settled for the sweep meanwhile.
         let mut settled_for_sweep = false;
         next("submit: steps given to the card");
@@ -9232,9 +9221,6 @@ impl Host {
         let mut diag_t = started;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -9243,38 +9229,9 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            // If `asked_first` already computed `batch.spans` over the exact same `runs`
-            // (no `own` card-steps list prepended), reuse it instead of re-walking all lists.
-            if !(asked_first.is_some() && own.is_none()) {
-                batch.copy_spans(runs);
-            }
-            let Batch { spans, ranges, guard_ranges, .. } = &mut batch;
-            ranges.clear();
-            guard_ranges.clear();
-            for s in spans.iter() {
-                if s.0.asked_ahead() {
-                    ranges.push((s.1, s.2));
-                }
-                if s.0.guarded_copy() {
-                    guard_ranges.push((s.1, s.2));
-                }
-            }
-            // Also batch non-once texture staging ranges into `ask_once` (and `guard_ahead`)
-            // so write-watched textures hit `j.ahead` instead of per-texture `GetWriteWatch`.
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Texture(staging) = step
-                        && !staging.is_once()
-                    {
-                        let (addr, len) = staging.memory();
-                        if len > 0 {
-                            guard_ranges.push((addr, addr + len));
-                            if !crate::watch::guarded(addr, addr + len) {
-                                ranges.push((addr, addr + len));
-                            }
-                        }
-                    }
-                }
+            // Reuse precollected `batch` spans/ranges unless `own` prepended a card-steps list.
+            if !(precollected && own.is_none()) {
+                batch.collect_watch_ranges(runs);
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
@@ -12820,6 +12777,40 @@ impl Batch {
         std::mem::take(&mut self.declared)
     }
 
+    /// Collect batched write-watch query and guard ranges for all copy spans
+    /// and non-once texture stagings across `runs`.
+    fn collect_watch_ranges(&mut self, runs: &[&HostList]) {
+        self.copy_spans(runs);
+        let Batch { spans, ranges, guard_ranges, .. } = self;
+        ranges.clear();
+        guard_ranges.clear();
+        for s in spans.iter() {
+            if s.0.asked_ahead() {
+                ranges.push((s.1, s.2));
+            }
+            if s.0.guarded_copy() {
+                guard_ranges.push((s.1, s.2));
+            }
+        }
+        // Also batch non-once texture staging ranges into `ask_once` (and `guard_ahead`)
+        // so write-watched textures hit `j.ahead` instead of per-texture `GetWriteWatch`.
+        for list in runs {
+            for step in &list.deferred().copies {
+                if let Step::Texture(staging) = step
+                    && !staging.is_once()
+                {
+                    let (addr, len) = staging.memory();
+                    if len > 0 {
+                        guard_ranges.push((addr, addr + len));
+                        if !crate::watch::guarded(addr, addr + len) {
+                            ranges.push((addr, addr + len));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Per copy that `runs` refresh, the span of all its refreshes, into
     /// [`Batch::spans`]: the submission's one asking asks about those
     /// ([`crate::watch::ask_once`]), and behind flights those of copies
@@ -13936,7 +13927,7 @@ impl Host {
     }
 
     /// Whether this device is a discrete NVIDIA adapter (`0x10DE`, non-UMA).
-    fn discrete_nvidia(&self) -> bool {
+    pub(crate) fn discrete_nvidia(&self) -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| {
             let Some(adapter) = self.adapter.as_ref() else {
@@ -16359,13 +16350,27 @@ impl Host {
         self.uav_buffer_now(size)
     }
 
-    /// [`Host::uav_buffer`], made now.
+    /// [`Host::uav_buffer`], made now. When dedicated VRAM exceeds the 6.8 GiB
+    /// soft cap (`residency::vram_over_soft_cap()`), large buffers are demoted
+    /// to `D3D12_HEAP_TYPE_CUSTOM` (write-combined L0 system RAM) to avoid OOM.
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
+        let demote = size >= 64 * 1024
+            && crate::residency::vram_over_soft_cap()
+            && !crate::residency::shared_pressed();
+        let heap = if demote {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            }
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -16382,8 +16387,8 @@ impl Host {
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
+        // SAFETY: plain creation of a device-local (or L0 demoted) buffer.
+        let mut made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
                 buffer_not_resident(),
@@ -16393,6 +16398,26 @@ impl Host {
                 &mut buffer,
             )
         };
+        if demote && made.is_ok() {
+            crate::residency::note_vram_demotion();
+        } else if demote && made.is_err() {
+            buffer = None;
+            let fallback_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            // SAFETY: fallback to device-local default heap if L0 write-combine UAV is rejected.
+            made = unsafe {
+                self.device.CreateCommittedResource(
+                    &fallback_heap,
+                    buffer_not_resident(),
+                    &desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut buffer,
+                )
+            };
+        }
         #[cfg(feature = "diagnostics")]
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());

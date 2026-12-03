@@ -1488,19 +1488,36 @@ fn levels_over(width: u64, height: u64, levels: u32, max: u64) -> u32 {
     n
 }
 
-/// The levels [`edge_max`] leaves out of a host copy of `desc`'s texture.
+/// Effective max texture edge for non-critical streamed textures: honors
+/// explicit `VICTORY_TEXTURE_EDGE_MAX`, or dynamically clamps mips when
+/// dedicated VRAM usage (`QueryVideoMemoryInfo`) crosses the 6.8 GiB soft cap
+/// (`1024` px at tier 1, `512` px at tier 2) to prevent PCIe thrashing and OOM.
+#[cfg(windows)]
+pub(crate) fn effective_edge_max() -> u64 {
+    let explicit = edge_max();
+    if explicit > 0 {
+        return explicit;
+    }
+    match crate::residency::vram_pressure_tier() {
+        2 => 512,
+        1 => 1024,
+        _ => 0,
+    }
+}
+
+/// The levels [`effective_edge_max`] leaves out of a host copy of `desc`'s texture.
 #[cfg(windows)]
 fn capped_levels(desc: &ResourceDesc) -> u32 {
-    levels_over(desc.width, u64::from(desc.height), u32::from(desc.mip_levels), edge_max())
+    levels_over(desc.width, u64::from(desc.height), u32::from(desc.mip_levels), effective_edge_max())
 }
 
 /// Before the card copies into or out of title texture `this` by the title's
-/// subresources: with [`edge_max`] on, its host copy has every level, from
+/// subresources: with [`effective_edge_max`] active, its host copy has every level, from
 /// now on ([`want_level`] with level 0); a copy without its largest levels
 /// has other subresources than the title's. Nothing otherwise.
 #[cfg(windows)]
 pub(crate) fn whole_for_card(this: This) {
-    if edge_max() > 0 && !this.is_null() {
+    if effective_edge_max() > 0 && !this.is_null() {
         want_level(this, 0);
     }
 }
@@ -1552,8 +1569,8 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
 #[cfg(windows)]
 pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
-    // (`VICTORY_TEXTURE_EDGE_MAX`: what its host copy holds of it.)
-    let first = if edge_max() > 0 && held_only() {
+    // (`VICTORY_TEXTURE_EDGE_MAX` or 6.8 GiB VRAM pressure: what its host copy holds of it.)
+    let first = if effective_edge_max() > 0 && held_only() {
         // SAFETY: 56 bytes in the description's layout.
         let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
         first.max(capped_levels(&d))
@@ -1626,7 +1643,7 @@ fn want(this: This, first: u32, exact: bool) {
         return;
     }
     let first = if exact {
-        if first == 0 && edge_max() > 0 {
+        if first == 0 && effective_edge_max() > 0 {
             r.host.uncapped.store(true, Relaxed);
         }
         first
@@ -2055,12 +2072,13 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let mut first = wanted.min(viewed);
-            // `VICTORY_TEXTURE_EDGE_MAX`: from the first level within it,
+            // `VICTORY_TEXTURE_EDGE_MAX` or 6.8 GiB VRAM pressure: from the first level within it,
             // unless the card copies into or out of it.
             let capped = if r.host.uncapped.load(Relaxed) { 0 } else { capped_levels(&r.desc) };
             if capped > 0 {
                 first = if first == u32::MAX { capped } else { first.max(capped) };
                 CAPPED.fetch_add(1, Relaxed);
+                crate::residency::note_vram_mip_clamp();
             }
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
@@ -4372,14 +4390,20 @@ fn host_texture_as(
         }
         value
     });
+    let demote_l0 = !reserved
+        && fills(desc)
+        && d.flags & (TARGET | DEPTH | UNORDERED) == 0
+        && crate::residency::vram_over_soft_cap();
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
-    // in no texel). A reserved texture must stay whole so `tiles` can map it.
+    // in no texel). A reserved texture must stay whole so `tiles` can map it,
+    // and textures demoted past the 6.8 GiB VRAM soft cap go to L0 system RAM.
     if !reserved
+        && !demote_l0
         && fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
@@ -4446,20 +4470,78 @@ fn host_texture_as(
         } else {
             0
         };
-        // SAFETY: the description has the host layout (checked size, same
-        // fields); the out pointer is ours.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                crate::host::fresh(level),
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(
-                    crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
-                ),
-                // The same layout: format, then color or depth and stencil.
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                &mut texture,
-            )
+        let initial_state = D3D12_RESOURCE_STATES(
+            crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+        );
+        let heap_flags = crate::host::fresh(level);
+        let d3d_clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
+        if demote_l0 {
+            // Try write-combined L0 custom heap first when layout supports CPU access,
+            // then non-CPU-accessible L0 custom heap (supported by all discrete GPUs for
+            // unknown-layout textures to keep them in system RAM instead of GDDR7 VRAM).
+            let l0_candidates = [
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                },
+                D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_CUSTOM,
+                    CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                    MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                    ..Default::default()
+                },
+            ];
+            let mut l0_res = Err(windows::core::Error::empty());
+            for custom_heap in &l0_candidates {
+                // SAFETY: `d` matches `D3D12_RESOURCE_DESC`; `texture` is an out pointer.
+                let attempt = unsafe {
+                    host.device.CreateCommittedResource(
+                        custom_heap,
+                        heap_flags,
+                        (&raw const d).cast(),
+                        initial_state,
+                        d3d_clear,
+                        &mut texture,
+                    )
+                };
+                if attempt.is_ok() {
+                    crate::residency::note_vram_demotion();
+                    l0_res = Ok(());
+                    break;
+                }
+                texture = None;
+                l0_res = attempt;
+            }
+            if l0_res.is_ok() {
+                Ok(())
+            } else {
+                // SAFETY: fallback to DEFAULT heap if L0 custom heap was rejected.
+                unsafe {
+                    host.device.CreateCommittedResource(
+                        &heap,
+                        heap_flags,
+                        (&raw const d).cast(),
+                        initial_state,
+                        d3d_clear,
+                        &mut texture,
+                    )
+                }
+            }
+        } else {
+            // SAFETY: the description has the host layout (checked size, same
+            // fields); the out pointer is ours.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap,
+                    heap_flags,
+                    (&raw const d).cast(),
+                    initial_state,
+                    d3d_clear,
+                    &mut texture,
+                )
+            }
         }
     };
     if let Err(e) = &made {
@@ -4750,6 +4832,8 @@ pub(crate) extern "system" fn create_committed(
         heap = heap.kind,
         "committed resource"
     );
+    #[cfg(windows)]
+    crate::residency::refresh_local_vram_if_large(info.size);
     let memory = match Memory::for_resource(info, heap.kind) {
         Ok(memory) => memory,
         Err(hr) => return hr,
@@ -5177,7 +5261,9 @@ pub(crate) extern "system" fn create_placed(
     }
     // SAFETY: the title passes one of our heaps.
     let h = unsafe { &*heap.cast::<Heap>() };
+    let mut placed_size = 0u64;
     let fits = footprint(&desc).is_some_and(|info| {
+        placed_size = info.size;
         offset.is_multiple_of(info.alignment)
             && offset
                 .checked_add(info.size)
@@ -5192,6 +5278,8 @@ pub(crate) extern "system" fn create_placed(
         );
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    crate::residency::refresh_local_vram_if_large(placed_size);
     object::add_ref(heap);
     let backing = Backing::Placed { heap, offset };
     hand_out_resource(

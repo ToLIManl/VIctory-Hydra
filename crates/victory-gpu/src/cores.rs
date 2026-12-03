@@ -39,6 +39,31 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     if fast.len() == sets.len() { Vec::new() } else { fast }
 }
 
+/// The efficiency-core sets (`EfficiencyClass < best`) on hybrid CPUs (e.g.
+/// Intel Core i7-14650HX P-core/E-core), empty on homogeneous processors.
+fn slow_of(sets: &[(u32, u8)]) -> Vec<u32> {
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    if slow.len() == sets.len() { Vec::new() } else { slow }
+}
+
+/// Cached E-core CPU set IDs on hybrid architectures (`VICTORY_HYBRID_PIN=0` disables).
+fn hybrid_efficiency_sets() -> &'static [u32] {
+    static SLOW: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    SLOW.get_or_init(|| {
+        if std::env::var_os("VICTORY_HYBRID_PIN").is_some_and(|v| v == "0") {
+            return Vec::new();
+        }
+        let sets = cpu_sets();
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        let slow = slow_of(&classes);
+        if !slow.is_empty() {
+            tracing::info!(e_cores = slow.len(), total = sets.len(), "hybrid CPU detected: background pipeline and D3D compile threads pinned to E-cores (VICTORY_HYBRID_PIN=0 to disable)");
+        }
+        slow
+    })
+}
+
 /// The sets of the fastest class from logical processor `from` on, if there
 /// are slower ones too.
 fn fast_from(sets: &[(u32, u8, u8, u8)], from: u8) -> Vec<u32> {
@@ -169,6 +194,18 @@ pub(crate) fn place_process() {
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            if !hybrid_efficiency_sets().is_empty() {
+                let watch = std::thread::Builder::new().name("victory-cores".to_owned()).spawn(|| {
+                    keep_off_the_frames_cores("victory-cores");
+                    loop {
+                        keep_runtime_compiles_off_the_frames_cores();
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                    }
+                });
+                if let Err(error) = watch {
+                    tracing::warn!(%error, "the runtime's background compiles stay on P-cores");
+                }
+            }
             return;
         };
         let sets = cpu_sets();
@@ -288,7 +325,13 @@ fn keep_runtime_compiles_off_the_frames_cores() {
         THREAD_SET_LIMITED_INFORMATION,
     };
     static MOVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let Some((_, rest)) = placed() else { return };
+    let rest: &[u32] = match placed() {
+        Some((_, rest)) => rest,
+        None => hybrid_efficiency_sets(),
+    };
+    if rest.is_empty() {
+        return;
+    }
     let mut moved = 0;
     // SAFETY: a snapshot of our own, walked with a sized entry; handles opened here are closed, names freed as asked.
     unsafe {
@@ -332,10 +375,16 @@ fn placed() -> Option<&'static (Vec<u32>, Vec<u32>)> {
 }
 
 /// Asks the system to run the calling thread, one below the frame's in priority (a pipeline maker, DirectStorage's), on
-/// the half the process was not put on ([`place_process`]); nothing where it was not. Parking goes before it.
+/// the half the process was not put on ([`place_process`]) or E-cores on hybrid Intel CPUs; nothing where homogeneous and unplaced.
 pub(crate) fn keep_off_the_frames_cores(what: &str) {
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
-    let Some((_, rest)) = placed() else { return };
+    let rest: &[u32] = match placed() {
+        Some((_, rest)) => rest,
+        None => hybrid_efficiency_sets(),
+    };
+    if rest.is_empty() {
+        return;
+    }
     // SAFETY: our own thread and a list of the system's own set ids.
     if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), rest.as_ptr(), rest.len() as u32) } == 0 {
         tracing::warn!(what, error = %std::io::Error::last_os_error(), "the thread could not be kept off the frames' cores");
@@ -376,7 +425,10 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
     if fast.is_empty() {
         return;
     }
-    let back = placed().map(|h| &h.1);
+    let back = placed().map(|h| h.1.as_slice()).filter(|s| !s.is_empty()).or_else(|| {
+        let slow = hybrid_efficiency_sets();
+        (!slow.is_empty()).then_some(slow)
+    });
     let (list, n) = match (hold, back) {
         (true, _) => (fast.as_ptr(), fast.len() as u32),
         (false, Some(rest)) => (rest.as_ptr(), rest.len() as u32),
@@ -390,9 +442,15 @@ pub(crate) fn hold_on_fast_cores(hold: bool) {
 }
 
 /// The logical processors [`keep_off_the_frames_cores`] puts a thread on: the other half where
-/// the process was placed, else all of them.
+/// the process was placed, E-cores on hybrid CPUs, else all of them.
 pub(crate) fn off_the_frames_cores() -> usize {
-    placed().map_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()), |h| h.1.len())
+    if let Some(h) = placed() {
+        h.1.len()
+    } else if !hybrid_efficiency_sets().is_empty() {
+        hybrid_efficiency_sets().len()
+    } else {
+        std::thread::available_parallelism().map_or(4, |n| n.get())
+    }
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -685,6 +743,8 @@ mod tests {
     #[test]
     fn the_fast_cores_are_those_of_the_best_class_if_there_is_a_worse_one() {
         assert_eq!(fast_of(&[(256, 1), (257, 1), (258, 0)]), [256, 257]);
+        assert_eq!(slow_of(&[(256, 1), (257, 1), (258, 0)]), [258]);
+        assert!(slow_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[(256, 0), (257, 0)]).is_empty());
         assert!(fast_of(&[]).is_empty());
         assert_eq!(fast_from(&[(256, 1, 0, 0), (257, 1, 4, 2), (258, 0, 16, 8)], 4), [257]);

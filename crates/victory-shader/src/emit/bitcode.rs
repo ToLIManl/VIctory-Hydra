@@ -828,6 +828,8 @@ impl Module {
         }
         w.exit();
 
+        // Scratch operand buffer reused across type, constant, metadata, symtab, and function blocks.
+        let mut r: Vec<u64> = Vec::with_capacity(64);
         w.enter(TYPE_BLOCK, 4);
         w.record(1, &[self.types.len() as u64]);
         for t in &self.types {
@@ -839,18 +841,21 @@ impl Module {
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
-                    let mut r = vec![0];
-                    r.extend(fields.iter().map(|f| u64::from(f.0)));
-                    match name {
-                        Some(n) => {
-                            w.record(19, &chars(n));
-                            w.record(20, &r);
-                        }
-                        None => w.record(18, &r),
+                    if let Some(n) = name {
+                        fill_chars(&mut r, None, n);
+                        w.record(19, &r);
                     }
+                    r.clear();
+                    r.reserve(1 + fields.len());
+                    r.push(0);
+                    r.extend(fields.iter().map(|f| u64::from(f.0)));
+                    w.record(if name.is_some() { 20 } else { 18 }, &r);
                 }
                 TypeDef::Func(ret, params) => {
-                    let mut r = vec![0, u64::from(ret.0)];
+                    r.clear();
+                    r.reserve(2 + params.len());
+                    r.push(0);
+                    r.push(u64::from(ret.0));
                     r.extend(params.iter().map(|p| u64::from(p.0)));
                     w.record(21, &r);
                 }
@@ -858,13 +863,14 @@ impl Module {
         }
         w.exit();
 
-        w.record(2, &chars("dxil-ms-dx"));
-        w.record(
-            3,
-            &chars(
-                "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
-            ),
+        fill_chars(&mut r, None, "dxil-ms-dx");
+        w.record(2, &r);
+        fill_chars(
+            &mut r,
+            None,
+            "e-m:e-p:32:32-i1:32-i8:32-i16:32-i32:32-i64:64-f16:32-f32:32-f64:64-n8:16:32:64",
         );
+        w.record(3, &r);
         let first_const = (self.globals.len() + self.funcs.len()) as u64;
         for g in &self.globals {
             // [type, address space << 2 | explicit type | constant, init id
@@ -927,7 +933,8 @@ impl Module {
                 Const::Int(v) => w.record(4, &[signed(*v)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
-                    let r: Vec<u64> = ids.iter().map(|&i| const_id(i)).collect();
+                    r.clear();
+                    r.extend(ids.iter().map(|&i| const_id(i)));
                     w.record(7, &r);
                 }
             }
@@ -1028,20 +1035,23 @@ impl Module {
         w.enter(METADATA_BLOCK, 3);
         for m in &self.mds {
             match m {
-                MdDef::Str(s) => w.record(1, &chars(s)),
+                MdDef::Str(s) => {
+                    fill_chars(&mut r, None, s);
+                    w.record(1, &r);
+                }
                 MdDef::Value(ty, v) => w.record(2, &[u64::from(ty.0), u64::from(abs(*v))]),
                 MdDef::Node(ops) => {
-                    let r: Vec<u64> = ops
-                        .iter()
-                        .map(|o| o.map_or(0, |m| u64::from(m.0) + 1))
-                        .collect();
+                    r.clear();
+                    r.extend(ops.iter().map(|o| o.map_or(0, |m| u64::from(m.0) + 1)));
                     w.record(3, &r);
                 }
             }
         }
         for (name, nodes) in &self.named {
-            w.record(4, &chars(name));
-            let r: Vec<u64> = nodes.iter().map(|m| u64::from(m.0)).collect();
+            fill_chars(&mut r, None, name);
+            w.record(4, &r);
+            r.clear();
+            r.extend(nodes.iter().map(|m| u64::from(m.0)));
             w.record(10, &r);
         }
         w.exit();
@@ -1066,8 +1076,7 @@ impl Module {
         .into_iter()
         .enumerate()
         {
-            let mut r = vec![id as u64];
-            r.extend(chars(kind));
+            fill_chars(&mut r, Some(id as u64), kind);
             w.record(6, &r);
         }
         w.exit();
@@ -1075,8 +1084,7 @@ impl Module {
         w.enter(VALUE_SYMTAB_BLOCK, 4);
         let names = self.globals.iter().map(|g| &g.name);
         for (i, name) in names.chain(self.funcs.iter().map(|f| &f.name)).enumerate() {
-            let mut r = vec![i as u64];
-            r.extend(chars(name));
+            fill_chars(&mut r, Some(i as u64), name);
             w.record(1, &r);
         }
         w.exit();
@@ -1084,8 +1092,6 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
-        // The operands of variable-length records, reused across them.
-        let mut r: Vec<u64> = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -1219,8 +1225,15 @@ fn successors(term: Option<Term>) -> Succs {
     }
 }
 
-fn chars(s: &str) -> Vec<u64> {
-    s.bytes().map(u64::from).collect()
+/// Fill scratch operand buffer `r` with an optional leading operand followed by
+/// the byte-expanded characters of `s`.
+fn fill_chars(r: &mut Vec<u64>, prefix: Option<u64>, s: &str) {
+    r.clear();
+    r.reserve(usize::from(prefix.is_some()) + s.len());
+    if let Some(p) = prefix {
+        r.push(p);
+    }
+    r.extend(s.bytes().map(u64::from));
 }
 
 /// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.

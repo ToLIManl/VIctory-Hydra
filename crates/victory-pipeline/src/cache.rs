@@ -14,12 +14,20 @@ use crate::Converter;
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
+    /// Compute a content-addressed key from a converter identity and one contiguous input slice.
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Compute a content-addressed key by streaming multiple input slices without concatenating them.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -497,6 +505,7 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+        assert_eq!(CacheKey::new(&v1, b"hello world"), CacheKey::from_parts(&v1, &[b"hello", b" ", b"world"]));
     }
 
     #[test]
