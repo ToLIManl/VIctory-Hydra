@@ -174,7 +174,7 @@ struct Inst {
     op: Op,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Term {
     Br(usize),
     CondBr(V, usize, usize),
@@ -230,11 +230,22 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// `Op::Call` instructions whose target resource is host-immutable for the
+    /// lifetime of the shader (e.g. `SLOT_MEMORY`, `SLOT_STRIDES`,
+    /// `SLOT_TABLE_STRIDES`), safe for cross-block CSE and `must_exec` LICM.
+    pure_loads: std::collections::HashSet<u32>,
     /// A block that was closed by a meet: later instructions aimed at it belong in the continuation.
     redirect: HashMap<usize, usize>,
 }
 
 impl Module {
+    /// Marks a call instruction `v` as reading host-immutable runtime tables,
+    /// allowing [`opt::REUSE`] and [`opt::LICM`] to treat it as pure.
+    pub(crate) fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
+        }
+    }
     /// Remap mesh signature IDs after linking and erase stores to unconsumed outputs.
     pub(super) fn link_signature_ops(
         &mut self,

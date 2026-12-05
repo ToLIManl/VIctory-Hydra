@@ -3359,6 +3359,8 @@ impl<'a> Lower<'a> {
             139,
             &[directory, at, iu, both, align],
         );
+        // `SLOT_MEMORY` is a host-immutable page directory for this submission.
+        self.s.m.mark_pure(entry);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         let (number, start) = (self.as_int(copy), self.as_int(start));
         let mask = k(self, !MEMORY_READ_ONLY);
@@ -8814,6 +8816,9 @@ impl<'a> Lower<'a> {
             139,
             &[h, byte, iu, mask, align],
         );
+        // `SLOT_STRIDES`/`SLOT_TABLE_STRIDES` are host-immutable runtime tables,
+        // so stores and barriers cannot invalidate them for cross-block CSE or LICM.
+        self.s.m.mark_pure(r);
         let f = self.s.m.extract(c, r, 0);
         let v = self.as_int(f);
         self.strides.insert(key, v);
