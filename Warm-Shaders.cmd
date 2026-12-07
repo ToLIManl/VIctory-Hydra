@@ -1,12 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-title VIctory-Hydra v2.0 - Offline Shader & Pipeline Precompiler
+title Victory Hydra 3.0 - Accelerated Offline Shader ^& Pipeline Precompiler
 
 :: ============================================================================
-:: Offline Precompiler for VIctory-Hydra v2.0 (Stage 17)
-:: - Compiles DXIL shaders + GPU PSO pipelines + D3D12 Pipeline Library
+:: Accelerated Offline Precompiler for Victory Hydra 3.0 (Stage 21)
+:: - ~2x faster (-48%) shader translator (#1769 + #687 single-flight dedup)
 :: - Automatically SKIPS anything already cached (safe to Ctrl+C & resume!)
-:: - Matches Play-VIctory.cmd compiler flags 1:1 so every shader hits cache
+:: - Matches Play-VIctory.cmd v3.0 shader flags 1:1 so every shader hits cache!
 :: ============================================================================
 
 set "ROOT=%~dp0"
@@ -35,50 +35,63 @@ if not defined VICTORY_GAME_DIR (
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
     echo [ERROR] game_scarlett_master.exe not found!
     echo.
-    echo Checked locations:
-    echo   1. "%ROOT%\game_scarlett_master.exe"
-    echo   2. "%ROOT%\..\Game\game_scarlett_master.exe"
-    echo   3. "%ROOT%\..\..\Game\game_scarlett_master.exe"
-    echo   4. "D:\down\GTA.6.Recomp-InsaneRamZes\Game\game_scarlett_master.exe"
-    echo.
     echo How to fix:
-    echo   - Option A: Put Warm-Shaders.cmd and victory.exe next to game_scarlett_master.exe.
-    echo   - Option B: Set VICTORY_GAME_DIR before running, e.g.:
-    echo               set "VICTORY_GAME_DIR=D:\Games\GTA6"
-    echo               Warm-Shaders.cmd
+    echo   - Put Warm-Shaders.cmd and victory.exe directly inside your GTA 6 folder
+    echo     next to game_scarlett_master.exe, OR set VICTORY_GAME_DIR first.
     echo.
     pause
     exit /b 2
 )
 
-:: Exact same cache & shader-compiler flags as Play-VIctory.cmd
-if not defined VICTORY_CACHE_DIR (
-    if exist "%LOCALAPPDATA%\VIctory\cache-portheon-hydra" (
-        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-portheon-hydra"
-    ) else (
-        set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-hydra-v2"
+:: Load optional user-overrides.txt so AMD / custom shader overrides match Play-VIctory.cmd
+if exist "%ROOT%\user-overrides.txt" (
+    for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%ROOT%\user-overrides.txt") do (
+        if not "%%~A"=="" if not defined %%~A set "%%~A=%%~B"
     )
 )
-if not defined VICTORY_STREAMLINE_DIR if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
-    set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
+
+:: Exact same v3.0 cache & shader-compiler flags as Play-VIctory.cmd (1:1 key match!)
+if not defined VICTORY_CACHE_DIR set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-hydra-v3"
+if not defined VICTORY_STREAMLINE_DIR (
+    if exist "%ROOT%\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+        set "VICTORY_STREAMLINE_DIR=%ROOT%\nvidia-sdk\Streamline\bin\x64"
+    ) else if exist "%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64\sl.interposer.dll" (
+        set "VICTORY_STREAMLINE_DIR=%LOCALAPPDATA%\victory\nvidia-sdk\Streamline\bin\x64"
+    )
 )
-if not defined VICTORY_FIDELITYFX_DIR if exist "%ROOT%\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" (
-    set "VICTORY_FIDELITYFX_DIR=%ROOT%\amd-sdk\FidelityFX\bin"
+if not defined VICTORY_FIDELITYFX_DIR (
+    if exist "%ROOT%\amd-sdk\FidelityFX\bin\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%ROOT%\amd-sdk\FidelityFX\bin"
+    ) else if exist "%LOCALAPPDATA%\victory\amd-fidelityfx\amd_fidelityfx_framegeneration_dx12.dll" (
+        set "VICTORY_FIDELITYFX_DIR=%LOCALAPPDATA%\victory\amd-fidelityfx"
+    )
 )
-set "VICTORY_RT_SKIP_DEAD=1"
-set "VICTORY_RT_SKIP_GATHER_COPY=1"
-set "VICTORY_RT_RESOLVE=0"
-set "VICTORY_UNIFORM_LOADS=1"
-set "VICTORY_BVH_MISS=1"
-set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
-set "VICTORY_EARLY_DEPTH=1"
-set "VICTORY_NAN_SCRUB=1"
-set "VICTORY_SHADER_OPT=511"
-set "VICTORY_FAST_FLOAT=1"
-set "VICTORY_PORT_CONSTANTS=0"
-set "VICTORY_PORT_CBV=0"
-set "VICTORY_PAIRED_LANES=1"
-set "VICTORY_BCPACK_CACHE=1"
+
+if not defined VICTORY_LS_STAGE set "VICTORY_LS_STAGE=1"
+if not defined VICTORY_LS_SHADERS set "VICTORY_LS_SHADERS=1"
+if not defined VICTORY_LS_SHADER_REPLACE set "VICTORY_LS_SHADER_REPLACE=1"
+if not defined VICTORY_LS_PIPELINES set "VICTORY_LS_PIPELINES=1"
+if not defined VICTORY_LS_SHADERS_V120 set "VICTORY_LS_SHADERS_V120=1"
+if not defined VICTORY_LS_SHADOW_PAIRS set "VICTORY_LS_SHADOW_PAIRS=1"
+if not defined VICTORY_LS_TILED_SHADOW_PAIRS set "VICTORY_LS_TILED_SHADOW_PAIRS=1"
+if not defined VICTORY_LS_UINT_BUFFER set "VICTORY_LS_UINT_BUFFER=1"
+if not defined VICTORY_BVH_MISS set "VICTORY_BVH_MISS=1"
+if not defined VICTORY_UNIFORM_LOADS set "VICTORY_UNIFORM_LOADS=1"
+if not defined VICTORY_CLAMP_EARLY set "VICTORY_CLAMP_EARLY=1"
+if not defined VICTORY_LEAVE_OUT set "VICTORY_LEAVE_OUT=02384a60fda6f2d0"
+if not defined VICTORY_EARLY_DEPTH set "VICTORY_EARLY_DEPTH=1"
+if not defined VICTORY_NAN_SCRUB set "VICTORY_NAN_SCRUB=1"
+if not defined VICTORY_COMPOSE_NAN set "VICTORY_COMPOSE_NAN=1"
+if not defined VICTORY_EXACT64 set "VICTORY_EXACT64=71883e40620a567a+7168dd781ca7efb9"
+if not defined VICTORY_WATER_LIGHT set "VICTORY_WATER_LIGHT=0"
+if not defined VICTORY_SHADER_OPT set "VICTORY_SHADER_OPT=511"
+if not defined VICTORY_FAST_FLOAT set "VICTORY_FAST_FLOAT=0"
+if not defined VICTORY_W3_FINITE_MAX_MIN set "VICTORY_W3_FINITE_MAX_MIN=1"
+if not defined VICTORY_W3_MED3_FRACT set "VICTORY_W3_MED3_FRACT=1"
+if not defined VICTORY_W3_WIDE_LOADS set "VICTORY_W3_WIDE_LOADS=1"
+if not defined VICTORY_LDS_BATCH set "VICTORY_LDS_BATCH=1"
+if not defined VICTORY_PAIR_FIRST set "VICTORY_PAIR_FIRST=1"
+if not defined VICTORY_BCPACK_CACHE set "VICTORY_BCPACK_CACHE=1"
 if not defined VICTORY_BCPACK_CACHE_DIR (
     if exist "%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache" (
         set "VICTORY_BCPACK_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto\bcpack-cache"
@@ -106,14 +119,15 @@ for %%A in (%*) do (
 )
 
 echo ============================================================================
-echo  VIctory-Hydra v2.0 - Offline Shader ^& Pipeline Precompiler
+echo  Victory Hydra 3.0 (Stage 21) - Accelerated Shader ^& Pipeline Precompiler
+echo  Translator : ~2x faster (-48%, #1769 + #687) — essential for lag-free play!
 echo ============================================================================
 echo  Game Dir   : %VICTORY_GAME_DIR%
 echo  ShaderCache: %VICTORY_CACHE_DIR%
 echo  Workers    : %VICTORY_PRELOAD_JOBS% threads
 echo  Mode       : %MODE_LABEL%
 echo  Resume     : Already compiled shaders/pipelines are SKIPPED automatically.
-echo               You can press Ctrl+C anytime and continue later!
+echo               Press Ctrl+C anytime to pause and run again later to resume!
 echo ============================================================================
 powershell -NoProfile -Command ^
   "$c = Get-PSDrive C; $free = [math]::Round($c.Free/1GB, 2);" ^
@@ -130,7 +144,7 @@ set "RC=%errorlevel%"
 echo.
 echo ============================================================================
 if "%RC%"=="0" (
-    echo  [DONE] Cache precompilation finished! Now launch Play-VIctory.cmd
+    echo  [DONE] Shader precompilation finished! Now launch Play-VIctory.cmd (~10s boot)
 ) else (
     echo  [STOPPED] Exit code %RC% ^(all progress saved to cache - run again to resume^)
 )

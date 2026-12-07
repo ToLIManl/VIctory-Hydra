@@ -1,43 +1,61 @@
 # ============================================================================
-# VIctory-Hydra — Personal Overrides (user-overrides.txt)
+# Victory Hydra 3.0 (Stage 21) — Personal Overrides (user-overrides.txt)
 # ============================================================================
-# Play-VIctory.cmd automatically detects your GPU, VRAM, CPU threads, RAM,
-# and HDD/SSD to choose the optimal golden-middle settings for your PC.
+# Run "Setup-VIctory.cmd --tune-only" anytime to switch interactively between:
+#   1) Creator's Verified Config (Recommended / Original Author Baseline)
+#   2) Experimental Auto-Tune for YOUR PC (tailors both F1 + .cmd flags)
+#   (You can ALWAYS restore Creator's Config anytime via Setup-VIctory.cmd!)
 #
-# To override ANY setting without editing Play-VIctory.cmd, simply remove
-# the leading "#" on a line below and save! Your settings survive updates.
-#
-# Play-VIctory.cmd сам определяет видеокарту, VRAM, процессор, ОЗУ и HDD/SSD
-# и подбирает золотую середину под твой ПК.
-# Чтобы вручную переопределить любой параметр — просто убери "#" в начале
-# строки и сохрани файл (он сохраняется при обновлении через Update-VIctory.cmd).
+# To override ANY setting manually without editing Play-VIctory.cmd, remove
+# the leading "#" on a line below and save (UTF-8 without BOM / ASCII).
 # ============================================================================
 
-# --- Disable Hardware Auto-Tune (0 = use static defaults instead) ---
+# --- Disable dynamic Auto-Tune at launch (0 = lock exact Play-VIctory.cmd / Creator defaults) ---
 # VICTORY_AUTO_TUNE=0
 
-# --- Disable loading-screen update check (0 = offline / never check GitHub) ---
+# --- Disable loading-screen GitHub update check (0 = offline) ---
 # VICTORY_UPDATE_CHECK=0
 
-# --- Console profile: series-x (high fidelity) or series-s (lighter, for 8 GB GPUs) ---
+# --- Hardware Ray Tracing (DXR 1.1): OFF by default (enable inside F1 -> Experimental) ---
+# VICTORY_HW_RT=0
+
+# --- Console Profile & Resolution ---
+# series-x (10-32 GB VRAM) | series-s (lighter 6-8 GB VRAM budget)
 # VICTORY_CONSOLE=series-x
+# VICTORY_NATIVE_1440P=0
+# VICTORY_SERIES_X_1080P=0
 
-# --- RAGE 9 Physical Streaming Pool (0 = stock 6236 MiB; 4608 = saves 1.6 GB RAM on 16 GB PCs) ---
-# VICTORY_STREAM_POOL_MB=0
+# --- RAGE 9 Physical Streaming Pool & Host RAM Floor ---
+# 6224 = Series X full pool (32 GB+ RAM) | 5120 = 24 GB RAM | 4608 = 16 GB RAM (needs >=16-24 GB SSD Pagefile!)
+# VICTORY_STREAM_POOL_MB=6224
+# VICTORY_LS_HOST_RAM_FLOOR_MB=768
 
-# --- VRAM Window Budget in MiB (1024 for 8 GB GPU, 3200 for 12 GB GPU, 3584+ for 16+ GB GPU) ---
-# VICTORY_CARD_WINDOWS_MB=3200
+# --- v3.0 Subrender Recording Threads & THIN Mode ---
+# THIN=0 + LS_SUBRENDER=8 is the v3.0 golden path (5 on 4C/8T CPUs; 8 on 6C/12T+)
+# VICTORY_THIN=0
+# VICTORY_LS_SUBRENDER=8
+# VICTORY_LAND_THREADS=4
 
-# --- Idle VRAM window recycle in ms (20000 = 20s on <=12 GB GPUs; 0 = off on 16+ GB GPUs) ---
-# VICTORY_CARD_WINDOWS_IDLE_MS=20000
-
-# --- Frame Generation backend (RTX 40/50: FRAMEGEN=1; RTX 20/30: FSR_FRAMEGEN=1) ---
-# VICTORY_FRAMEGEN=0
-# VICTORY_FSR_FRAMEGEN=1
-
-# --- DirectStorage decode workers & SSD BCPack stream cache size (MB) ---
+# --- DirectStorage SSD BCPack Cache & HDD Priority ---
+# HDD: 20480 MiB + DSTORAGE_PRIO_HDD=soft + 4 workers | SSD: 12288 MiB + DSTORAGE_PRIO_HDD=off + 4-6 workers
 # VICTORY_DSTORAGE_WORKERS=4
+# VICTORY_DSTORAGE_PRIO_HDD=soft
 # VICTORY_BCPACK_CACHE_MB=20480
 
-# --- Pipeline compiler background workers (2 for 4C/8T, 4 for 6C/12T, 6 for 8C/16T+) ---
-# VICTORY_PIPELINE_WORKERS=4
+# --- Non-RT Reflections, Shadows & Wave32 Switches ---
+# VICTORY_SKIP_BVH=3
+# VICTORY_RAGE_SR_FALLBACK=1
+# VICTORY_RAYMISS_KEEP=0
+# VICTORY_KEEP_ALPHA_RAYMISS=1
+# VICTORY_QUAD_BASE_FALLBACK=0
+# VICTORY_LS_TILED_SHADOW_PAIRS=1
+
+# --- Upscaler, Frame Generation & AMD RDNA Guardrails ---
+# Frame Generation in F1 automatically enables VICTORY_ASYNC_SUBMIT=1 on startup!
+# VICTORY_DLSS=1
+# VICTORY_DLSS_MODE=performance
+# VICTORY_FRAMEGEN=0
+# VICTORY_FSR_FRAMEGEN=0
+# VICTORY_AMD_SAFE=1
+# VICTORY_NAN_SCRUB=0
+# VICTORY_LEAVE_OUT=none

@@ -39,7 +39,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "};" ^
   "Remove-Item $stageDir -Recurse -Force -ErrorAction SilentlyContinue;" ^
   "Remove-Item $zipPath -Force -ErrorAction SilentlyContinue;" ^
-  "Write-Host ''; Write-Host ('SUCCESS! Updated to ' + $name + '. Run Play-VIctory.cmd to play!') -ForegroundColor Green;"
+  "Write-Host ''; Write-Host ('SUCCESS! Updated to ' + $name + '. Next: run Setup-VIctory.cmd (optional), Warm-Shaders.cmd (recommended), then Play-VIctory.cmd!') -ForegroundColor Green;"
 
 if errorlevel 1 (
     echo.
