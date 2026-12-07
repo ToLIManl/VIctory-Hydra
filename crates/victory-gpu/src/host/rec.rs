@@ -725,7 +725,7 @@ mod tests {
     fn fake_uav(tag: Option<usize>) -> D3D12_RESOURCE_BARRIER {
         // SAFETY: `ManuallyDrop` ensures no COM AddRef/Release on synthetic pointer tags.
         let ptr: Option<ID3D12Resource> = match tag {
-            Some(t) => unsafe { std::mem::transmute(t) },
+            Some(t) => unsafe { std::mem::transmute::<usize, Option<ID3D12Resource>>(t) },
             None => None,
         };
         D3D12_RESOURCE_BARRIER {
@@ -742,11 +742,11 @@ mod tests {
     fn fake_aliasing(before: Option<usize>, after: Option<usize>) -> D3D12_RESOURCE_BARRIER {
         // SAFETY: `ManuallyDrop` ensures no COM AddRef/Release on synthetic pointer tags.
         let before_ptr: Option<ID3D12Resource> = match before {
-            Some(t) => unsafe { std::mem::transmute(t) },
+            Some(t) => unsafe { std::mem::transmute::<usize, Option<ID3D12Resource>>(t) },
             None => None,
         };
         let after_ptr: Option<ID3D12Resource> = match after {
-            Some(t) => unsafe { std::mem::transmute(t) },
+            Some(t) => unsafe { std::mem::transmute::<usize, Option<ID3D12Resource>>(t) },
             None => None,
         };
         D3D12_RESOURCE_BARRIER {
