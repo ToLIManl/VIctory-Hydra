@@ -6580,7 +6580,7 @@ mod panel;
 pub(crate) mod place;
 mod pacing;
 mod present_ctrl;
-mod rec;
+pub(crate) mod rec;
 mod recycle;
 
 /// A buffer of at least `size` bytes for one recording of a list: taken
@@ -7043,9 +7043,10 @@ impl Host {
             }
             // The list is open and empty: its run is timed from here.
             let meter = crate::cardmeter::begin(&list, crate::cardmeter::Kind::Lists).raw();
+            let enhanced = place::enhanced_barriers(self);
             Ok(HostList {
                 allocator: Mutex::new((allocator, now_ms())),
-                list: rec::Rec::new(list),
+                list: rec::Rec::new(list, enhanced),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 shared_scratch: Mutex::new(Scratch::shared()),
@@ -11656,6 +11657,15 @@ impl HostList {
         if close_lean() >= 2 {
             return;
         }
+        // Under enhanced barriers, `batch::record_rec` synchronizes scratch
+        // buffers solely via `D3D12_BUFFER_BARRIER` (leaving them in `COMMON`),
+        // so no closing legacy state transitions are needed.
+        if crate::indirect::enhanced_indirect_on()
+            && host().is_some_and(place::enhanced_barriers)
+            && self.list.has_enhanced()
+        {
+            return;
+        }
         let barriers: Vec<D3D12_RESOURCE_BARRIER> = args.0[..used]
             .iter()
             .map(|b| transition(b, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON))
@@ -11680,6 +11690,15 @@ impl HostList {
                 return;
             }
             deferred.indirect_readable = 0;
+        }
+        // Under enhanced barriers, `indirect::record_clamp_rec` synchronizes
+        // `scratch` solely via `D3D12_BUFFER_BARRIER` (leaving it in `COMMON`),
+        // so no closing legacy state transition is needed.
+        if crate::indirect::enhanced_indirect_on()
+            && host().is_some_and(place::enhanced_barriers)
+            && self.list.has_enhanced()
+        {
+            return;
         }
         let barrier = transition(
             scratch,

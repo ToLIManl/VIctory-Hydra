@@ -18,6 +18,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 /// Whether barriers are coalesced (`VICTORY_JOIN_BARRIERS=0` disables; default on).
 pub(crate) fn on() -> bool {
@@ -44,10 +45,185 @@ pub(crate) fn more() -> bool {
 /// (`ManuallyDrop`): callers only pass resources that stay alive for the
 /// duration of the list recording (textures in `HostList::states`, list-owned
 /// scratch/budget buffers, or title resources).
-struct Held(Vec<D3D12_RESOURCE_BARRIER>);
+///
+/// Ordering invariant: `legacy` and enhanced (`global_uav` / `buffers`) are
+/// never populated at the same time. If a legacy barrier arrives while enhanced
+/// barriers are held, enhanced barriers are flushed first; if an enhanced
+/// barrier arrives while legacy barriers are held, legacy barriers are flushed
+/// first.
+#[derive(Default)]
+struct Held {
+    legacy: Vec<D3D12_RESOURCE_BARRIER>,
+    global_uav: bool,
+    buffers: Vec<D3D12_BUFFER_BARRIER>,
+}
 
 // SAFETY: borrowed interface pointers of free-threaded D3D12 objects.
 unsafe impl Send for Held {}
+
+/// Narrow enhanced global barrier equivalent to a legacy null UAV barrier
+/// before an indirect clamp compute pass: waits for prior shader/clear UAV
+/// writes before `COMPUTE_SHADING` reads SRVs or updates the budget UAV.
+pub(crate) fn uav_global_barrier() -> D3D12_GLOBAL_BARRIER {
+    D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    }
+}
+
+/// Raw COM pointer identity of an enhanced buffer barrier's resource.
+fn enhanced_buffer_resource(b: &D3D12_BUFFER_BARRIER) -> Option<usize> {
+    b.pResource.as_ref().map(|r| Interface::as_raw(r) as usize)
+}
+
+impl Held {
+    #[inline]
+    fn has_legacy(&self) -> bool {
+        !self.legacy.is_empty()
+    }
+
+    #[inline]
+    fn has_enhanced(&self) -> bool {
+        self.global_uav || !self.buffers.is_empty()
+    }
+
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.has_legacy() || self.has_enhanced()
+    }
+
+    fn clear(&mut self) {
+        self.legacy.clear();
+        self.global_uav = false;
+        self.buffers.clear();
+    }
+
+    /// Enqueues legacy `barriers`, flushing any held enhanced barriers first to
+    /// preserve exact barrier ordering. Returns `(folded, emitted)`.
+    fn enqueue_legacy(
+        &mut self,
+        barriers: &[D3D12_RESOURCE_BARRIER],
+        allow_fold: bool,
+        emit_legacy: impl FnMut(&[D3D12_RESOURCE_BARRIER]),
+        mut emit_enhanced: impl FnMut(bool, &[D3D12_BUFFER_BARRIER]),
+    ) -> (u64, u64) {
+        let mut emitted = 0u64;
+        if self.has_enhanced() {
+            emit_enhanced(self.global_uav, &self.buffers);
+            self.global_uav = false;
+            self.buffers.clear();
+            emitted += 1;
+        }
+        let (folded, leg_emitted) = enqueue_barriers(&mut self.legacy, barriers, allow_fold, emit_legacy);
+        (folded, emitted + leg_emitted)
+    }
+
+    /// Enqueues an enhanced global UAV barrier, flushing any held legacy
+    /// barriers first. Coalesces duplicate queued global UAV barriers.
+    /// Returns `(folded, emitted)`.
+    fn enqueue_global_uav(
+        &mut self,
+        mut emit_legacy: impl FnMut(&[D3D12_RESOURCE_BARRIER]),
+    ) -> (u64, u64) {
+        let mut emitted = 0u64;
+        if self.has_legacy() {
+            emit_legacy(&self.legacy);
+            self.legacy.clear();
+            emitted += 1;
+        }
+        let folded = u64::from(self.global_uav);
+        self.global_uav = true;
+        (folded, emitted)
+    }
+
+    /// Enqueues an enhanced buffer barrier, flushing any held legacy barriers
+    /// first, and flushing held enhanced barriers if `barrier.pResource` is
+    /// already queued (preventing conflicting same-resource barriers in one
+    /// `Barrier` call). Returns `emitted`.
+    fn enqueue_buffer_barrier(
+        &mut self,
+        barrier: D3D12_BUFFER_BARRIER,
+        mut emit_legacy: impl FnMut(&[D3D12_RESOURCE_BARRIER]),
+        mut emit_enhanced: impl FnMut(bool, &[D3D12_BUFFER_BARRIER]),
+    ) -> u64 {
+        let mut emitted = 0u64;
+        if self.has_legacy() {
+            emit_legacy(&self.legacy);
+            self.legacy.clear();
+            emitted += 1;
+        }
+        let target_raw = enhanced_buffer_resource(&barrier);
+        let dup = target_raw.is_some()
+            && self.buffers.iter().any(|h| enhanced_buffer_resource(h) == target_raw);
+        if dup {
+            emit_enhanced(self.global_uav, &self.buffers);
+            self.global_uav = false;
+            self.buffers.clear();
+            emitted += 1;
+        }
+        self.buffers.push(barrier);
+        emitted
+    }
+
+    /// Flushes whichever kind of barrier is currently held. Returns `emitted`.
+    fn flush_all(
+        &mut self,
+        mut emit_legacy: impl FnMut(&[D3D12_RESOURCE_BARRIER]),
+        mut emit_enhanced: impl FnMut(bool, &[D3D12_BUFFER_BARRIER]),
+    ) -> u64 {
+        let mut emitted = 0u64;
+        if !self.legacy.is_empty() {
+            emit_legacy(&self.legacy);
+            self.legacy.clear();
+            emitted += 1;
+        }
+        if self.has_enhanced() {
+            emit_enhanced(self.global_uav, &self.buffers);
+            self.global_uav = false;
+            self.buffers.clear();
+            emitted += 1;
+        }
+        emitted
+    }
+}
+
+/// Emits enhanced global and/or buffer barriers in a single
+/// `ID3D12GraphicsCommandList7::Barrier` call.
+///
+/// # Safety
+/// Open command list; every resource in `buffers` stays alive until list reset.
+unsafe fn emit_enhanced(
+    list7: &ID3D12GraphicsCommandList7,
+    global_uav: bool,
+    buffers: &[D3D12_BUFFER_BARRIER],
+) {
+    let global_b = global_uav.then(uav_global_barrier);
+    let mut groups = [D3D12_BARRIER_GROUP::default(); 2];
+    let mut n = 0usize;
+    if let Some(ref gb) = global_b {
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: gb },
+        };
+        n += 1;
+    }
+    if !buffers.is_empty() {
+        groups[n] = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr() },
+        };
+        n += 1;
+    }
+    if n > 0 {
+        crate::barstat::enhanced(usize::from(global_uav), buffers.len(), 0);
+        // SAFETY: open list; `global_b` and `buffers` outlive the call.
+        unsafe { list7.Barrier(&groups[..n]) };
+    }
+}
 
 /// Since the last frame-rate line: `[asked, emitted, folded]`.
 pub(crate) static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -327,17 +503,30 @@ fn enqueue_barriers(
 /// D3D12 graphics command list with deferred barrier coalescing.
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list7: Option<ID3D12GraphicsCommandList7>,
     any: AtomicBool,
     held: Mutex<Held>,
 }
 
 impl Rec {
-    pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
+    pub(crate) fn new(list: ID3D12GraphicsCommandList, enhanced_barriers: bool) -> Self {
+        let list7 = if enhanced_barriers {
+            list.cast::<ID3D12GraphicsCommandList7>().ok()
+        } else {
+            None
+        };
         Self {
             list,
+            list7,
             any: AtomicBool::new(false),
-            held: Mutex::new(Held(Vec::new())),
+            held: Mutex::new(Held::default()),
         }
+    }
+
+    /// Whether this command list supports D3D12 Enhanced Barriers (`ID3D12GraphicsCommandList7`).
+    #[inline]
+    pub(crate) fn has_enhanced(&self) -> bool {
+        self.list7.is_some()
     }
 
     /// Records `barriers` now, or buffers them to coalesce with adjacent
@@ -360,9 +549,56 @@ impl Rec {
         }
         let allow_fold = more();
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
-        let (folded, emitted) = enqueue_barriers(&mut held.0, barriers, allow_fold, |batch| {
-            // SAFETY: open list; all resources in `batch` remain alive.
-            unsafe { crate::barstat::rb(&self.list, batch) };
+        let list = &self.list;
+        let list7 = self.list7.as_ref();
+        let (folded, emitted) = held.enqueue_legacy(
+            barriers,
+            allow_fold,
+            |batch| {
+                // SAFETY: open list; all resources in `batch` remain alive.
+                unsafe { crate::barstat::rb(list, batch) };
+            },
+            |global_uav, buffers| {
+                if let Some(list7) = list7 {
+                    // SAFETY: open list; all resources in `buffers` remain alive.
+                    unsafe { emit_enhanced(list7, global_uav, buffers) };
+                }
+            },
+        );
+        if folded > 0 {
+            STATS[2].fetch_add(folded, Relaxed);
+        }
+        if emitted > 0 {
+            STATS[1].fetch_add(emitted, Relaxed);
+        }
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(held.has_any(), Relaxed);
+    }
+
+    /// Records a narrow enhanced global UAV barrier (coalesced with adjacent
+    /// enhanced buffer barriers into one `ID3D12GraphicsCommandList7::Barrier`
+    /// call when [`on`] is enabled); returns `false` if enhanced barriers are
+    /// unavailable on this list.
+    ///
+    /// # Safety
+    /// Open command list.
+    pub(crate) unsafe fn global_uav(&self) -> bool {
+        let Some(list7) = self.list7.as_ref() else {
+            return false;
+        };
+        if !on() {
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: open list.
+            unsafe { emit_enhanced(list7, true, &[]) };
+            return true;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let list = &self.list;
+        let (folded, emitted) = held.enqueue_global_uav(|batch| {
+            // SAFETY: open list; resources in `batch` remain alive.
+            unsafe { crate::barstat::rb(list, batch) };
         });
         if folded > 0 {
             STATS[2].fetch_add(folded, Relaxed);
@@ -371,18 +607,70 @@ impl Rec {
             STATS[1].fetch_add(emitted, Relaxed);
         }
         STATS[0].fetch_add(1, Relaxed);
-        self.any.store(!held.0.is_empty(), Relaxed);
+        self.any.store(held.has_any(), Relaxed);
+        true
     }
 
-    /// Emits any buffered barriers immediately in a single `ResourceBarrier` call.
+    /// Records one enhanced buffer barrier (held and coalesced into the same
+    /// `ID3D12GraphicsCommandList7::Barrier` call as a pending [`global_uav`]
+    /// barrier when [`on`] is enabled); returns `false` if enhanced barriers
+    /// are unavailable on this list.
+    ///
+    /// # Safety
+    /// Open command list; `barrier.pResource` stays alive until list reset.
+    pub(crate) unsafe fn buffer_barrier(&self, barrier: D3D12_BUFFER_BARRIER) -> bool {
+        let Some(list7) = self.list7.as_ref() else {
+            return false;
+        };
+        if !on() {
+            if self.any.load(Relaxed) {
+                self.flush();
+            }
+            // SAFETY: open list; `barrier` outlives the call.
+            unsafe { emit_enhanced(list7, false, &[barrier]) };
+            return true;
+        }
+        let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
+        let list = &self.list;
+        let emitted = held.enqueue_buffer_barrier(
+            barrier,
+            |batch| {
+                // SAFETY: open list; resources in `batch` remain alive.
+                unsafe { crate::barstat::rb(list, batch) };
+            },
+            |global_uav, buffers| {
+                // SAFETY: open list; buffered resources stay alive until reset.
+                unsafe { emit_enhanced(list7, global_uav, buffers) };
+            },
+        );
+        if emitted > 0 {
+            STATS[1].fetch_add(emitted, Relaxed);
+        }
+        STATS[0].fetch_add(1, Relaxed);
+        self.any.store(held.has_any(), Relaxed);
+        true
+    }
+
+    /// Emits any buffered barriers immediately in exact queued order.
     pub(crate) fn flush(&self) {
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
         self.any.store(false, Relaxed);
-        if !held.0.is_empty() {
-            // SAFETY: open list; resources in `held` are live for this recording.
-            unsafe { crate::barstat::rb(&self.list, &held.0) };
-            held.0.clear();
-            STATS[1].fetch_add(1, Relaxed);
+        let list = &self.list;
+        let list7 = self.list7.as_ref();
+        let emitted = held.flush_all(
+            |batch| {
+                // SAFETY: open list; resources in `batch` are live for this recording.
+                unsafe { crate::barstat::rb(list, batch) };
+            },
+            |global_uav, buffers| {
+                if let Some(list7) = list7 {
+                    // SAFETY: open list; resources in `buffers` are live for this recording.
+                    unsafe { emit_enhanced(list7, global_uav, buffers) };
+                }
+            },
+        );
+        if emitted > 0 {
+            STATS[1].fetch_add(emitted, Relaxed);
         }
     }
 
@@ -390,7 +678,7 @@ impl Rec {
     /// resetting a list that may not have been closed cleanly).
     pub(crate) fn clear_held(&self) {
         if self.any.swap(false, Relaxed) {
-            self.held.lock().unwrap_or_else(|e| e.into_inner()).0.clear();
+            self.held.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
     }
 }
@@ -827,5 +1115,200 @@ mod tests {
         ];
         assert!(!fold(&mut held, &fake_transition(0x1000, srv, dest, all)));
         assert_eq!(held.len(), 2);
+    }
+
+    fn fake_buffer_barrier(
+        tag: usize,
+        sync_before: D3D12_BARRIER_SYNC,
+        sync_after: D3D12_BARRIER_SYNC,
+        access_before: D3D12_BARRIER_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS,
+    ) -> D3D12_BUFFER_BARRIER {
+        // SAFETY: `ManuallyDrop` ensures no COM AddRef/Release on synthetic pointer tags.
+        let ptr: Option<ID3D12Resource> = unsafe { std::mem::transmute(tag) };
+        D3D12_BUFFER_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+            pResource: std::mem::ManuallyDrop::new(ptr),
+            Offset: 0,
+            Size: u64::MAX,
+        }
+    }
+
+    #[test]
+    fn legacy_and_enhanced_barriers_preserve_exact_flush_ordering() {
+        use std::cell::RefCell;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Legacy(Vec<(i32, Option<usize>, i32, i32)>),
+            Enhanced { global_uav: bool, bufs: Vec<(Option<usize>, i32, i32)> },
+        }
+        let log: RefCell<Vec<Ev>> = RefCell::new(Vec::new());
+        let mut held = Held::default();
+        let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+        let b1 = fake_buffer_barrier(
+            0x3000,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        );
+        let b2 = fake_buffer_barrier(
+            0x4000,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        );
+        let b1_again = fake_buffer_barrier(
+            0x3000,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        );
+
+        let snap_bufs = |bufs: &[D3D12_BUFFER_BARRIER]| {
+            bufs.iter()
+                .map(|b| (enhanced_buffer_resource(b), b.SyncBefore.0, b.SyncAfter.0))
+                .collect()
+        };
+
+        // 1. Legacy queued -> enhanced global_uav arrives -> legacy MUST flush first.
+        let (f, e) = held.enqueue_legacy(
+            &[fake_transition(0x1000, common, srv, all)],
+            true,
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!((f, e), (0, 0));
+        let (f, e) = held.enqueue_global_uav(|leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))));
+        assert_eq!((f, e), (0, 1));
+        assert!(!held.has_legacy() && held.has_enhanced());
+
+        // 2. Duplicate global_uav folds, and disjoint buffer barriers coalesce with it.
+        let (f, e) = held.enqueue_global_uav(|leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))));
+        assert_eq!((f, e), (1, 0));
+        let e = held.enqueue_buffer_barrier(
+            b1,
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!(e, 0);
+        let e = held.enqueue_buffer_barrier(
+            b2,
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!(e, 0);
+
+        // 3. Same-resource buffer barrier forces flushing the held enhanced batch (global + b1 + b2) first.
+        let e = held.enqueue_buffer_barrier(
+            b1_again,
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!(e, 1);
+
+        // 4. Legacy arrives while enhanced (b1_again) is queued -> enhanced MUST flush first!
+        let (f, e) = held.enqueue_legacy(
+            &[fake_transition(0x2000, rt, srv, all)],
+            true,
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!((f, e), (0, 1));
+        assert!(held.has_legacy() && !held.has_enhanced());
+
+        // 5. Final flush emits trailing legacy barrier.
+        let e = held.flush_all(
+            |leg| log.borrow_mut().push(Ev::Legacy(snapshot(leg))),
+            |g, b| log.borrow_mut().push(Ev::Enhanced { global_uav: g, bufs: snap_bufs(b) }),
+        );
+        assert_eq!(e, 1);
+        assert!(!held.has_any());
+
+        assert_eq!(
+            log.into_inner(),
+            vec![
+                Ev::Legacy(vec![(
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0,
+                    Some(0x1000),
+                    common.0,
+                    srv.0,
+                )]),
+                Ev::Enhanced {
+                    global_uav: true,
+                    bufs: vec![
+                        (
+                            Some(0x3000),
+                            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+                        ),
+                        (
+                            Some(0x4000),
+                            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+                            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+                        ),
+                    ],
+                },
+                Ev::Enhanced {
+                    global_uav: false,
+                    bufs: vec![(
+                        Some(0x3000),
+                        D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+                        D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0,
+                    )],
+                },
+                Ev::Legacy(vec![(
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION.0,
+                    Some(0x2000),
+                    rt.0,
+                    srv.0,
+                )]),
+            ]
+        );
+    }
+
+    #[test]
+    fn buffer_barrier_flushes_pending_legacy_first() {
+        use std::cell::RefCell;
+
+        let events: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+        let mut held = Held::default();
+        let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        held.enqueue_legacy(
+            &[fake_transition(0x1000, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, all)],
+            true,
+            |_| events.borrow_mut().push("legacy"),
+            |_, _| events.borrow_mut().push("enhanced"),
+        );
+        let b = fake_buffer_barrier(
+            0x2000,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+        );
+        let emitted = held.enqueue_buffer_barrier(
+            b,
+            |_| events.borrow_mut().push("legacy"),
+            |_, _| events.borrow_mut().push("enhanced"),
+        );
+        assert_eq!(emitted, 1);
+        assert_eq!(*events.borrow(), vec!["legacy"]);
+        assert!(!held.has_legacy() && held.has_enhanced());
+        held.flush_all(
+            |_| events.borrow_mut().push("legacy"),
+            |_, _| events.borrow_mut().push("enhanced"),
+        );
+        assert_eq!(events.into_inner(), vec!["legacy", "enhanced"]);
     }
 }

@@ -308,6 +308,7 @@ impl WriteLog {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes) if `wait`, before
 /// what reads the clamped records.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -343,6 +344,99 @@ pub(super) fn record(
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         crate::barstat::rb(l, &[after]);
+    }
+}
+
+/// Borrowed enhanced buffer barrier on `dst` (no COM AddRef; `dst` is kept alive
+/// by `HostList` until list reset).
+pub(super) fn buf_barrier(
+    dst: &ID3D12Resource,
+    sync_before: D3D12_BARRIER_SYNC,
+    sync_after: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+    access_after: D3D12_BARRIER_ACCESS,
+) -> D3D12_BUFFER_BARRIER {
+    D3D12_BUFFER_BARRIER {
+        SyncBefore: sync_before,
+        SyncAfter: sync_after,
+        AccessBefore: access_before,
+        AccessAfter: access_after,
+        // SAFETY: borrowed COM pointer; `ManuallyDrop` prevents release.
+        pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(dst) }),
+        Offset: 0,
+        Size: u64::MAX,
+    }
+}
+
+/// Same as [`record`], recording through [`crate::host::rec::Rec`]:
+/// - when `VICTORY_INDIRECT_ENHANCED` is on and `rec.has_enhanced()` is true,
+///   uses narrow Enhanced Buffer Barriers (`COMPUTE_SHADING/UAV <->
+///   EXECUTE_INDIRECT/INDIRECT_ARGUMENT`) coalesced into a single
+///   `ID3D12GraphicsCommandList7::Barrier` call with the preceding global UAV
+///   barrier, leaving `dst` in `COMMON` (skipping `batches_common` transitions);
+/// - otherwise coalesces legacy barriers through `rec.barriers`.
+pub(super) fn record_rec(
+    c: &Clamp,
+    rec: &crate::host::rec::Rec,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    wait: bool,
+) {
+    let need_trans = before != D3D12_RESOURCE_STATE_COMMON;
+    let use_enhanced = super::enhanced_indirect_on() && rec.has_enhanced();
+    // SAFETY: an open list; our root signature and pipeline; live buffers:
+    // the sources and the table are read in the common state (promoted).
+    unsafe {
+        if use_enhanced {
+            if wait {
+                let _ = rec.global_uav();
+            }
+            if need_trans {
+                let _ = rec.buffer_barrier(buf_barrier(
+                    dst,
+                    D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                    D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                    D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+                    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                ));
+            }
+        } else {
+            let moved = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if wait {
+                rec.barriers(&[uav_barrier(), moved]);
+            } else {
+                rec.barriers(&[moved]);
+            }
+        }
+        rec.SetComputeRootSignature(&c.root);
+        rec.SetPipelineState(&c.pso);
+        for (i, source) in sources.into_iter().enumerate() {
+            rec.SetComputeRootShaderResourceView(i as u32, source);
+        }
+        rec.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
+        rec.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
+        rec.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
+        rec.Dispatch(JOBS.div_ceil(64), 1, 1);
+        // Nothing else the pass writes is read before the next full wait
+        // (the budget, by the next pass): only the records have to be there.
+        if use_enhanced {
+            let _ = rec.buffer_barrier(buf_barrier(
+                dst,
+                D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+                D3D12_BARRIER_SYNC_EXECUTE_INDIRECT,
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+                D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
+            ));
+        } else {
+            let after = transition(
+                dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+            rec.barriers(&[after]);
+        }
     }
 }
 
