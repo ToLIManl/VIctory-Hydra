@@ -3369,3 +3369,74 @@ fn a_counted_dispatch_keeps_the_meetings_as_they_were() {
     let plain = in_the_pair_form(&native, &p, &wide);
     assert!(plain.root_uavs.contains(&super::SLOT_PAIR_MISSES));
 }
+
+/// Regression test for SM 7.5 Turing Independent Thread Scheduling LDS race:
+/// when lowering a multi-wave (`threads > 64`, `self.halves.is_some()`) shader
+/// in paired Wave32 mode, `paired_inst` must emit `dx.op.barrier(9)`
+/// (`GroupMemoryBarrierWithGroupSync`) before LDS ops rather than fence-only
+/// `dx.op.barrier(8)`.
+#[test]
+fn paired_lanes_multiwave_lds_emits_group_sync_barrier_9() {
+    let words = [
+        0x3402_0082, // v_lshlrev_b32 v1, 2, v0: byte offset = 4 * tid
+        0xD834_0000,
+        0x0000_0001, // ds_write_b32 v1, v0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xD8D8_0000,
+        0x0200_0001, // ds_read_b32 v2, v1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE070_1000,
+        0x8002_0201, // buffer_store_dword v2, v1, s[8:11], 0 offen
+    ];
+    let mut native = native_of(&words, true, 128);
+    if let StageIo::Cs(cs) = &mut native.io {
+        cs.rsrc2 |= 2 << 15; // 1024 bytes of LDS
+    }
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), parts: Vec::new() };
+    let was = lower::TEST_HOST_WAVE.replace(Some(32));
+    let res = super::paired(&c, &native, &p, false);
+    lower::TEST_HOST_WAVE.set(was);
+    let (shader, wave) = res.expect("paired lower for 128-thread LDS shader");
+    assert_eq!(wave, Some(32));
+    let modes = super::bitcode::census::barrier_modes(&shader.dxil).expect("barrier modes");
+    assert!(
+        !modes.contains(&8),
+        "threads > 64 paired LDS must not emit fence-only barrier(8); got {modes:?}"
+    );
+    assert!(
+        modes.iter().filter(|&&m| m == 9).count() >= 2,
+        "threads > 64 paired LDS must emit GroupMemoryBarrierWithGroupSync barrier(9) before write and read; got {modes:?}"
+    );
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+}
+
+/// Under `PairedLanes::BeforeWide`, shaders that widen EXEC back to every lane
+/// (e.g. `CS_HairTileClassify`'s `s_or_saveexec_b64 s[0:1], -1`) must not be
+/// intercepted by `paired()`, leaving them to `folded()`.
+#[test]
+fn paired_lanes_before_wide_does_not_intercept_widens_exec_shaders() {
+    use super::PairedLanes;
+    assert!(!super::should_try_paired(PairedLanes::Off, false, false));
+    assert!(!super::should_try_paired(PairedLanes::Off, true, false));
+    assert!(super::should_try_paired(PairedLanes::BeforeWide, false, false));
+    assert!(!super::should_try_paired(PairedLanes::BeforeWide, true, false));
+    assert!(super::should_try_paired(PairedLanes::First, true, false));
+    assert!(super::should_try_paired(PairedLanes::Exact, true, false));
+    assert!(super::should_try_paired(PairedLanes::BeforeWide, true, true));
+
+    let hair_like = [
+        0xBE80_25C1, // s_or_saveexec_b64 s[0:1], -1
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+    ];
+    let native = native_of(&hair_like, true, 64);
+    assert!(super::widens_exec(&native));
+    assert!(!super::should_try_paired(
+        PairedLanes::BeforeWide,
+        super::widens_exec(&native),
+        false
+    ));
+}

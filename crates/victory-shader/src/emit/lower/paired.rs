@@ -434,18 +434,14 @@ impl<'a> Lower<'a> {
         if accesses_lds(inst) {
             let write = !name.starts_with("ds_read");
             if write || self.lds_last != Some(false) {
-                if self.halves.is_some() {
-                    // A group of several host waves (`emit::barriers_on_every_way`): a group
-                    // barrier here would meet another wave's at another place (the decal heap's
-                    // relocations walk the heap each wave in its own loop), and the host wave is
-                    // the whole console wave, every branch the wave's. A fence of the group's
-                    // memory alone keeps the host compiler from moving the access past another
-                    // lane's, or keeping an LDS dword in a register (after vilocity add4873).
-                    let (fence, void) = (self.s.m.i32(8), self.s.t.void);
-                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[fence]);
-                } else {
-                    self.group_sync(self.cur);
-                }
+                // Always emit a group sync + LDS fence (`barrier(9)` via `self.group_sync`,
+                // `GroupMemoryBarrierWithGroupSync`): `paired_lds` guards every lane access
+                // behind divergent `begin_guarded` branches, and on NVIDIA Turing SM 7.5+
+                // (Independent Thread Scheduling) a fence-only `barrier(8)` does not sync
+                // threads across guarded halves before the next LDS access. For
+                // `threads > 64`, `emit::barriers_on_every_way` ensures every LDS block in a
+                // multi-block program is non-looped and dominates all exits.
+                self.group_sync(self.cur);
             }
             self.lds_last = Some(write);
         }

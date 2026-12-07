@@ -177,6 +177,15 @@ fn paired_for_digest(digest: &[u8; 16]) -> bool {
     list.iter().any(|prefix| hex.starts_with(prefix))
 }
 
+fn should_try_paired(mode: PairedLanes, widens_exec: bool, for_digest: bool) -> bool {
+    for_digest
+        || match mode {
+            PairedLanes::Off => false,
+            PairedLanes::BeforeWide => !widens_exec,
+            PairedLanes::First | PairedLanes::Exact => true,
+        }
+}
+
 fn paired(
     c: &Container,
     native: &NativeProgram,
@@ -285,7 +294,18 @@ fn barriers_on_every_way(p: &ir::Program) -> bool {
     let ends: Vec<usize> = (0..n)
         .filter(|&b| index[b] != usize::MAX && matches!(p.blocks[b].exit, ir::Exit::End))
         .collect();
-    !ends.is_empty() && barriers.iter().all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
+    // Every `s_barrier` and every LDS access (which `paired_inst` precedes with
+    // `GroupMemoryBarrierWithGroupSync` / `barrier(9)`) must be non-looped and
+    // executed on every path so multi-wave groups (`threads > 64`) never deadlock.
+    let syncs: Vec<usize> = (0..n)
+        .filter(|&b| {
+            p.blocks[b]
+                .insts
+                .iter()
+                .any(|i| i.name() == "s_barrier" || lower::accesses_lds(i))
+        })
+        .collect();
+    !ends.is_empty() && syncs.iter().all(|&b| !looped(b) && ends.iter().all(|&e| dominates(b, e)))
 }
 
 /// The loop limit without an override: 2^20.
@@ -1158,7 +1178,14 @@ fn emit_strict(
             if !exact {
                 // Wave 8 (A3): try paired Wave32 lanes (2 console lanes per host thread, zero
                 // cross-half LDS barriers) before falling back to wave-wide / folded forms.
-                if paired_lanes() != PairedLanes::Off || paired_for_digest(&c.digest) {
+                // Skip `widens_exec` shaders (e.g. `CS_HairTileClassify`) under `BeforeWide`
+                // so `folded()` handles them instead of `paired()` intercepting them first.
+                let mode = paired_lanes();
+                if should_try_paired(
+                    mode,
+                    mode == PairedLanes::BeforeWide && widens_exec(native),
+                    paired_for_digest(&c.digest),
+                ) {
                     let again = paired(c, native, p, why);
                     report("paired lanes", &again);
                     if done(&again) {
