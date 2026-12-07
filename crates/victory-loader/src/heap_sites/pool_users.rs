@@ -71,3 +71,51 @@ pub(super) const CASES: &[(usize, Site)] = &[
     (22, Site { name: "special pool slot index 22", window: 0x4f3f79b, len: 9, digest: 0x4acc6ebaa1351361, tls: &[], span: 0, insns: &[Insn::Store(4, Note::Record)], flags_live: false }),
     (23, Site { name: "special pool slot index 23", window: 0x4f3f74a, len: 6, digest: 0xfa0925d940f04974, tls: &[], span: 0, insns: &[Insn::Store(4, Note::Record)], flags_live: false }),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every table row's window offset and BLAKE3-64 digest, in one iterator.
+    fn all_sites() -> impl Iterator<Item = (&'static str, usize, u16, u64)> {
+        let a = LINKS.iter().map(|s| (s.name, s.window, s.len, s.digest));
+        let b = SPECIAL.iter().map(|s| (s.name, s.window, s.len, s.digest));
+        let c = CASES.iter().map(|(_, s)| (s.name, s.window, s.len, s.digest));
+        a.chain(b).chain(c)
+    }
+
+    #[test]
+    fn case_indices_are_contiguous_from_zero() {
+        let indices: Vec<usize> = CASES.iter().map(|&(index, _)| index).collect();
+        assert_eq!(indices, (0..CASES.len()).collect::<Vec<_>>(), "case indices must be 0..n in order");
+    }
+
+    #[test]
+    fn window_offsets_are_unique_across_the_table() {
+        let mut windows: Vec<usize> = all_sites().map(|(_, window, _, _)| window).collect();
+        windows.push(COPY.0);
+        windows.push(TABLE.0);
+        let count = windows.len();
+        windows.sort_unstable();
+        windows.dedup();
+        assert_eq!(windows.len(), count, "two rows at the same window offset");
+    }
+
+    #[test]
+    fn digests_are_unique_across_the_table() {
+        let mut digests: Vec<u64> = all_sites().map(|(_, _, _, digest)| digest).collect();
+        digests.push(COPY.2);
+        digests.push(TABLE.2);
+        let count = digests.len();
+        digests.sort_unstable();
+        digests.dedup();
+        assert_eq!(digests.len(), count, "two rows with the same BLAKE3-64");
+    }
+
+    #[test]
+    fn windows_are_nonempty() {
+        for (_, _, len, _) in all_sites().chain(std::iter::once(("copy", COPY.0, COPY.1, COPY.2))).chain(std::iter::once(("table", TABLE.0, TABLE.1, TABLE.2))) {
+            assert!(len > 0, "a window of length zero");
+        }
+    }
+}
