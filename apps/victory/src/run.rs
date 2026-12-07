@@ -10,6 +10,10 @@ mod native_1440p;
 #[path = "heap_budget.rs"]
 mod heap_budget;
 
+#[cfg(windows)]
+#[path = "hydra_pipe.rs"]
+mod hydra_pipe;
+
 /// The image folder `images` with `suffix` added to its name, made if it is
 /// missing: an image patched further goes beside the others.
 fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
@@ -356,25 +360,16 @@ fn apply_menu_settings() {
         }
     }
 
-    let mut saved: Vec<(String, String)> = Vec::new();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        for raw in text.lines() {
-            let line = raw.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+    let saved: Vec<(String, String)> = match std::fs::read(&path) {
+        Ok(bytes) => {
+            let parsed = victory_hle::parse_settings_file_bytes(&bytes);
+            if !parsed.is_empty() {
+                println!("settings       loaded {} override(s) from {}", parsed.len(), path.display());
             }
-            if let Some((k, v)) = line.split_once('=') {
-                let k = k.trim();
-                let v = v.trim();
-                if k.starts_with("VICTORY_") {
-                    saved.push((k.to_owned(), v.to_owned()));
-                }
-            }
+            parsed
         }
-        if !saved.is_empty() {
-            println!("settings       loaded {} override(s) from {}", saved.len(), path.display());
-        }
-    }
+        Err(_) => Vec::new(),
+    };
 
     let find_saved = |key: &str| {
         saved
@@ -384,31 +379,55 @@ fn apply_menu_settings() {
             .map(|(_, v)| v.as_str())
     };
 
+    let before: std::collections::BTreeMap<String, String> = std::env::vars()
+        .filter(|(k, _)| k.starts_with("VICTORY_"))
+        .collect();
+    let wants_hw_rt = victory_hle::wants_hw_rt_candidate(&before, &saved);
+    let dxr11_supported = if wants_hw_rt {
+        let supported = victory_hle::adapter_supports_dxr11();
+        if !supported {
+            println!(
+                "settings       VICTORY_HW_RT=1 ignored: host D3D12 adapter lacks DXR 1.1 (RaytracingTier 1.1); keeping VICTORY_HW_RT=0"
+            );
+        }
+        supported
+    } else {
+        true
+    };
+    let mut after = before.clone();
+    victory_hle::apply_hw_rt_startup_map(&mut after, &saved, dxr11_supported);
+
     // SAFETY: single-threaded startup.
     unsafe {
         let mut overridden: Vec<String> = Vec::new();
-        for (k, v) in &saved {
+        for (k, old) in &before {
             if k.starts_with("VICTORY_MENU_") {
                 continue;
             }
-            let prev = std::env::var(k).ok();
-            if v.is_empty() {
-                if let Some(old) = prev {
-                    overridden.push(format!("{k}=<unset> (was {old})"));
-                }
+            if !after.contains_key(k) {
+                overridden.push(format!("{k}=<unset> (was {old})"));
                 std::env::remove_var(k);
-            } else {
-                if prev.as_deref() != Some(v.as_str()) {
-                    match prev {
-                        Some(old) => overridden.push(format!("{k}={v} (was {old})")),
-                        None => overridden.push(format!("{k}={v}")),
-                    }
+            }
+        }
+        for (k, v) in &after {
+            if k.starts_with("VICTORY_MENU_") {
+                continue;
+            }
+            match before.get(k) {
+                Some(old) if old == v => {}
+                Some(old) => {
+                    overridden.push(format!("{k}={v} (was {old})"));
+                    std::env::set_var(k, v);
                 }
-                std::env::set_var(k, v);
+                None => {
+                    overridden.push(format!("{k}={v}"));
+                    std::env::set_var(k, v);
+                }
             }
         }
         if !overridden.is_empty() {
             println!("settings       F1 overrides: {}", overridden.join(", "));
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
 
         if let Some(dlss) = find_saved("VICTORY_MENU_DLSS") {
@@ -426,7 +445,23 @@ fn apply_menu_settings() {
         }
 
         let fg_type = find_saved("VICTORY_MENU_FG_TYPE").map(str::to_ascii_lowercase);
-        if let Some(kind) = fg_type.as_deref() {
+        let saved_menu_fg = find_saved("VICTORY_MENU_FRAMEGEN");
+        let saved_menu_fg_n = saved_menu_fg.map(|fg| fg.trim().parse::<u32>().unwrap_or(0));
+        let env_fg_ready = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+            || std::env::var("VICTORY_FSR_FRAMEGEN")
+                .is_ok_and(|v| matches!(v.trim(), "1" | "4"));
+        // Apply VICTORY_MENU_FG_TYPE only when FG is enabled by the menu (`n > 0`)
+        // or was already armed in the environment (e.g. `victory play` ready-off).
+        // When `VICTORY_MENU_FRAMEGEN=0` and the launcher started with FG off,
+        // selecting an engine in F1 must not secretly arm FG or auto-enable ASYNC_SUBMIT.
+        let apply_fg_type = match saved_menu_fg_n {
+            Some(0) => env_fg_ready,
+            Some(_) => true,
+            None => env_fg_ready,
+        };
+        if apply_fg_type
+            && let Some(kind) = fg_type.as_deref()
+        {
             match kind {
                 "fsr" => {
                     std::env::set_var("VICTORY_FRAMEGEN", "0");
@@ -448,8 +483,7 @@ fn apply_menu_settings() {
             }
         }
 
-        if let Some(fg) = find_saved("VICTORY_MENU_FRAMEGEN") {
-            let n: u32 = fg.parse().unwrap_or(0);
+        if let Some(n) = saved_menu_fg_n {
             std::env::set_var("VICTORY_FRAMEGEN_X", n.to_string());
             if n == 0 {
                 if find_saved("VICTORY_TEXTURE_ROOM_PERCENT").is_none()
@@ -480,17 +514,31 @@ fn apply_menu_settings() {
             && !out.is_empty()
         {
             std::env::set_var("VICTORY_OUTPUT", out);
+            let sx_1080 = std::env::var_os("VICTORY_SERIES_X_1080P").is_some_and(|v| v == "1");
             match out {
-                "1280x720" | "1920x1080" => {
+                "1280x720" => {
                     std::env::remove_var("VICTORY_NATIVE_1440P");
+                    std::env::remove_var("VICTORY_NATIVE_SIZE");
+                    std::env::set_var("VICTORY_MENU_CONSOLE", "series-s");
+                }
+                "1920x1080" if sx_1080 => {
+                    std::env::set_var("VICTORY_NATIVE_1440P", "1");
+                    std::env::set_var("VICTORY_NATIVE_SIZE", "1920x1080");
+                    std::env::set_var("VICTORY_MENU_CONSOLE", "series-x");
+                }
+                "1920x1080" => {
+                    std::env::remove_var("VICTORY_NATIVE_1440P");
+                    std::env::remove_var("VICTORY_NATIVE_SIZE");
                     std::env::set_var("VICTORY_MENU_CONSOLE", "series-s");
                 }
                 "2560x1440" => {
                     std::env::set_var("VICTORY_NATIVE_1440P", "1");
+                    std::env::remove_var("VICTORY_NATIVE_SIZE");
                     std::env::set_var("VICTORY_MENU_CONSOLE", "series-x");
                 }
                 "3840x2160" => {
                     std::env::remove_var("VICTORY_NATIVE_1440P");
+                    std::env::remove_var("VICTORY_NATIVE_SIZE");
                     std::env::set_var("VICTORY_MENU_CONSOLE", "series-x");
                 }
                 _ => {}
@@ -516,8 +564,9 @@ fn apply_menu_settings() {
         };
         std::env::set_var("VICTORY_MENU_DLSS", dlss_val);
 
-        let fsr_on = std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v == "1");
-        let dlss_fg_on = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v == "1");
+        let fsr_on = std::env::var("VICTORY_FSR_FRAMEGEN")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "4"));
+        let dlss_fg_on = std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v.trim() == "1");
         let fg_x = if fsr_on || dlss_fg_on {
             std::env::var("VICTORY_FRAMEGEN_X").unwrap_or_else(|_| "0".to_owned())
         } else {
@@ -569,8 +618,16 @@ pub fn run(
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     apply_menu_settings();
+    if victory_hle::streamline::ensure_fg_async_submit_env() {
+        println!(
+            "frame gen      auto-enabled VICTORY_ASYNC_SUBMIT=1 (submission line required for frame generation)"
+        );
+    }
+    let sx_1080 = std::env::var_os("VICTORY_SERIES_X_1080P").is_some_and(|v| v == "1");
     let console = match std::env::var("VICTORY_MENU_OUTPUT").as_deref() {
-        Ok("1280x720" | "1920x1080") => Console::SeriesS,
+        Ok("1280x720") => Console::SeriesS,
+        Ok("1920x1080") if sx_1080 => Console::SeriesX,
+        Ok("1920x1080") => Console::SeriesS,
         Ok("2560x1440" | "3840x2160") => Console::SeriesX,
         _ => console,
     };
@@ -846,6 +903,10 @@ pub fn run(
         Console::SeriesX => victory_hle::console::Console::SeriesX,
         Console::SeriesS => victory_hle::console::Console::SeriesS,
     });
+    victory_core::larp_bus::set_ls_ui_pool_context(
+        matches!(console, Console::SeriesS),
+        native_1440p,
+    );
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
     for (name, dll) in &dlls {
@@ -917,6 +978,19 @@ pub fn run(
     // generation is on (bound as before otherwise).
     let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
     show(&exe_name, image.bind_imports(&interposed, policy)?);
+    // S10: Real larp Group 19 subrender recording threads (`VICTORY_LS_SUBRENDER=5|6|7|8`).
+    // MUST run FIRST right after `tls::redirect` (which ran inside `victory_loader::load`)
+    // and BEFORE any other code hook (`prompts`, `write_sites`, `cbv_align`, `heap_sites`,
+    // `frame_rate`, `engine`, `submit_merge`, `console_insn`, `rage_hook`, `larp_hooks`):
+    // it relocates 52 static arrays and aims 4,224 RIP-relative `.text` references at them,
+    // and an earlier detour's relocated prologue copy would keep the old address.
+    #[cfg(windows)]
+    if execute {
+        victory_loader::ls_subrender::recording_threads(
+            victory_game::subrender::subrender(hash.as_str()),
+            image.base(),
+        );
+    }
     // Prompts follow the settings only, nothing is detected: keyboard keys
     // when CONTROLS is KEYBOARD or MOUSE AND KEYBOARD is on, the title's own
     // Xbox pictures otherwise. (Keys used to be drawn unless
@@ -928,8 +1002,40 @@ pub fn run(
     }
     if execute {
         let size = image.info().size_of_image as usize;
+        let known = build.map_or(&[][..], |b| b.write_sites);
         // SAFETY: the image stays mapped, and nothing of it has run yet.
-        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size, known) };
+        // S3 mutual-exclusion guard: evaluate `VICTORY_LS_HEAPFEED=1` BEFORE
+        // `heap_twin_layout`, `cbv_align`, `ls_buf_hooks`, and `rage_hook` so
+        // any conflicting legacy flags (`VICTORY_FED_HEAP`,
+        // `VICTORY_LARP_HEAP_EVENTS`, `VICTORY_HEAP_TWIN`,
+        // `VICTORY_W6_ENGINE_DIRTY`) are logged at ERROR and force-disabled.
+        let _ = victory_core::larp_bus::check_s3_legacy_conflicts_once();
+        let _ = victory_core::larp_bus::check_s5_tex_flags_once();
+        // S11-B (`VICTORY_LS_SHADER_REPLACE=1`, default OFF): emit startup banner once.
+        victory_hle::init_shader_replace();
+        // The known build's graphics heap, for `VICTORY_HEAP_TWIN=1` (`victory-gpu`'s `heap_twin`).
+        if let Some(heap) = build.and_then(|b| b.graphics_heap) {
+            victory_hle::heap_twin_layout(heap.total, heap.prefix, heap.kind);
+        }
+        // Rage Instrument: align title constant buffers to 256 bytes (`VICTORY_CBV_ALIGN`),
+        // each site verified against expected bytes before patching.
+        if let Some(cbv) = build.and_then(|b| b.cbv_align)
+            && victory_hle::cbv_align_level() > 0
+        {
+            use victory_loader::cbv_align::{Detour, Plan, Swap, install};
+            let swap = |p: &victory_game::CodePatch| Swap { name: p.name, rva: p.rva as usize, expect: p.expect, write: p.write };
+            let plan = Plan {
+                pool: cbv.pool.iter().map(swap).collect(),
+                view_block: Some(swap(&cbv.view_block)),
+                heap_shifts: cbv.heap_shifts.iter().map(swap).collect(),
+                heap_rounds: cbv.heap_rounds.iter().map(|d| Detour { name: d.name, rva: d.rva as usize, expect: d.expect, body: d.body }).collect(),
+            };
+            let level = victory_hle::cbv_align_level();
+            // SAFETY: the image stays mapped, and nothing of it has run yet.
+            let done = unsafe { install(image.base(), size, level, &plan) };
+            println!("cbv align      level {level} ({} pool sites, view_block={}, heap={})", done.pool, done.view_block, done.heap);
+        }
     }
     // Descriptor heap hooks (VICTORY_HEAP_HOOKS=1): every store of the title's
     // into its view heap goes through our view of its pages and notes its
@@ -1003,6 +1109,361 @@ pub fn run(
         unsafe { victory_loader::engine::apply_asked(image.base(), size) };
         // [EXP] Wave 5: merge split RAGE 9 cache-flush command-list submissions into one call.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+        // Issue #45: pre-patch verified SSE4a insertq sites before title threads start (`VICTORY_SSE4A_PREPATCH=1`).
+        unsafe {
+            victory_loader::console_insn::prepatch_sse4a(image.base(), size);
+        }
+        // S4 (`VICTORY_LS_STREAMING=1`, default OFF) Phase 1: pieces (6 hooks + 13 +0x18->+0x38 patches),
+        // stream_pager (5 hooks), and streamed_final (6 hooks). Installed BEFORE S2/S7 so shared RVAs
+        // (`gbuf_create_resource`, `tex_lock`, `gctx_set_root_srv`, `cctx_set_root_srv`, `readback_dest`)
+        // are owned once by S4 and chained cleanly with zero double-hooks. Strict no-op when OFF.
+        let s4_table = victory_game::ls_streaming_hooks::s4_hooks(hash.as_str());
+        let mut s4_report = {
+            use victory_core::ls_streaming_hooks::{S4PagerTitle, S4Windows};
+
+            fn to_title(t: S4PagerTitle) -> victory_hle::pager::Title {
+                victory_hle::pager::Title {
+                    lock: t.lock,
+                    lock_fn: t.lock_fn,
+                    unlock_fn: t.unlock_fn,
+                    used: t.used,
+                    budget: t.budget,
+                    starved: t.starved,
+                    peak: t.peak,
+                    categories: t.categories,
+                }
+            }
+            fn to_win(w: S4Windows) -> victory_hle::streamed::Windows {
+                victory_hle::streamed::Windows {
+                    cpu: w.cpu,
+                    size: w.size,
+                    gpu: w.gpu,
+                }
+            }
+            fn cb_pager_install(
+                t: S4PagerTitle,
+                in_flight: fn(usize, usize) -> bool,
+                budget: Option<u64>,
+            ) {
+                victory_hle::pager::install(to_title(t), in_flight, budget);
+            }
+            fn cb_streamed_placed(w: S4Windows, chunks: &[(usize, usize)]) {
+                victory_hle::streamed::placed(to_win(w), chunks);
+            }
+            fn cb_streamed_filled(w: S4Windows, memory: usize, len: usize) {
+                victory_hle::streamed::filled(to_win(w), memory, len);
+            }
+            fn cb_streamed_released_chunk(w: S4Windows, title: usize, size: usize) {
+                victory_hle::streamed::released(
+                    to_win(w),
+                    title,
+                    size,
+                    victory_hle::streamed::Release::Chunk,
+                );
+            }
+            fn cb_streamed_released_in_map(w: S4Windows, title: usize, size: usize) {
+                victory_hle::streamed::released(
+                    to_win(w),
+                    title,
+                    size,
+                    victory_hle::streamed::Release::InMap,
+                );
+            }
+
+            let callbacks = victory_loader::ls_streaming_hooks::S4Callbacks {
+                xmem_virtual_alloc: victory_hle::modules::xmem::XMemVirtualAlloc,
+                dstorage_destination_in_flight:
+                    victory_hle::modules::dstorage::destination_in_flight,
+                pager_install: cb_pager_install,
+                pager_open: victory_hle::pager::open,
+                pager_not_reserved: victory_hle::pager::not_reserved,
+                pager_alloc_map: victory_hle::pager::alloc_map,
+                pager_free_map: victory_hle::pager::free_map,
+                pieces_open: victory_hle::pieces::open,
+                pieces_not_reserved: victory_hle::pieces::not_reserved,
+                pieces_classes: victory_hle::pieces::classes,
+                pieces_holds: victory_hle::pieces::holds,
+                pieces_system: victory_hle::pieces::system,
+                pieces_make: victory_hle::pieces::make,
+                pieces_unmade: victory_hle::pieces::unmade,
+                pieces_ended: victory_hle::pieces::ended,
+                pieces_alias_source: victory_hle::pieces::alias_source,
+                streamed_placed: cb_streamed_placed,
+                streamed_filled: cb_streamed_filled,
+                streamed_released_chunk: cb_streamed_released_chunk,
+                streamed_released_in_map: cb_streamed_released_in_map,
+                rootsize_hooked: victory_hle::rootsize::hooked,
+                rootsize_learned: victory_hle::rootsize::learned,
+            };
+            // SAFETY: the image stays mapped and no title thread has started yet.
+            unsafe {
+                victory_loader::ls_streaming_hooks::install_pre_s2(
+                    s4_table,
+                    image.base(),
+                    size,
+                    callbacks,
+                )
+            }
+        };
+        // S2: larp finals / wcheap / bufobj / wcdemand / rootsize unified buffer hooks.
+        // Installed BEFORE `rage_hook` / `larp_hooks` so the 4 shared RVAs
+        // (`0x0006_DC20`, `0x04FA_FDB0`, `0x0512_1690`, `0x04E8_ABE0`) are claimed
+        // cleanly and conflict guards disable legacy `LARP_BUFOBJ`/`FED_GBUF_VEH` first.
+        {
+            use victory_core::ls_buf_hooks::{S2Lock, S2Resource};
+            #[cfg(feature = "diagnostics")]
+            use victory_core::ls_buf_hooks::S2RingWatch;
+
+            fn to_res(r: S2Resource) -> victory_hle::wcheap::Resource {
+                victory_hle::wcheap::Resource {
+                    mem_flags: r.mem_flags,
+                    bind: r.bind,
+                    memory: r.memory,
+                    len: r.len,
+                }
+            }
+            fn to_lock(l: S2Lock) -> victory_hle::wcheap::Lock {
+                victory_hle::wcheap::Lock {
+                    ptr: l.ptr,
+                    size: l.size,
+                    mode: l.mode,
+                    resource: l.resource.map(to_res),
+                }
+            }
+            fn cb_created(r: S2Resource, data: bool) {
+                victory_hle::wcheap::created(to_res(r), data);
+            }
+            fn cb_created_borrowed(r: S2Resource) {
+                victory_hle::wcheap::created_borrowed(to_res(r));
+            }
+            fn cb_locked(l: S2Lock) {
+                victory_hle::wcheap::locked(to_lock(l));
+            }
+            fn cb_unlocking(l: S2Lock) {
+                victory_hle::wcheap::unlocking(to_lock(l));
+            }
+            fn cb_buffer_releasing(r: S2Resource) {
+                victory_hle::wcheap::buffer_releasing(to_res(r));
+            }
+            #[cfg(feature = "diagnostics")]
+            fn cb_watch_rings(w: S2RingWatch) {
+                victory_hle::wcheap::watch_rings(victory_hle::wcheap::RingWatch {
+                    tls_index: w.tls_index,
+                    flags_at: w.flags_at,
+                    flags_mask: w.flags_mask,
+                    live_counter: w.live_counter,
+                    snapshot_counter: w.snapshot_counter,
+                });
+            }
+
+            let callbacks = victory_loader::ls_buf_hooks::S2Callbacks {
+                title_wc_heap: victory_hle::title_wc_heap,
+                wcheap_creating: victory_hle::wcheap::creating,
+                wcheap_created: cb_created,
+                wcheap_created_borrowed: cb_created_borrowed,
+                wcheap_create_ended: victory_hle::wcheap::create_ended,
+                wcheap_locked: cb_locked,
+                wcheap_unlocking: cb_unlocking,
+                wcheap_released: victory_hle::wcheap::released,
+                wcheap_buffer_releasing: cb_buffer_releasing,
+                wcheap_ring_filling: victory_hle::wcheap::ring_filling,
+                wcheap_taken_rings_making: victory_hle::wcheap::taken_rings_making,
+                wcheap_object_rings_making: victory_hle::wcheap::object_rings_making,
+                wcheap_borrowed_releases_seen: victory_hle::wcheap::borrowed_releases_seen,
+                #[cfg(feature = "diagnostics")]
+                wcheap_watch_rings: cb_watch_rings,
+                #[cfg(feature = "diagnostics")]
+                wcheap_watched_ring_locked: victory_hle::wcheap::watched_ring_locked,
+                rootsize_hooked: victory_hle::rootsize::hooked,
+                rootsize_learned: victory_hle::rootsize::learned,
+                wcdemand_arm: victory_hle::wcdemand::arm,
+                wcdemand_allocated: victory_hle::wcdemand::allocated,
+                wcdemand_freeing: victory_hle::wcdemand::freeing,
+            };
+            // SAFETY: the image stays mapped and no title thread has started yet.
+            unsafe {
+                victory_loader::ls_buf_hooks::install(
+                    victory_game::ls_buf_hooks::s2_hooks(hash.as_str()),
+                    image.base(),
+                    size,
+                    callbacks,
+                );
+            }
+        }
+        // S4 Phase 2: chain `gbuf_release` (`0x04FA_FDB0`) through S2 if S2 claimed it,
+        // or install standalone S4 detour when S2 is OFF, and emit §10 startup summary.
+        unsafe {
+            victory_loader::ls_streaming_hooks::install_post_s2(
+                s4_table,
+                image.base(),
+                size,
+                &mut s4_report,
+            );
+        }
+        // S5 (`VICTORY_LS_TEXEVENTS=1`, default OFF): 25 `ls_mips` replacements/call-sites
+        // (all-or-nothing), shared `tex_unlock` (chained via S2 when S2 claimed it),
+        // Bink `tex_bink_writeback_frame_planes` (requires S4 pager windows; preserves
+        // Streamline `note_movie_plane()`), and 7 diagnostics-only `mip_counts` hooks.
+        // Installed AFTER S4 + S2 and BEFORE legacy `larp_hooks` (zero double-hooking).
+        {
+            use victory_core::ls_streaming_hooks::S4Windows;
+
+            fn s5_video_written(w: S4Windows, player: usize, set: u32, planes: &[(u32, usize)]) {
+                victory_hle::ls_texevents::video_written(
+                    victory_hle::streamed::Windows { cpu: w.cpu, size: w.size, gpu: w.gpu },
+                    player,
+                    set,
+                    planes,
+                );
+            }
+
+            let callbacks = victory_loader::ls_tex_hooks::S5Callbacks {
+                mips: victory_loader::ls_mips::MipsCallbacks {
+                    is_handle: victory_hle::mips::is_handle,
+                    hand_out: victory_hle::mips::hand_out,
+                    set_levels: victory_hle::mips::set_levels,
+                    wants_reads: victory_hle::mips::wants_reads,
+                    not_read: victory_hle::mips::not_read,
+                    read_into: victory_hle::mips::read_into,
+                    issued: victory_hle::mips::issued,
+                    reads_pending: victory_hle::mips::reads_pending,
+                    release: victory_hle::mips::release,
+                    view: victory_hle::mips::view,
+                    cpu_image: victory_hle::mips::cpu_image,
+                    hand_out_loaded: victory_hle::mips::hand_out_loaded,
+                    is_loaded: victory_hle::mips::is_loaded,
+                    field_names: victory_hle::mips::field_names,
+                    level_image: victory_hle::mips::level_image,
+                    placed_row_prefix: victory_hle::mips::placed_row_prefix,
+                    memory_start: victory_hle::mips::memory_start,
+                    #[cfg(feature = "diagnostics")]
+                    diag_swapped: victory_hle::ls_texevents::mips::swapped,
+                },
+                texevents_unlocking: victory_hle::ls_texevents::unlocking,
+                texevents_video_written: s5_video_written,
+                texevents_video_skipped: victory_hle::ls_texevents::video_skipped,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_hooked: victory_hle::ls_texevents::mips::hooked,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_queued: victory_hle::ls_texevents::mips::queued,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_asked: victory_hle::ls_texevents::mips::asked,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_eligible: victory_hle::ls_texevents::mips::eligible,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_lowered: victory_hle::ls_texevents::mips::lowered,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_expiring: victory_hle::ls_texevents::mips::expiring,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_released: victory_hle::ls_texevents::mips::released,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_record_made: victory_hle::ls_texevents::mips::record_made,
+                #[cfg(feature = "diagnostics")]
+                mip_counts_band_set: victory_hle::ls_texevents::mips::band_set,
+            };
+            // SAFETY: image stays mapped and no title thread has started yet.
+            if let Err(e) = unsafe {
+                victory_loader::ls_tex_hooks::install(
+                    victory_game::ls_tex_hooks::s5_hooks(hash.as_str()),
+                    image.base(),
+                    size,
+                    callbacks,
+                )
+            } {
+                anyhow::bail!("{e}");
+            }
+        }
+        // S3 (`VICTORY_LS_HEAPFEED=1`, default OFF): 17 graphics-heap announcement
+        // detours + `without_unheld` (`0x0003_1890`). Installed BEFORE `rage_hook`
+        // (which is already prevented from installing W6/Group-20/fed_heap hooks
+        // by the S3 conflict guard above). Strict no-op when OFF.
+        if victory_core::larp_bus::ls_heapfeed_on() {
+            use victory_core::ls_heap_events::{HeapEventKind, HeapRegion};
+
+            fn cb_written(addr: usize, len: usize, kind: HeapEventKind) {
+                victory_hle::heapfeed::written(addr, len, victory_hle::heapfeed::Event::from(kind));
+            }
+            fn cb_regions(parts: &[HeapRegion]) {
+                let converted: Vec<victory_hle::heapfeed::Region> =
+                    parts.iter().copied().map(Into::into).collect();
+                victory_hle::heapfeed::regions(&converted);
+            }
+
+            let callbacks = victory_loader::ls_heap_events::S3Callbacks {
+                hooked: victory_hle::heapfeed::hooked,
+                on: victory_hle::heapfeed::on,
+                written: cb_written,
+                cards_own: victory_hle::heapfeed::cards_own,
+                regions: cb_regions,
+                transient_pool: victory_hle::heapfeed::transient_pool,
+                flipped: victory_hle::heapfeed::flipped,
+            };
+            // SAFETY: the image stays mapped and no title thread has started yet.
+            unsafe {
+                victory_loader::ls_heap_events::install(
+                    victory_game::ls_heap_events::heap_events(hash.as_str()),
+                    image.base(),
+                    size,
+                    callbacks,
+                );
+            }
+        }
+        // S7: larp copyback hooks (7 replacements + 1 call_site + readback_dest + 3 diagnostics detours).
+        // Strict no-op when `VICTORY_LS_COPYBACK=0` (default OFF).
+        {
+            fn cb_texture_buffer(resource: usize, case: u8) -> Result<usize, &'static str> {
+                let Some(case) = victory_hle::copyback::buffers::Case::from_u8(case) else {
+                    return Err("invalid copyback buffer case");
+                };
+                victory_hle::copyback::buffers::texture_buffer(resource, case)
+            }
+            #[cfg(feature = "diagnostics")]
+            fn cb_read_water(set: u8, cpus: &[usize], written: Option<bool>) {
+                let set = match set {
+                    0 => victory_hle::copyback::check::WaterSet::A,
+                    _ => victory_hle::copyback::check::WaterSet::B,
+                };
+                victory_hle::copyback::check::read_water(set, cpus, written);
+            }
+
+            let callbacks = victory_loader::ls_copyback::CopyBackCallbacks {
+                texture_buffer: cb_texture_buffer,
+                card_written: victory_hle::copyback::buffers::card_written,
+                item_block: victory_hle::copyback::buffers::item_block,
+                item_copy: victory_hle::copyback::buffers::item_copy,
+                item_free: victory_hle::copyback::buffers::item_free,
+                enhanced_barriers_requested: victory_hle::enhanced_barriers_requested,
+                #[cfg(feature = "diagnostics")]
+                read_buffer: victory_hle::copyback::check::read_buffer,
+                #[cfg(feature = "diagnostics")]
+                read_views: victory_hle::copyback::check::read_views,
+                #[cfg(feature = "diagnostics")]
+                read_water: cb_read_water,
+            };
+            // SAFETY: the image stays mapped and no title thread has started yet.
+            if let Err(e) = unsafe {
+                victory_loader::ls_copyback::install(
+                    victory_game::ls_copyback_hooks::copyback_hooks(hash.as_str()),
+                    image.base(),
+                    size,
+                    callbacks,
+                )
+            } {
+                anyhow::bail!("VICTORY_LS_COPYBACK hook install failed: {e}");
+            }
+        }
+        // Stage 20/21 W1: attach `victory-rage-hook` v7 (R1-R7) telemetry, F3 watches & Present hook.
+        victory_loader::rage_hook::use_diag_sink(victory_hle::write_diag_line);
+        victory_loader::rage_hook::use_stream_prefetch_bridge(
+            victory_hle::stream_prefetch_enabled,
+            victory_hle::camera_speed_mps,
+            victory_hle::stream_prefetch_headroom,
+            victory_hle::update_stream_pool_stats,
+        );
+        victory_hle::use_engine_split_hook(victory_loader::rage_hook::take_engine_split);
+        victory_hle::use_rage_watches_hook(victory_loader::rage_hook::active_watch_lines);
+        victory_hle::use_present_hook(victory_loader::rage_hook::on_frame_boundary);
+        unsafe { victory_loader::rage_hook::install(image.base(), size) };
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");
@@ -1055,6 +1516,11 @@ pub fn run(
         println!("display        the power plan's own screen timeout (VICTORY_KEEP_AWAKE=0)");
         None
     };
+    #[cfg(windows)]
+    {
+        hydra_pipe::start(image.base(), image.info().size_of_image as usize);
+        load_host_dlls(image.base(), image.info().size_of_image as u64, exe);
+    }
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
@@ -1064,6 +1530,77 @@ pub fn run(
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
     Ok(())
+}
+
+/// Exported C ABI registration hook for `hydra_bridge.asi` (linked via
+/// `/EXPORT:victory_hydra_register_game` in `apps/victory/build.rs`).
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn victory_hydra_register_game(
+    api: *const hydra_pipe::HydraGameApi,
+) -> i32 {
+    // SAFETY: forwarded from C ABI caller (`hydra_bridge.asi`).
+    unsafe { hydra_pipe::register_game_api(api) }
+}
+
+/// `VICTORY_LOAD_DLLS=<path>;<path>` loads each host DLL and calls its
+/// `victory_on_title_mapped(&TitleInfo)` export, if present. Strictly opt-in:
+/// does nothing when `VICTORY_LOAD_DLLS` is unset.
+#[cfg(windows)]
+fn load_host_dlls(base: usize, size: u64, exe: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct TitleInfo {
+        struct_size: u32,
+        version: u32,
+        image_base: *mut core::ffi::c_void,
+        image_size: u64,
+        exe_path: *const u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(name: *const u16) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *const core::ffi::c_void;
+    }
+    let Ok(list) = std::env::var("VICTORY_LOAD_DLLS") else {
+        return;
+    };
+    let wide = |s: &std::ffi::OsStr| -> Vec<u16> { s.encode_wide().chain(Some(0)).collect() };
+    let exe_w: &'static [u16] = Vec::leak(wide(exe.as_os_str()));
+    for path in list.split(';').map(str::trim).filter(|p| !p.is_empty()) {
+        let path_w = wide(std::ffi::OsStr::new(path));
+        // SAFETY: NUL-terminated path; the module stays loaded for the run.
+        let module = unsafe { LoadLibraryW(path_w.as_ptr()) };
+        if module.is_null() {
+            eprintln!(
+                "VIctory: host dll {path}: not loaded ({})",
+                std::io::Error::last_os_error()
+            );
+            continue;
+        }
+        // SAFETY: NUL-terminated name and a loaded module.
+        let entry = unsafe { GetProcAddress(module, c"victory_on_title_mapped".as_ptr().cast()) };
+        if entry.is_null() {
+            eprintln!("VIctory: host dll {path}: loaded, no victory_on_title_mapped export");
+            continue;
+        }
+        let info = TitleInfo {
+            struct_size: size_of::<TitleInfo>() as u32,
+            version: 1,
+            image_base: base as *mut _,
+            image_size: size,
+            exe_path: exe_w.as_ptr(),
+        };
+        // SAFETY: documented C-ABI export signature; `info` outlives the call.
+        let entry: unsafe extern "C" fn(*const TitleInfo) -> i32 =
+            unsafe { std::mem::transmute(entry) };
+        let rc = unsafe { entry(&info) };
+        eprintln!("VIctory: host dll {path}: victory_on_title_mapped returned {rc}");
+    }
 }
 
 /// Whether the settings ask for keyboard prompts: CONTROLS is KEYBOARD

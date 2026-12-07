@@ -509,6 +509,51 @@ pub(crate) fn shown_per_frame() -> Option<u32> {
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MlFallbackDecision<T> {
+    UseMl(T),
+    FallbackToFsr3(&'static str),
+    AbortPresent(&'static str),
+}
+
+fn decide_ml_or_fsr3<T>(
+    selected: Option<T>,
+    sdr_rgba8_format: bool,
+    amd_safe_non_nvidia: bool,
+) -> MlFallbackDecision<T> {
+    let Some(selected) = selected else {
+        return if amd_safe_non_nvidia {
+            MlFallbackDecision::FallbackToFsr3(
+                "FSR 4 ML provider (4.0.2/4.0.0) unavailable on this RDNA adapter; VICTORY_AMD_SAFE=1 falling back to FSR 3 frame generation",
+            )
+        } else {
+            MlFallbackDecision::AbortPresent(
+                "FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents",
+            )
+        };
+    };
+    if !sdr_rgba8_format {
+        return if amd_safe_non_nvidia {
+            MlFallbackDecision::FallbackToFsr3(
+                "FSR 4 ML swap-chain requires SDR R8G8B8A8_UNORM; VICTORY_AMD_SAFE=1 falling back to FSR 3 frame generation",
+            )
+        } else {
+            MlFallbackDecision::AbortPresent(
+                "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents",
+            )
+        };
+    }
+    MlFallbackDecision::UseMl(selected)
+}
+
+/// Whether FidelityFX is loaded and wants to own the host swap chain.
+pub(crate) fn wants_swap_chain() -> bool {
+    FFX.get().is_some()
+        && !(crate::procmem::ram_diet()
+            && std::env::var_os("VICTORY_FRAMEGEN_X").is_some_and(|v| v == "0"))
+        && !super::FG_READY.load(Acquire)
+}
+
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
 /// interpolation swap chain); `None` to make it as before (FSR 3 frame
 /// generation not asked or not loaded, DLSS Frame Generation has it, or it
@@ -521,10 +566,19 @@ pub(crate) fn swap_chain(
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
     let ffx = FFX.get()?;
+    if crate::procmem::ram_diet()
+        && std::env::var_os("VICTORY_FRAMEGEN_X").is_some_and(|v| v == "0")
+    {
+        tracing::info!("FSR 3 interpolation swap chain skipped while VICTORY_FRAMEGEN_X=0 (VICTORY_RAM_DIET=1)");
+        return None;
+    }
     if super::FG_READY.load(Acquire) {
         tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
         return None;
     }
+    let vendor_id = crate::dxgi::device_vendor_id(device);
+    let amd_safe_non_nvidia =
+        crate::dxgi::amd_safe_active_for_vendor(vendor_id, crate::dxgi::amd_safe_enabled());
     let ml = if ml_requested() {
         let selected = ffx.query.and_then(|query| {
             Some(MlProviders {
@@ -532,19 +586,25 @@ pub(crate) fn swap_chain(
                 swap_chain: provider(query, device, CREATE_SWAPCHAIN_FOR_HWND_DX12, b"4.0.0")?,
             })
         });
-        let Some(selected) = selected else {
-            tracing::warn!("FSR 4 frame generation: the adapter does not expose both the 4.0.2 generator and 4.0.0 swap chain; using ordinary presents");
-            return None;
-        };
-        if desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM {
-            tracing::warn!(format = desc.Format.0, "FSR 4 frame generation: only the donor's SDR swap-chain format is supported; using ordinary presents");
-            return None;
+        match decide_ml_or_fsr3(
+            selected,
+            desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM,
+            amd_safe_non_nvidia,
+        ) {
+            MlFallbackDecision::UseMl(providers) => Some(providers),
+            MlFallbackDecision::FallbackToFsr3(msg) => {
+                tracing::info!(format = desc.Format.0, "{msg}");
+                None
+            }
+            MlFallbackDecision::AbortPresent(msg) => {
+                tracing::warn!(format = desc.Format.0, "{msg}");
+                return None;
+            }
         }
-        Some(selected)
     } else {
         None
     };
-    if let Some(proxy) = super::fsr_present_factory(factory) {
+    if !amd_safe_non_nvidia && let Some(proxy) = super::fsr_present_factory(factory) {
         if let Some(chain) = make_swap_chain(ffx, &proxy, queue, hwnd, desc, ml) {
             tracing::info!("FSR 3 frame generation: the display swap chain was created through Streamline's DXGI factory");
             return Some(chain);
@@ -754,7 +814,12 @@ pub(crate) fn before_present(
     let Some(ffx) = FFX.get() else { return };
     // (Taken at every present: the copies of a texture not presented go.)
     let hudless: Option<(ID3D12Resource, u32)> = if two_planes {
-        Some((base.0.clone(), base.1))
+        if let Some(bcopy) = crate::resource::enhanced_copy_of(base.0) {
+            super::stage_enhanced_texture(2, device, list, &bcopy)
+                .map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
+        } else {
+            Some((base.0.clone(), base.1))
+        }
     } else if super::hudless_wanted() {
         super::hudless_for(base.0).map(|copy| (copy, D3D12_RESOURCE_STATE_COPY_DEST.0 as u32))
     } else {
@@ -868,9 +933,32 @@ pub(crate) fn before_present(
         } else {
             camera::Pose::LEGACY
         };
-        let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
-        let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
+        let depth_enh = crate::resource::enhanced_copy_of(&inputs.depth.0);
+        let motion_enh = crate::resource::enhanced_copy_of(&inputs.motion.0);
         live.bars.before_prepare(list, &camera, size, (&inputs.depth.0, inputs.depth.1), (&inputs.motion.0, inputs.motion.1));
+        // S9 Enhanced Barriers + FSR3 PrepareV2 interop: bracket enhanced
+        // depth/motion into `LAYOUT_COMMON` before `ffx.dispatch` (passing
+        // `STATE_COMMON` = 0) and restore right after, so any internal legacy
+        // transitions legally bridge through `COMMON`.
+        let mut enh_post = Vec::new();
+        let depth_state = if let Some(ref copy) = depth_enh {
+            let (there, back) = crate::barriers::bracket_common(copy);
+            crate::barriers::record_textures(list, &there);
+            enh_post.extend(back);
+            0u32
+        } else {
+            inputs.depth.1
+        };
+        let motion_state = if let Some(ref copy) = motion_enh {
+            let (there, back) = crate::barriers::bracket_common(copy);
+            crate::barriers::record_textures(list, &there);
+            enh_post.extend(back);
+            0u32
+        } else {
+            inputs.motion.1
+        };
+        let depth = Resource::texture(&inputs.depth.0, depth_state);
+        let motion = Resource::texture(&inputs.motion.0, motion_state);
         // SAFETY: live textures.
         let (depth_desc, motion_desc) = unsafe { (inputs.depth.0.GetDesc(), inputs.motion.0.GetDesc()) };
         live.bars.note(size, [depth_desc.Width as u32, depth_desc.Height], [motion_desc.Width as u32, motion_desc.Height]);
@@ -899,6 +987,9 @@ pub(crate) fn before_present(
         // SAFETY: our context and a filled description of live textures in
         // the states they are in when `list` runs.
         let code = unsafe { (ffx.dispatch)(&mut **context, (&raw mut prepare).cast()) };
+        if !enh_post.is_empty() {
+            crate::barriers::record_textures(list, &enh_post);
+        }
         if code == OK {
             prepared = true;
             once!(
@@ -1343,5 +1434,46 @@ mod tests {
         assert_eq!(surface_format(DXGI_FORMAT_R8G8B8A8_UNORM), 10);
         assert_eq!(surface_format(DXGI_FORMAT_R10G10B10A2_UNORM), 17);
         assert_eq!(surface_format(DXGI_FORMAT_R32_TYPELESS), 37);
+    }
+
+    #[test]
+    fn fsr4_ml_provider_fallback_to_fsr3_under_amd_safe_only() {
+        use crate::dxgi::{VENDOR_AMD, VENDOR_NVIDIA, amd_safe_active_for_vendor};
+
+        // NVIDIA (`0x10DE`) never activates `amd_safe_non_nvidia`, keeping 100% unchanged behavior.
+        let nv_safe = amd_safe_active_for_vendor(Some(VENDOR_NVIDIA), true);
+        assert!(!nv_safe);
+        assert!(matches!(
+            decide_ml_or_fsr3::<u64>(None, true, nv_safe),
+            MlFallbackDecision::AbortPresent(_)
+        ));
+
+        // Default (`VICTORY_AMD_SAFE=0`) keeps existing abort-to-plain-presents diagnostic behavior.
+        assert!(matches!(
+            decide_ml_or_fsr3::<u64>(None, true, false),
+            MlFallbackDecision::AbortPresent(_)
+        ));
+        assert!(matches!(
+            decide_ml_or_fsr3(Some(7u64), false, false),
+            MlFallbackDecision::AbortPresent(_)
+        ));
+
+        // RDNA2/RDNA3 (`0x1002`) with `VICTORY_AMD_SAFE=1` falls back cleanly from missing FSR 4 ML to FSR 3!
+        let amd_safe = amd_safe_active_for_vendor(Some(VENDOR_AMD), true);
+        assert!(amd_safe);
+        assert!(matches!(
+            decide_ml_or_fsr3::<u64>(None, true, amd_safe),
+            MlFallbackDecision::FallbackToFsr3(_)
+        ));
+        assert!(matches!(
+            decide_ml_or_fsr3(Some(7u64), false, amd_safe),
+            MlFallbackDecision::FallbackToFsr3(_)
+        ));
+
+        // RDNA4 (`RX 9070`) exposing 4.0.2/4.0.0 on SDR RGBA8 still uses FSR 4 ML!
+        assert_eq!(
+            decide_ml_or_fsr3(Some(7u64), true, amd_safe),
+            MlFallbackDecision::UseMl(7u64)
+        );
     }
 }

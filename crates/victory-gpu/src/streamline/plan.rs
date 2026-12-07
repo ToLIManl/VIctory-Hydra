@@ -292,6 +292,13 @@ impl Camera {
         camera
     }
 
+    /// The camera DLSS upscaling is told about: [`Self::planes_in_order`]
+    /// when `in_order` (`VICTORY_DLSS_PLANES_ORDER`, on by default), else
+    /// the planes as the title names them.
+    pub fn for_upscaling(&self, in_order: bool) -> Camera {
+        if in_order { self.planes_in_order() } else { *self }
+    }
+
     /// The size the motion vectors cover.
     pub fn motion_size(&self) -> [u32; 2] {
         if self.display_motion_vectors() { self.output } else { self.render }

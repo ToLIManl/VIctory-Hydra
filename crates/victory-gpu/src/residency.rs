@@ -296,12 +296,28 @@ fn scaled_default_with(small_ram: bool, found: Option<u64>, small: u64, large: u
     found.unwrap_or(if small_ram { small } else { large })
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
+/// `VICTORY_RESIDENCY_32GB_FIX=1` (default `=0`): on `>= 24 GiB` hosts (`!small_host_ram()`),
+/// avoids permanently latching `PRESSURED` whenever free RAM sits in the normal `1.5..5.0 GiB`
+/// GTA 6 working window (which otherwise throttled `prefetch_limit` to `64 MiB`/frame and caused
+/// `92.1%` of `T4` blurry-mip stalls), while still engaging pressure below `1280 MiB` free physical
+/// RAM (clearing at `>= 1920 MiB`) or `<= 2560 MiB` commit headroom (clearing at `>= 3584 MiB`).
+pub(crate) fn residency_32gb_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY_32GB_FIX").is_some_and(|v| v == "1"))
+}
+
+fn next_pressure_for(was: bool, physical: u64, commit: u64, tuned_32gb: bool, shared: bool) -> bool {
+    if tuned_32gb {
+        crate::night_fixes::b3_next_ram_pressure(was, physical, commit, shared)
+    } else if was {
         physical < 5 * GIB || commit < 6 * GIB
     } else {
         physical <= 3 * GIB || commit <= 4 * GIB
     }
+}
+
+fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+    next_pressure_for(was, physical, commit, residency_32gb_fix() && !small_host_ram(), false)
 }
 
 /// The PC's memory shared with the card is in a tight spot ([`shared_tight`]): textures beyond
@@ -356,6 +372,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, available_commit(&status));
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    crate::ramtrim::second(physical, status.ullTotalPhys);
     let was = pressured();
     let shared_was = SHARED_TIGHT.load(Ordering::Relaxed);
     let shared = shared_tight(shared_was);
@@ -382,7 +399,8 @@ pub(crate) fn refresh() {
     } else if shared_was {
         tracing::info!("the PC's memory shared with the card has room again");
     }
-    let pressure = next_pressure(was, physical, commit) || shared;
+    let pressure =
+        next_pressure_for(was, physical, commit, residency_32gb_fix() && !small_host_ram(), shared) || shared;
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
         if pressure {
@@ -486,6 +504,27 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// True when `props` describes a system-memory heap that shaders reach over the PCIe bus
+/// (`UPLOAD` staging or `CUSTOM` write-back `L0`).
+fn is_bus_heap_props(props: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_MEMORY_POOL_L0,
+    };
+    props.Type == D3D12_HEAP_TYPE_UPLOAD
+        || (props.Type == D3D12_HEAP_TYPE_CUSTOM
+            && props.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK
+            && props.MemoryPoolPreference == D3D12_MEMORY_POOL_L0)
+}
+
+/// True when `resource` lies in system memory (`UPLOAD` or `CUSTOM` write-back `L0`)
+/// so GPU shader loads cross the PCIe bus (`crate::host::card_copy` mode 2).
+pub(crate) fn is_bus_heap(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let mut props = windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES::default();
+    // SAFETY: a live resource, and an out structure of the right type.
+    unsafe { resource.GetHeapProperties(Some(&raw mut props), None) }.is_ok_and(|()| is_bus_heap_props(&props))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -534,6 +573,28 @@ mod tests {
     }
 
     #[test]
+    fn tuned_32gb_pressure_hysteresis_avoids_false_latch_in_normal_window() {
+        // Default (`tuned_32gb = false`) keeps legacy 3/5 GiB thresholds.
+        assert!(next_pressure_for(false, 2700 * MIB, 12 * GIB, false, false));
+        assert!(next_pressure_for(true, 4500 * MIB, 12 * GIB, false, false));
+
+        // Tuned 32 GB (`VICTORY_RESIDENCY_32GB_FIX=1`): Windows standby cache at ~1 GiB free
+        // physical with ample commit (`>= 6 GiB`) and `!shared_tight` stays unpressured;
+        // enters at <= 512 MiB physical, <= 3072 MiB commit, or <= 1408 MiB physical when
+        // commit < 6 GiB or shared_tight.
+        assert!(!next_pressure_for(false, 2200 * MIB, 8 * GIB, true, false));
+        assert!(!next_pressure_for(false, 1083 * MIB, 9646 * MIB, true, false));
+        assert!(next_pressure_for(false, 512 * MIB, 9646 * MIB, true, false));
+        assert!(next_pressure_for(false, 1408 * MIB, 5 * GIB, true, false));
+        assert!(next_pressure_for(false, 1408 * MIB, 8 * GIB, true, true));
+        assert!(next_pressure_for(false, 3 * GIB, 3072 * MIB, true, false));
+        assert!(next_pressure_for(true, 900 * MIB, 8 * GIB, true, false));
+        assert!(next_pressure_for(true, 3 * GIB, 3500 * MIB, true, false));
+        assert!(!next_pressure_for(true, 1024 * MIB, 6144 * MIB, true, false));
+        assert!(!next_pressure_for(true, 2048 * MIB, 4096 * MIB, true, false));
+    }
+
+    #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
@@ -566,5 +627,26 @@ mod tests {
         // bigger machines.
         assert_eq!(scaled_default_with(true, None, 128, 1024), 128);
         assert_eq!(scaled_default_with(false, None, 128, 1024), 1024);
+    }
+
+    #[test]
+    fn bus_heap_properties_match_upload_and_writeback_l0_only() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
+            D3D12_HEAP_TYPE_UPLOAD, D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_L1, D3D12_MEMORY_POOL_UNKNOWN,
+        };
+        let props = |ty, page, pool| D3D12_HEAP_PROPERTIES {
+            Type: ty,
+            CPUPageProperty: page,
+            MemoryPoolPreference: pool,
+            CreationNodeMask: 0,
+            VisibleNodeMask: 0,
+        };
+        assert!(is_bus_heap_props(&props(D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN)));
+        assert!(is_bus_heap_props(&props(D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L0)));
+        assert!(!is_bus_heap_props(&props(D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN)));
+        assert!(!is_bus_heap_props(&props(D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN)));
+        assert!(!is_bus_heap_props(&props(D3D12_HEAP_TYPE_CUSTOM, D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_MEMORY_POOL_L1)));
     }
 }

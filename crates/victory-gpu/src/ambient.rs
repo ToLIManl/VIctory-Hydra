@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AtomicOrde
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -170,7 +170,7 @@ pub(crate) fn on(role: Role) -> bool {
     if set == Set::Off && specular().is_none() {
         return false;
     }
-    let builder = crate::pipeline::builder_runs();
+    let builder = crate::pipeline::rays_found();
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
 }
 
@@ -244,7 +244,7 @@ fn band_now() -> Option<Band> {
 /// between ([`bounds_of`]).
 fn bounds() -> (f32, f32) {
     match band_now() {
-        Some(band) => bounds_of(Some(band), crate::pipeline::builder_runs()),
+        Some(band) => bounds_of(Some(band), crate::pipeline::rays_found()),
         None => bounds_of(None, false),
     }
 }
@@ -571,6 +571,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    // Drop magenta/violet garbage from unbuilt/aliased probe/reflection memory (matches RAISE).
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -601,6 +604,8 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
+    if (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02) was = 0.0;
+    if (was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02) was = 0.0;
     float has = dot(was, LUMA);
     was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
     reflected[at.xy] = lerp(found, was, constant);
@@ -754,10 +759,28 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+fn source_for(fix_vec_bool_logic: bool) -> std::borrow::Cow<'static, str> {
+    if !fix_vec_bool_logic {
+        return std::borrow::Cow::Borrowed(SOURCE);
+    }
+    // DXC rejects `||` on non-scalar `bool3` (`isnan(float3) || isinf(float3)`).
+    let fixed = SOURCE
+        .replace(
+            "found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);",
+            "found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);",
+        )
+        .replace(
+            "was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);",
+            "was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);",
+        );
+    std::borrow::Cow::Owned(fixed)
+}
+
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
     let mut root: Option<ID3D12RootSignature> = None;
+    let hlsl_source = source_for(victory_shader::native::loose_meta_403_on());
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("#define {part}\n{hlsl_source}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -861,6 +884,15 @@ pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resour
     Some((&pass.cells, &pass.points, level, constant))
 }
 
+/// Marks `pass.cells` and `pass.points` as used on `list` so `two_queues`
+/// orders cross-queue accesses when a mirror draw reads [`around`].
+pub(crate) fn note_around_used(list: &HostList) {
+    if let Some((cells, points, _, _)) = around() {
+        list.note_cross_queue_key(cells.as_raw() as usize);
+        list.note_cross_queue_key(points.as_raw() as usize);
+    }
+}
+
 fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
@@ -938,7 +970,7 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     let Some(level) = neutral_level().filter(|_| neutral_image(role, desc)) else { return false };
     // With rays (here only with `VICTORY_AMBIENT_RT`'s band, [`on`]) the
     // band's keep and raise run instead: the traced light is kept, not replaced.
-    if crate::pipeline::builder_runs() {
+    if crate::pipeline::rays_found() {
         return false;
     }
     static PASS: OnceLock<Option<NeutralPass>> = OnceLock::new();
@@ -1133,6 +1165,8 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     });
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.note_cross_queue_key(pass.cells.as_raw() as usize);
+    list.note_cross_queue_key(pass.points.as_raw() as usize);
     let gathered = if GATHERED.load(Ordering::Relaxed) { 1.0f32 } else { 0.0 };
     let mut words = [0u32; 12];
     for (to, v) in words.iter_mut().zip([share, sky, gathered]) {
@@ -1232,6 +1266,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     list.keep(&pass.cells);
     list.keep(&pass.points);
+    list.note_cross_queue_key(pass.cells.as_raw() as usize);
+    list.note_cross_queue_key(pass.points.as_raw() as usize);
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; WORDS];
@@ -1314,6 +1350,24 @@ mod tests {
             let code = crate::host::compile(&format!("#define {part}
 {SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
+        }
+        let fixed = source_for(true);
+        assert!(!fixed.contains("(isnan(found) || isinf(found))"));
+        assert!(!fixed.contains("(isnan(was) || isinf(was))"));
+        if std::env::var_os("VICTORY_LOOSE_META_403").is_none() {
+            assert!(!victory_shader::native::loose_meta_403_on());
+        }
+        let raise = format!("#define RAISE\n{fixed}");
+        assert!(crate::host::compile(&raise, s!("raise"), s!("cs_5_1")).is_ok());
+        // Exercise DXC directly when dxcompiler.dll is present on the host.
+        let dxc = crate::hlsl::dxc_compile_for("ambient_raise_test", &raise, "raise", "cs_6_0");
+        if let Err(e) = &dxc {
+            // Only tolerate missing dxcompiler.dll on machines without it; HLSL errors must fail.
+            let code = e.code().0 as u32;
+            assert!(
+                code == 0x8007_007e || code == 0x8007_0002,
+                "DXC failed with a shader/compile error instead of missing DLL: {e:?}"
+            );
         }
     }
 

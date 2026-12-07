@@ -28,9 +28,14 @@ impl Lower<'_> {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
-        let (index, bounded) = self.raw_twin(src, index, false, props);
-        let h = self.s.heap_handle_at(self.cur, index, false, true, props, bounded);
+        let h = self.source_heap_handle(src, index, false, true, props);
         self.s.nonuniform_handles -= 1;
         Ok(h)
+    }
+
+    pub(super) fn size_heap_handle(&mut self, index: V, props: (u32, u32), twin: bool) -> V {
+        let h = self.s.heap_handle_at(self.cur, index, false, true, props, twin);
+        self.s.nonuniform_handles -= 1;
+        h
     }
 }

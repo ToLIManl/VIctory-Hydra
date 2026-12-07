@@ -933,7 +933,7 @@ fn unseen_after(
         };
         let names_r = |o: &Operand| {
             matches!(*o, Operand::Vector { reg, dwords }
-                if (u16::from(reg)..u16::from(reg) + u16::from(dwords)).contains(&u16::from(r)))
+                if (reg..reg + u16::from(dwords)).contains(&r))
         };
         matches!(
             inst.name(),

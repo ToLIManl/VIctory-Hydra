@@ -992,7 +992,7 @@ fn log_console_private(regions: &[(usize, usize, usize, bool, u32, u32)], whole:
 
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
-fn log_memory() {
+pub(crate) fn log_memory() {
     use std::sync::atomic::Ordering::Relaxed;
     crate::memprobe::start();
     let mb = |v: u64| v as f64 / (1 << 20) as f64;
@@ -1721,6 +1721,7 @@ pub(crate) fn log(frames: f64) {
         "waits for the write trackers' locks per frame, all threads (number, time): {}",
         crate::watch::lock_waits(frames)
     );
+    crate::pipeline::blobs_report();
     let [copies, blocks, opened, stores, unknown, full, stayed, copied_same, records] =
         [0, 1, 2, 3, 4, 5, 6, 7, 8].map(|n| crate::titlewrite::DONE[n].load(std::sync::atomic::Ordering::Relaxed));
     tracing::info!(
@@ -1974,7 +1975,13 @@ pub(crate) fn log(frames: f64) {
             .collect();
         tracing::info!("  list calls by method, all threads (VICTORY_CALL_STATS=1): {}", top.join(", "));
     }
-    log_memory();
+    if !crate::host::sweeper::ask_census() {
+        log_memory();
+    }
+    crate::poolheap::report();
+    if victory_core::larp_bus::ls_copyback_on() {
+        crate::copyback::report(frames);
+    }
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

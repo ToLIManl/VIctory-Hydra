@@ -342,6 +342,55 @@ fn address_range(flags: u64) -> (usize, usize) {
     (1 << 32, (1 << bits.min(TITLE_TOP_BITS as u64)) - 1)
 }
 
+/// `VICTORY_HEAP_TWIN=1` with the build's heap known
+/// (`victory_gpu::heap_twin_wanted`): the title's graphics heap (one 32-bit
+/// reservation of 64 KiB pages, later split into five parts, each given
+/// physical pages) is plain private memory below 4 GiB that the kernel
+/// watches for writes, committed at once.
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Whether `[at, at + len)` lies in the private heap ([`PRIVATE_HEAP`]).
+fn in_private_heap(at: usize, len: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Ordering::Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Ordering::Relaxed) && at.saturating_add(len) <= end
+}
+
+/// [`PRIVATE_HEAP`]: the heap, `size` bytes below 4 GiB (`None`: refused,
+/// the heap is reserved as always).
+fn private_heap(size: usize) -> Option<usize> {
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: 0x1_0000 as *mut c_void,
+        HighestEndingAddress: u32::MAX as usize as *mut c_void,
+        Alignment: 0,
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: a new allocation; `requirements` outlives the call.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            size,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+            PAGE_READWRITE,
+            &mut parameter,
+            1,
+        )
+    } as usize;
+    if at == 0 {
+        tracing::warn!(size, error = %std::io::Error::last_os_error(), "the title's graphics heap as private memory refused: reserved as always (VICTORY_HEAP_TWIN)");
+        return None;
+    }
+    PRIVATE_HEAP[0].store(at, Ordering::Relaxed);
+    PRIVATE_HEAP[1].store(at + size, Ordering::Relaxed);
+    victory_gpu::title_memory_allocated(at, size);
+    victory_gpu::title_heap_private(at, size);
+    let tag = if victory_gpu::fed_heap_enabled() { "VICTORY_FED_HEAP" } else { "VICTORY_HEAP_TWIN" };
+    tracing::info!(at = format_args!("{at:#x}"), mb = size >> 20, "the title's graphics heap is private memory ({tag})");
+    Some(at)
+}
+
 pub extern "system" fn XMemVirtualAlloc(
     base: *mut c_void,
     size: usize,
@@ -352,6 +401,40 @@ pub extern "system" fn XMemVirtualAlloc(
     // Asked of addresses a lazy view shows: as if the view were mapped.
     if !base.is_null() {
         materialize_for(base as usize, size, Touch::TitleCall);
+    }
+    let _window = base.is_null().then(victory_gpu::title_window::allocating);
+    // The title's graphics heap as private memory ([`private_heap`]; only
+    // with `VICTORY_HEAP_TWIN=1` and the build's heap known).
+    if base.is_null()
+        && flags & ADDRESS_32BIT != 0
+        && let Some((heap_kind, heap_size)) = victory_gpu::heap_twin_wanted()
+        && kind == heap_kind
+        && size == heap_size
+        && let Some(at) = private_heap(size)
+    {
+        if victory_core::larp_bus::ls_mem_base_on()
+            || victory_core::larp_bus::ls_s2_any_on()
+            || victory_core::larp_bus::ls_copyback_on()
+            || victory_core::larp_bus::ls_streaming_on()
+            || victory_gpu::ls_poolheap_requested()
+        {
+            victory_gpu::regions::reserved(at, size, kind, flags, protect, false);
+        }
+        note_protection(protect, kind, flags, at, size);
+        return at as *mut c_void;
+    }
+    // One of its parts made: already there (its protection is noted).
+    if !base.is_null() && kind & MEM_REPLACE_PLACEHOLDER != 0 && in_private_heap(base as usize, size) {
+        if victory_core::larp_bus::ls_mem_base_on()
+            || victory_core::larp_bus::ls_s2_any_on()
+            || victory_core::larp_bus::ls_copyback_on()
+            || victory_core::larp_bus::ls_streaming_on()
+            || victory_gpu::ls_poolheap_requested()
+        {
+            victory_gpu::regions::reserved(base as usize, size, kind, flags, protect, true);
+        }
+        note_gpu_protection(base as usize, size, protect);
+        return base;
     }
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -382,13 +465,31 @@ pub extern "system" fn XMemVirtualAlloc(
             // PAGE_GRAPHICS_EXECUTE_READ vs PAGE_GRAPHICS_READWRITE on split
             // sub-regions of a shared placed buffer).
             if !base.is_null() {
+                if victory_core::larp_bus::ls_mem_base_on()
+                    || victory_core::larp_bus::ls_s2_any_on()
+                    || victory_core::larp_bus::ls_copyback_on()
+                    || victory_core::larp_bus::ls_streaming_on()
+                    || victory_gpu::ls_poolheap_requested()
+                {
+                    victory_gpu::regions::reserved(base as usize, size, asked_kind, flags, asked, true);
+                }
                 note_gpu_protection(base as usize, size, asked);
+                noncoherent_no_back(asked as u64, flags, base as usize, size);
             }
             return base;
         }
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    // S2 (`VICTORY_LS_WCDEMAND=1`): reserve the write-combined heap without
+    // committing all pages up front; extheap alloc/free detours commit/decommit
+    // per live allocation.
+    let wc_demand = base.is_null()
+        && !placeholder
+        && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    if wc_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -544,8 +645,45 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
+    if !at.is_null() {
+        if wc_demand {
+            victory_gpu::wcdemand::reserved(at as usize, size, protect);
+        }
+        if victory_core::larp_bus::ls_mem_base_on()
+            || victory_core::larp_bus::ls_s2_any_on()
+            || victory_core::larp_bus::ls_copyback_on()
+            || victory_core::larp_bus::ls_streaming_on()
+            || victory_gpu::ls_poolheap_requested()
+        {
+            victory_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked, !base.is_null());
+        }
+        noncoherent_no_back(asked as u64, flags, at as usize, size);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// `VICTORY_NONCOHERENT_NO_BACK=1` (ported from Darner / Scarlett): graphics
+/// memory without `PAGE_GRAPHICS_COHERENT` (`0x20000`) is treated as
+/// write-combined (`VICTORY_WC_NO_BACK`): GPU shader writes there are not
+/// copied back into CPU title memory.
+fn noncoherent_no_back(protect: u64, flags: u64, at: usize, size: usize) {
+    const GRAPHICS: u64 = 0x3; // XMEM_GRAPHICS (and 32-bit form)
+    const COHERENT: u64 = 0x2_0000; // PAGE_GRAPHICS_COHERENT
+    const GPU_ACCESS: u64 = 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x1_0000;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_NONCOHERENT_NO_BACK").is_some_and(|v| v == "1"));
+    if !on || at == 0 || size == 0 || flags & GRAPHICS != GRAPHICS || protect & COHERENT != 0 || protect & GPU_ACCESS == 0 {
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{at:#x}"),
+        mb = size >> 20,
+        protect = format_args!("{protect:#x}"),
+        flags = format_args!("{flags:#x}"),
+        "graphics memory not kept coherent: shader writes are not copied back (VICTORY_NONCOHERENT_NO_BACK)"
+    );
+    victory_gpu::title_memory_write_combined(at, size);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -1847,9 +1985,13 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
     if len == 0 {
         return;
     }
+    let prefetch_wake = victory_gpu::stream_prefetch_enabled();
     for (at, bytes) in shown_at(pages, offset, len) {
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
+            if prefetch_wake {
+                victory_gpu::title_memory_written(at, bytes, true);
+            }
         } else {
             victory_gpu::title_memory_written(at, bytes, true);
         }
@@ -2147,6 +2289,11 @@ pub extern "system" fn XMemMapPhysicalPages(
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
     let base = address as usize;
+    // In the private graphics heap ([`private_heap`]): its memory stays, the
+    // physical pages the title gives for it stay unused.
+    if in_private_heap(base, n * PAGE) {
+        return address;
+    }
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
@@ -2233,6 +2380,14 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 ) -> BOOL {
     if addresses.is_null() {
         return 0;
+    }
+    // All in the private graphics heap ([`private_heap`]): nothing to map.
+    if PRIVATE_HEAP[1].load(Ordering::Relaxed) != 0 {
+        // SAFETY: the title passes `n` addresses.
+        let all = (0..n).all(|i| in_private_heap(unsafe { *addresses.add(i) } as usize, PAGE));
+        if all {
+            return 1;
+        }
     }
     lift_thread();
     if side_by_side() > 1 && n > 1 {
@@ -2468,6 +2623,11 @@ fn alias_runs() -> bool {
 pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let _costed = Costed::begin(None);
     lift_thread();
+    victory_gpu::title_memory_freed_gathered(|| map_aliases_gathered(ranges))
+}
+
+/// [`map_aliases`], within `victory_gpu::title_memory_freed_gathered`.
+fn map_aliases_gathered(ranges: &[(u64, u64, u64)]) -> bool {
     if side_by_side() <= 1 {
         return one_after_another(ranges);
     }
@@ -3921,14 +4081,61 @@ fn title_memory_limit_override() -> Option<usize> {
     })
 }
 
+/// `VICTORY_XMEM_STATUS_FIX=1` (`0` / unset by default): unifies the Series S
+/// memory status fix (Issue #39):
+/// 1. Computes title usage from actual title-allocated console physical sections
+///    (`TITLE_PHYSICAL_COMMITTED + procmem::heap_bytes()`, excluding upfront
+///    `TITLE_VIRTUAL_COMMITTED` reservations and host WDDM/GPU/driver commit);
+/// 2. Caps reported title `used` at `VICTORY_TITLE_MEMORY_CAP_PCT`% of `limit`
+///    (default `85`% when `VICTORY_XMEM_STATUS_FIX=1`, `0` = `100`% uncapped)
+///    so the title never sees 0 MB headroom / 100% load even if physical + heap
+///    approaches the Series S budget;
+/// 3. Caps `ullAvailPhys` in `GlobalMemoryStatusEx` by real host free RAM/commit
+///    (`ullAvailPhys.min(ullAvailPageFile)`) so low-RAM PCs never over-promise.
+fn xmem_status_fix_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMEM_STATUS_FIX").is_some_and(|v| v == "1"))
+}
+
+/// Parses `VICTORY_TITLE_MEMORY_CAP_PCT` for `VICTORY_XMEM_STATUS_FIX=1`:
+/// defaults to `85` when unset/unreadable, `0` disables the sub-limit (`100`),
+/// and non-zero values clamp to `50..=100`.
+fn parse_title_memory_cap_pct(raw: Option<&str>) -> usize {
+    match raw.and_then(|v| v.trim().parse::<usize>().ok()) {
+        None => 85,
+        Some(0) => 100,
+        Some(pct) => pct.clamp(50, 100),
+    }
+}
+
+fn title_memory_cap_pct() -> usize {
+    static PCT: OnceLock<usize> = OnceLock::new();
+    *PCT.get_or_init(|| parse_title_memory_cap_pct(std::env::var("VICTORY_TITLE_MEMORY_CAP_PCT").ok().as_deref()))
+}
+
+fn title_memory_cap_bytes(limit: usize, cap_pct: usize) -> usize {
+    let pct = cap_pct.min(100) as u128;
+    (((limit as u128) * pct) / 100) as usize
+}
+
 /// The title's memory limit (its budget less what it handed the system) and
 /// what the title itself has committed (physical sections + virtual commits +
 /// XMemAlloc heap, excluding host GPU/WDDM/driver commit).
 fn title_memory() -> (usize, usize) {
+    title_memory_with(xmem_status_fix_on(), title_memory_cap_pct())
+}
+
+fn title_memory_with(status_fix: bool, cap_pct: usize) -> (usize, usize) {
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
     let stock_limit = gpu_optimal + standard;
     let base_limit = title_memory_limit_override().unwrap_or(stock_limit);
     let limit = base_limit.saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    if status_fix {
+        let phys = TITLE_PHYSICAL_COMMITTED.load(Ordering::Relaxed);
+        let heap = victory_gpu::procmem::heap_bytes() as usize;
+        let used = title_used_capped(phys.saturating_add(heap), limit, cap_pct);
+        return (limit, used);
+    }
     if real_title_memory_on() {
         let phys = TITLE_PHYSICAL_COMMITTED.load(Ordering::Relaxed);
         let virt = TITLE_VIRTUAL_COMMITTED.load(Ordering::Relaxed);
@@ -3943,6 +4150,10 @@ fn title_memory() -> (usize, usize) {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     (limit, counters.PagefileUsage)
+}
+
+fn title_used_capped(raw_used: usize, limit: usize, cap_pct: usize) -> usize {
+    raw_used.min(title_memory_cap_bytes(limit, cap_pct))
 }
 
 /// `GlobalMemoryStatusEx`, with the physical memory the title's: its limit
@@ -3960,10 +4171,12 @@ pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL
     if unsafe { windows_sys::Win32::System::SystemInformation::GlobalMemoryStatusEx(status) } == 0 {
         return 0;
     }
-    let (limit, used) = title_memory();
+    let fix = xmem_status_fix_on();
+    let (limit, used) = title_memory_with(fix, title_memory_cap_pct());
     // SAFETY: the host filled it, so it is there and of its size.
     let status = unsafe { &mut *status };
-    title_memory_status(status, limit as u64, used as u64);
+    let host_free = fix.then(|| status.ullAvailPhys.min(status.ullAvailPageFile));
+    title_memory_status_with(status, limit as u64, used as u64, host_free);
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         tracing::info!(
@@ -3976,11 +4189,26 @@ pub extern "system" fn GlobalMemoryStatusEx(status: *mut MEMORYSTATUSEX) -> BOOL
     1
 }
 
+#[allow(dead_code)]
 fn title_memory_status(status: &mut MEMORYSTATUSEX, limit: u64, used: u64) {
-    let available = limit.saturating_sub(used);
+    title_memory_status_with(status, limit, used, None);
+}
+
+fn title_memory_status_with(
+    status: &mut MEMORYSTATUSEX,
+    limit: u64,
+    used: u64,
+    host_free_cap: Option<u64>,
+) {
+    let budget_avail = limit.saturating_sub(used);
+    let available = match host_free_cap {
+        Some(host_free) => budget_avail.min(host_free),
+        None => budget_avail,
+    };
+    let effective_used = limit.saturating_sub(available).min(limit);
     status.ullTotalPhys = limit;
     status.ullAvailPhys = available;
-    status.dwMemoryLoad = (limit.min(used) * 100).checked_div(limit).unwrap_or(100) as u32;
+    status.dwMemoryLoad = effective_used.saturating_mul(100).checked_div(limit).unwrap_or(100) as u32;
     status.ullTotalPageFile = status.ullTotalPageFile.max(limit);
     // The available page file stays the host's: raising it to the title's
     // available memory would promise commit the PC does not have.
@@ -4117,6 +4345,11 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // A lazy view there is a view to the title (whose calls on it then fail
     // as they did), not the placeholder the host has.
     materialize_for(address as usize, size, Touch::TitleCall);
+    // The title splitting or joining its graphics heap where it is private
+    // memory ([`private_heap`]): nothing to split.
+    if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) != 0 && in_private_heap(address as usize, size) {
+        return 1;
+    }
     // Splitting and joining placeholders changes nothing they show.
     let releasing = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
     let pre_committed = if releasing && (kind & (MEM_DECOMMIT_FLAG | MEM_RELEASE) != 0) {
@@ -4463,7 +4696,39 @@ fn discard_vram_resident_pages(start: usize, end: usize, overlaps_shadow: fn(u64
     freed
 }
 
+/// For the alias pool's layout on the host and its diagnostics line
+/// (`victory_gpu::regions::pool_pages`, `log_pool`): each 64 KiB page of
+/// `[from, to)` a view shows now, as its address and the physical page it
+/// shows, named by its section and its place there.
+/// `false`, with nothing listed, while a mapping call holds `PHYSICAL`:
+/// askers hold locks of `victory_gpu`'s and must not wait for `PHYSICAL`.
+fn mapped_pages(from: usize, to: usize, out: &mut Vec<(usize, [usize; 2])>) -> bool {
+    let physical = match PHYSICAL.try_lock() {
+        Ok(physical) => physical,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    let first = physical
+        .views
+        .range(..=from)
+        .next_back()
+        .filter(|(base, (len, _))| **base + len > from)
+        .map_or(from, |(&base, _)| base);
+    for (&base, (len, slice)) in physical.views.range(first..to) {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        let mut at = if base < from { base + (from - base).next_multiple_of(PAGE) } else { base };
+        while at < (base + len).min(to) {
+            out.push((at, [section, slice.index + (at - base) / PAGE]));
+            at += PAGE;
+        }
+    }
+    true
+}
+
 pub(crate) fn module() -> HleModule {
+    if victory_core::larp_bus::ls_mem_base_on() || victory_gpu::ls_poolheap_requested() {
+        victory_gpu::regions::mapped_pages_from(mapped_pages);
+    }
     victory_gpu::use_discard_physical_pages(discard_vram_resident_pages);
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
@@ -6435,5 +6700,77 @@ mod abi {
         assert_eq!(title_virtual_free(v, 0, MEM_RELEASE), 1);
         assert_eq!(TITLE_VIRTUAL_COMMITTED.load(Ordering::Relaxed), virt_before);
         assert_eq!(TITLE_PHYSICAL_COMMITTED.load(Ordering::Relaxed), phys_before);
+    }
+
+    #[test]
+    fn xmem_status_fix_unifies_physical_tracking_85pct_ceiling_and_host_free_cap() {
+        let _guard = GLOBAL_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!xmem_status_fix_on(), "VICTORY_XMEM_STATUS_FIX must default to 0 (off)");
+
+        // VICTORY_TITLE_MEMORY_CAP_PCT parsing: 85 default, 0 -> 100, clamped 50..=100.
+        assert_eq!(parse_title_memory_cap_pct(None), 85);
+        assert_eq!(parse_title_memory_cap_pct(Some("")), 85);
+        assert_eq!(parse_title_memory_cap_pct(Some("bad")), 85);
+        assert_eq!(parse_title_memory_cap_pct(Some("85")), 85);
+        assert_eq!(parse_title_memory_cap_pct(Some(" 80 ")), 80);
+        assert_eq!(parse_title_memory_cap_pct(Some("0")), 100);
+        assert_eq!(parse_title_memory_cap_pct(Some("25")), 50);
+        assert_eq!(parse_title_memory_cap_pct(Some("120")), 100);
+
+        // 1. Excludes upfront TITLE_VIRTUAL_COMMITTED reservations when status_fix = true.
+        let virt_before = TITLE_VIRTUAL_COMMITTED.load(Ordering::Relaxed);
+        let v = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, 0, PAGE_READWRITE);
+        assert!(!v.is_null());
+        let (_, used_off) = title_memory_with(false, 85);
+        let (_, used_on) = title_memory_with(true, 100);
+        assert!(used_off >= used_on + 4 * PAGE);
+        assert_eq!(title_virtual_free(v, 0, MEM_RELEASE), 1);
+        assert_eq!(TITLE_VIRTUAL_COMMITTED.load(Ordering::Relaxed), virt_before);
+
+        // 2. 85% ceiling guarantees Series S (7,776 MiB or 6.5 GiB = 6,656 MiB) never sees 0 MB headroom
+        // even if physical + heap approaches or reaches `limit`.
+        let series_s_full = 7_776usize << 20;
+        let capped_full = title_used_capped(7_700usize << 20, series_s_full, 85);
+        assert_eq!(capped_full, title_memory_cap_bytes(series_s_full, 85));
+        assert!(series_s_full - capped_full >= 1_166 << 20);
+
+        let series_s_6_5g = 6_656usize << 20;
+        let capped_6_5g = title_used_capped(6_600usize << 20, series_s_6_5g, 85);
+        assert_eq!(capped_6_5g, title_memory_cap_bytes(series_s_6_5g, 85));
+        assert!(series_s_6_5g - capped_6_5g >= 998 << 20);
+
+        // 3. GlobalMemoryStatusEx reports healthy Series S headroom when PC RAM is ample,
+        // and caps ullAvailPhys by host_free when PC RAM/commit is low.
+        // SAFETY: plain POD struct; zero is valid.
+        let mut healthy: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        healthy.ullTotalPageFile = 32 << 30;
+        healthy.ullAvailPageFile = 13_212 << 20;
+        title_memory_status_with(&mut healthy, 7_776 << 20, 4_162 << 20, Some(13_212 << 20));
+        assert_eq!(healthy.ullTotalPhys >> 20, 7_776);
+        assert_eq!(healthy.ullAvailPhys >> 20, 3_614);
+        assert_eq!(healthy.dwMemoryLoad, 53);
+
+        // Ceiling applied before GlobalMemoryStatusEx on saturated Series S: load stays 85%, never 100%.
+        // SAFETY: plain POD struct; zero is valid.
+        let mut saturated: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        saturated.ullTotalPageFile = 32 << 30;
+        saturated.ullAvailPageFile = 12 << 30;
+        title_memory_status_with(
+            &mut saturated,
+            series_s_full as u64,
+            capped_full as u64,
+            Some(12 << 30),
+        );
+        assert!(saturated.ullAvailPhys >= 1_166 << 20);
+        assert!((84..=85).contains(&saturated.dwMemoryLoad));
+
+        // Tight PC host RAM/commit (512 MiB free): ullAvailPhys capped to 512 MiB so title never over-commits.
+        // SAFETY: plain POD struct; zero is valid.
+        let mut tight: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        tight.ullTotalPageFile = 16 << 30;
+        tight.ullAvailPageFile = 512 << 20;
+        title_memory_status_with(&mut tight, 7_776 << 20, 4_162 << 20, Some(512 << 20));
+        assert_eq!(tight.ullAvailPhys >> 20, 512);
+        assert_eq!(tight.dwMemoryLoad, 93);
     }
 }

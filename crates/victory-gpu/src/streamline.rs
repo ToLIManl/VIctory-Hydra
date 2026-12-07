@@ -263,6 +263,8 @@ struct Plan {
 
 static PLAN: OnceLock<Plan> = OnceLock::new();
 
+type SlReflexSleep = unsafe extern "C" fn(*const abi::FrameToken) -> i32;
+
 /// The per-feature functions, once the device is set.
 #[derive(Default)]
 struct Functions {
@@ -271,6 +273,8 @@ struct Functions {
     dlssg_set_options: Option<abi::SlDlssgSetOptions>,
     dlssg_get_state: Option<abi::SlDlssgGetState>,
     reflex_set_options: Option<abi::SlReflexSetOptions>,
+    reflex_get_state: Option<abi::SlReflexGetState>,
+    reflex_sleep: Option<SlReflexSleep>,
     pcl_set_marker: Option<abi::SlPclSetMarker>,
 }
 
@@ -281,6 +285,10 @@ static REFLEX_READY: AtomicBool = AtomicBool::new(false);
 /// Sentinel meaning "not overridden live from F1; use startup env".
 const REFLEX_UNSET: u32 = u32::MAX;
 static REFLEX_ASKED: AtomicU32 = AtomicU32::new(REFLEX_UNSET);
+/// Reflex mode last accepted by `slReflexSetOptions`, read lock-free by [`reflex_sleep_active`].
+static REFLEX_SENT: AtomicU32 = AtomicU32::new(abi::REFLEX_OFF);
+static REFLEX_SLEEP_COUNT: AtomicU64 = AtomicU64::new(0);
+static REFLEX_SLEEP_US: AtomicU64 = AtomicU64::new(0);
 /// Sentinel meaning "not overridden live from F1; use `plan.asked.preset`"
 /// (`plan::AUTO` is `u32::MAX`, so keep this distinct).
 const PRESET_UNSET: u32 = u32::MAX - 1;
@@ -323,6 +331,8 @@ struct Calls {
     simulating: Option<u32>,
     /// Active Reflex mode (`abi::REFLEX_OFF` / `REFLEX_LOW_LATENCY` / `REFLEX_LOW_LATENCY_WITH_BOOST`).
     reflex_mode: u32,
+    /// Active `use_markers_to_optimize` flag last sent to `slReflexSetOptions`.
+    reflex_markers: bool,
 }
 
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
@@ -332,6 +342,7 @@ static CALLS: Mutex<Calls> = Mutex::new(Calls {
     framegen_times: 0,
     simulating: None,
     reflex_mode: abi::REFLEX_OFF,
+    reflex_markers: false,
 });
 
 fn calls() -> std::sync::MutexGuard<'static, Calls> {
@@ -353,6 +364,172 @@ static EVALUATED_ALL: AtomicU64 = AtomicU64::new(0);
 /// and in all.
 static OVER_BUDGET: AtomicU64 = AtomicU64::new(0);
 static OVER_BUDGET_ALL: AtomicU64 = AtomicU64::new(0);
+
+/// Periodic summary interval for DLSS/FSR jitter & motion-vector telemetry.
+const UPSCALE_JITTER_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UpscaleJitterSample {
+    backend: &'static str,
+    jitter: [f32; 2],
+    mvec_scale: [f32; 2],
+    reactive: bool,
+    auto_exposure: bool,
+    display_motion_vectors: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UpscaleJitterSummary {
+    backend: &'static str,
+    frames: u64,
+    non_zero_jitter: u64,
+    jitter_x: [f32; 2],
+    jitter_y: [f32; 2],
+    mvec_scale: [f32; 2],
+    reactive: bool,
+    auto_exposure: bool,
+    display_motion_vectors: bool,
+}
+
+/// Zero-allocation per-window accumulator tracking upscaler jitter range and
+/// motion-vector configuration across DLSS / FSR frames.
+#[derive(Clone, Copy, Debug)]
+struct UpscaleJitterTracker {
+    window_start: Option<std::time::Instant>,
+    backend: &'static str,
+    frames: u64,
+    non_zero_jitter: u64,
+    jitter_x_min: f32,
+    jitter_x_max: f32,
+    jitter_y_min: f32,
+    jitter_y_max: f32,
+    mvec_scale: [f32; 2],
+    reactive: bool,
+    auto_exposure: bool,
+    display_motion_vectors: bool,
+}
+
+impl UpscaleJitterTracker {
+    const fn new() -> Self {
+        Self {
+            window_start: None,
+            backend: "",
+            frames: 0,
+            non_zero_jitter: 0,
+            jitter_x_min: f32::INFINITY,
+            jitter_x_max: f32::NEG_INFINITY,
+            jitter_y_min: f32::INFINITY,
+            jitter_y_max: f32::NEG_INFINITY,
+            mvec_scale: [0.0, 0.0],
+            reactive: false,
+            auto_exposure: false,
+            display_motion_vectors: false,
+        }
+    }
+
+    fn observe(&mut self, sample: UpscaleJitterSample) {
+        self.backend = sample.backend;
+        self.frames += 1;
+        let [jx, jy] = sample.jitter;
+        let mut non_zero = false;
+        if jx.is_finite() {
+            // Normalize -0.0 to +0.0 so min/max logs stay clean while IEEE != 0.0 ignores -0.0.
+            let nx = if jx == 0.0 { 0.0 } else { jx };
+            self.jitter_x_min = self.jitter_x_min.min(nx);
+            self.jitter_x_max = self.jitter_x_max.max(nx);
+            if nx != 0.0 {
+                non_zero = true;
+            }
+        }
+        if jy.is_finite() {
+            let ny = if jy == 0.0 { 0.0 } else { jy };
+            self.jitter_y_min = self.jitter_y_min.min(ny);
+            self.jitter_y_max = self.jitter_y_max.max(ny);
+            if ny != 0.0 {
+                non_zero = true;
+            }
+        }
+        if non_zero {
+            self.non_zero_jitter += 1;
+        }
+        self.mvec_scale = sample.mvec_scale;
+        self.reactive = sample.reactive;
+        self.auto_exposure = sample.auto_exposure;
+        self.display_motion_vectors = sample.display_motion_vectors;
+    }
+
+    fn take_summary(&mut self) -> Option<UpscaleJitterSummary> {
+        if self.frames == 0 {
+            return None;
+        }
+        let jitter_x = if self.jitter_x_min.is_finite() && self.jitter_x_max.is_finite() {
+            [self.jitter_x_min, self.jitter_x_max]
+        } else {
+            [0.0, 0.0]
+        };
+        let jitter_y = if self.jitter_y_min.is_finite() && self.jitter_y_max.is_finite() {
+            [self.jitter_y_min, self.jitter_y_max]
+        } else {
+            [0.0, 0.0]
+        };
+        let summary = UpscaleJitterSummary {
+            backend: self.backend,
+            frames: self.frames,
+            non_zero_jitter: self.non_zero_jitter,
+            jitter_x,
+            jitter_y,
+            mvec_scale: self.mvec_scale,
+            reactive: self.reactive,
+            auto_exposure: self.auto_exposure,
+            display_motion_vectors: self.display_motion_vectors,
+        };
+        self.frames = 0;
+        self.non_zero_jitter = 0;
+        self.jitter_x_min = f32::INFINITY;
+        self.jitter_x_max = f32::NEG_INFINITY;
+        self.jitter_y_min = f32::INFINITY;
+        self.jitter_y_max = f32::NEG_INFINITY;
+        Some(summary)
+    }
+
+    fn observe_at(
+        &mut self,
+        sample: UpscaleJitterSample,
+        now: std::time::Instant,
+        interval: std::time::Duration,
+    ) -> Option<UpscaleJitterSummary> {
+        let start = *self.window_start.get_or_insert(now);
+        self.observe(sample);
+        if now.saturating_duration_since(start) >= interval {
+            self.window_start = Some(now);
+            return self.take_summary();
+        }
+        None
+    }
+}
+
+static UPSCALE_JITTER: Mutex<UpscaleJitterTracker> = Mutex::new(UpscaleJitterTracker::new());
+
+fn observe_upscale_jitter(sample: UpscaleJitterSample) {
+    let summary = {
+        let mut tracker = UPSCALE_JITTER.lock().unwrap_or_else(|e| e.into_inner());
+        tracker.observe_at(sample, std::time::Instant::now(), UPSCALE_JITTER_LOG_INTERVAL)
+    };
+    if let Some(s) = summary {
+        tracing::info!(
+            backend = s.backend,
+            frames = s.frames,
+            non_zero_jitter = s.non_zero_jitter,
+            jitter_x = ?s.jitter_x,
+            jitter_y = ?s.jitter_y,
+            mvec_scale = ?s.mvec_scale,
+            reactive = s.reactive,
+            auto_exposure = s.auto_exposure,
+            display_motion_vectors = s.display_motion_vectors,
+            "DLSS/FSR: 5s upscaling jitter & motion-vector summary"
+        );
+    }
+}
 
 /// The driver's DLSS refused the evaluations Streamline gave it ("NGX
 /// evaluate feature failed", reported through [`log_message`]), and how
@@ -428,8 +605,29 @@ fn fsr_needs_dlss(fsr_framegen: bool, mode: Mode, available_dlss: bool) -> bool 
 
 pub fn init(asked: &Asked) -> Available {
     let mfg_loaded = mfg_loaded();
-    let outcome = if !asked.any() {
+    let adapter_info = default_adapter_info();
+    let vendor_id = adapter_info.as_ref().map(|a| a.2);
+    let amd_safe = crate::dxgi::amd_safe_enabled();
+    let amd_safe_active = crate::dxgi::amd_safe_active_for_vendor(vendor_id, amd_safe);
+    let dlss_bypass = crate::dxgi::should_bypass_dlss_for_vendor(vendor_id, amd_safe);
+
+    let standalone_reflex = reflex_sleep_enabled() && reflex_mode_is_on(asked_reflex_mode());
+    let outcome = if !asked.any() && !standalone_reflex {
         InitOutcome::default()
+    } else if let Some(why) = dlss_bypass {
+        tracing::info!(
+            adapter = adapter_info.as_ref().map_or("unknown", |a| a.0.as_str()),
+            vendor_id = vendor_id.map_or_else(|| "unknown".to_owned(), |v| format!("{v:#06x}")),
+            amd_safe = amd_safe_active,
+            "Streamline: {why}; skipping sl.interposer.dll and NGX initialization, the title's own upscaling and our present run"
+        );
+        InitOutcome {
+            available: Available::default(),
+            no_dlss: asked
+                .dlss
+                .then_some(if amd_safe_active { NoDlss::TurnedOff } else { NoDlss::Card }),
+            no_dlss_fg: (!amd_safe_active && asked.framegen).then_some(NoDlssFg::Card),
+        }
     } else {
         match load_and_init(asked, true, mfg_loaded) {
             Ok(outcome) => outcome,
@@ -449,12 +647,12 @@ pub fn init(asked: &Asked) -> Available {
     let available = outcome.available;
     let no_dlss = if available.dlss {
         None
-    } else if !asked.dlss {
+    } else if !asked.dlss || amd_safe_active {
         Some(NoDlss::TurnedOff)
     } else {
         outcome.no_dlss.or(Some(NoDlss::Card))
     };
-    let no_dlss_fg = if available.framegen || !asked.framegen {
+    let no_dlss_fg = if available.framegen || !asked.framegen || amd_safe_active {
         None
     } else {
         outcome.no_dlss_fg.or(Some(NoDlssFg::Card))
@@ -467,21 +665,30 @@ pub fn init(asked: &Asked) -> Available {
     // starts had the scene at DLAA's scale (frame generation alone keeps it at the picture's
     // size, #308's logs: `images/upscaler-dlaa`), which stops that title with or without FSR 3:
     // `Asked::fit_console` keeps Series S at quality.
-    let fsr_needs_dlss = fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
-    if fsr_needs_dlss {
-        tracing::warn!(
-            "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
+    let raw_fsr_needs_dlss =
+        fsr_needs_dlss(asked.fsr_framegen, asked.mode, available.dlss) && !fsr::ml_requested();
+    let fsr_needs_dlss = if amd_safe_active && raw_fsr_needs_dlss {
+        tracing::info!(
+            "VICTORY_AMD_SAFE=1: FSR 3 frame generation kept off cleanly while RAGE 9 uses its native temporal pass without DLSS"
         );
-    }
+        false
+    } else {
+        if raw_fsr_needs_dlss {
+            tracing::warn!(
+                "FSR 3 frame generation stays off: it needs DLSS for the upscaling, which is off, or this card or these files do not give; without it the title stops at the start"
+            );
+        }
+        raw_fsr_needs_dlss
+    };
     let fsr_framegen = asked.fsr_framegen && available.dlss && fsr::init(&asked.fidelityfx_dir);
     let _ = FACTS.set(Facts {
-        adapter: default_adapter().map(|a| a.0).unwrap_or_default(),
+        adapter: adapter_info.map(|a| a.0).unwrap_or_default(),
         no_dlss,
         no_dlss_fg,
-        dlss_fg_asked: asked.framegen,
+        dlss_fg_asked: asked.framegen && !amd_safe_active,
         dlss_fg_supported: available.framegen,
         mfg_loaded,
-        fsr_asked: asked.fsr_framegen,
+        fsr_asked: asked.fsr_framegen && (!amd_safe_active || fsr::ml_requested() || fsr_framegen),
         fsr_loaded: fsr_framegen,
         fsr_needs_dlss,
     });
@@ -715,11 +922,15 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if asked.dlss {
         features.push(abi::FEATURE_DLSS);
     }
+    let standalone_reflex = reflex_sleep_enabled() && reflex_mode_is_on(asked_reflex_mode());
     if framegen_asked {
         features.extend([abi::FEATURE_DLSS_G, abi::FEATURE_REFLEX, abi::FEATURE_PCL]);
-    } else if asked.dlss {
-        // Load Reflex alongside DLSS Super Resolution so F1 can toggle Reflex live even without FG.
+    } else if asked.dlss || standalone_reflex {
+        // Load Reflex alongside DLSS Super Resolution (or standalone Reflex sleep) so F1 can toggle Reflex live even without FG.
         features.push(abi::FEATURE_REFLEX);
+        if reflex_sleep_enabled() {
+            features.push(abi::FEATURE_PCL);
+        }
     }
     let preferences = abi::Preferences {
         base: abi::BaseStructure::new(abi::PREFERENCES, 1),
@@ -798,7 +1009,7 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
             },
         }
     };
-    let reflex = framegen || (asked.dlss && supported(abi::FEATURE_REFLEX).is_ok());
+    let reflex = framegen || ((asked.dlss || standalone_reflex) && supported(abi::FEATURE_REFLEX).is_ok());
     tracing::info!(
         library = %path.display(),
         sdk = "2.14.16",
@@ -854,11 +1065,118 @@ fn unsafe_zeroed_requirements() -> abi::FeatureRequirements {
     r
 }
 
+/// Result of checking whether Frame Generation requires auto-enabling the
+/// submission line (`VICTORY_ASYNC_SUBMIT=1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FgAsyncDecision {
+    /// FG is off, or the submission line is already enabled (`VICTORY_THIN=1`
+    /// or `VICTORY_ASYNC_SUBMIT=1`), so leave `VICTORY_ASYNC_SUBMIT` unchanged.
+    Preserve,
+    /// FG is enabled while both `VICTORY_THIN` and `VICTORY_ASYNC_SUBMIT` are
+    /// off/unset and `VICTORY_FG_AUTO_ASYNC` is not `0`: auto-enable
+    /// `VICTORY_ASYNC_SUBMIT=1`.
+    AutoEnable {
+        /// Human-readable trigger for startup logs.
+        reason: &'static str,
+    },
+    /// FG is enabled without a submission line, but the user explicitly opted
+    /// out via `VICTORY_FG_AUTO_ASYNC=0`.
+    OptedOut,
+}
+
+/// Pure decision rule for auto-enabling `VICTORY_ASYNC_SUBMIT=1` whenever
+/// Frame Generation is enabled (via F1 `VICTORY_MENU_FRAMEGEN` or env
+/// `VICTORY_FRAMEGEN` / `VICTORY_FSR_FRAMEGEN` / `VICTORY_FRAMEGEN_X`).
+pub fn decide_fg_auto_async(
+    thin: Option<&str>,
+    async_submit: Option<&str>,
+    auto_async: Option<&str>,
+    framegen: Option<&str>,
+    fsr_framegen: Option<&str>,
+    framegen_x: Option<&str>,
+    menu_framegen: Option<&str>,
+) -> FgAsyncDecision {
+    let thin_on = thin.is_some_and(|v| v.trim() == "1");
+    let async_on = async_submit.is_some_and(|v| v.trim() == "1");
+    if thin_on || async_on {
+        return FgAsyncDecision::Preserve;
+    }
+    let dlss_fg_on = framegen.is_some_and(|v| v.trim() == "1");
+    let fsr_fg_on = fsr_framegen.is_some_and(|v| matches!(v.trim(), "1" | "4"));
+    let menu_fg_on = menu_framegen
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    let fg_x_on = framegen_x
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .is_some_and(|n| n > 0);
+    let reason = if dlss_fg_on && fsr_fg_on {
+        "VICTORY_FRAMEGEN=1 + VICTORY_FSR_FRAMEGEN=1"
+    } else if dlss_fg_on {
+        "VICTORY_FRAMEGEN=1"
+    } else if fsr_fg_on {
+        "VICTORY_FSR_FRAMEGEN"
+    } else if menu_fg_on {
+        "VICTORY_MENU_FRAMEGEN"
+    } else if fg_x_on {
+        "VICTORY_FRAMEGEN_X"
+    } else {
+        return FgAsyncDecision::Preserve;
+    };
+    if auto_async.is_some_and(|v| v.trim() == "0") {
+        FgAsyncDecision::OptedOut
+    } else {
+        FgAsyncDecision::AutoEnable { reason }
+    }
+}
+
+/// Evaluates [`decide_fg_auto_async`] against the current process environment.
+pub fn auto_async_submit_decision() -> FgAsyncDecision {
+    let var = |name: &str| std::env::var(name).ok();
+    decide_fg_auto_async(
+        var("VICTORY_THIN").as_deref(),
+        var("VICTORY_ASYNC_SUBMIT").as_deref(),
+        var("VICTORY_FG_AUTO_ASYNC").as_deref(),
+        var("VICTORY_FRAMEGEN").as_deref(),
+        var("VICTORY_FSR_FRAMEGEN").as_deref(),
+        var("VICTORY_FRAMEGEN_X").as_deref(),
+        var("VICTORY_MENU_FRAMEGEN").as_deref(),
+    )
+}
+
+/// Applies the Frame Generation -> `VICTORY_ASYNC_SUBMIT=1` auto-enable rule
+/// during single-threaded startup (before Streamline / host GPU init).
+/// Returns `true` if `VICTORY_ASYNC_SUBMIT=1` was auto-enabled.
+pub fn ensure_fg_async_submit_env() -> bool {
+    match auto_async_submit_decision() {
+        FgAsyncDecision::AutoEnable { reason } => {
+            // SAFETY: single-threaded startup before GPU/worker threads spawn.
+            unsafe {
+                std::env::set_var("VICTORY_ASYNC_SUBMIT", "1");
+                std::env::set_var("VICTORY_ASYNC_SUBMIT_AUTO", "1");
+            }
+            tracing::info!(
+                trigger = reason,
+                "Frame Generation enabled with VICTORY_THIN=0: auto-enabling VICTORY_ASYNC_SUBMIT=1 (submission line required for DLSS FG / FSR 3 FG; set VICTORY_FG_AUTO_ASYNC=0 to opt out)"
+            );
+            true
+        }
+        FgAsyncDecision::OptedOut => {
+            tracing::info!(
+                "Frame Generation enabled without submission line, but VICTORY_FG_AUTO_ASYNC=0 opted out of auto-enabling VICTORY_ASYNC_SUBMIT=1"
+            );
+            false
+        }
+        FgAsyncDecision::Preserve => false,
+    }
+}
+
 /// Whether the switches turn the line of submissions on (frame generation
 /// presents from its thread, in order with the submissions).
 fn line_asked() -> bool {
     let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
-    on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
+    on("VICTORY_THIN")
+        || on("VICTORY_ASYNC_SUBMIT")
+        || matches!(auto_async_submit_decision(), FgAsyncDecision::AutoEnable { .. })
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
@@ -962,9 +1280,15 @@ pub fn rtx_model(name: &str) -> Option<u32> {
     if model.len() == 4 { model.parse().ok() } else { None }
 }
 
-/// The card the host device is made on (`hardware_adapter`; else the first
-/// adapter, where a device made with no adapter named is), and its name.
+/// The card the host device is made on (`preferred_host_adapter` /
+/// `hardware_adapter`; else the first adapter, where a device made with no
+/// adapter named is), and its name.
 fn game_adapter() -> Option<(IDXGIAdapter1, String)> {
+    if crate::dxgi::amd_safe_enabled()
+        && let Some(cand) = crate::dxgi::preferred_host_adapter()
+    {
+        return Some((cand.adapter, cand.name));
+    }
     if let Some((adapter, name, _)) = victory_shader::emit::host::hardware_adapter() {
         return Some((adapter, name));
     }
@@ -978,11 +1302,18 @@ fn game_adapter() -> Option<(IDXGIAdapter1, String)> {
     }
 }
 
-/// [`game_adapter`]'s name and LUID.
-fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+/// [`game_adapter`]'s name, LUID, and PCI `VendorId`.
+fn default_adapter_info() -> Option<(String, windows::Win32::Foundation::LUID, u32)> {
     let (adapter, name) = game_adapter()?;
     // SAFETY: a plain DXGI query.
-    unsafe { adapter.GetDesc1() }.ok().map(|d| (name, d.AdapterLuid))
+    unsafe { adapter.GetDesc1() }
+        .ok()
+        .map(|d| (name, d.AdapterLuid, d.VendorId))
+}
+
+/// [`game_adapter`]'s name and LUID.
+fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
+    default_adapter_info().map(|(name, luid, _)| (name, luid))
 }
 
 /// The translated shaders' shader model (6.6, `ResourceDescriptorHeap[]`).
@@ -1017,18 +1348,23 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
     // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
-    let (adapter, _) = game_adapter()?;
+    let (_adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
-        // As the title's device (`host::create`): on the first adapter where
-        // the card takes none.
-        if let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter() {
+        if crate::dxgi::amd_safe_enabled()
+            && let Some(cand) = crate::dxgi::preferred_host_adapter()
+        {
+            let _ = D3D12CreateDevice(&cand.adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
+        }
+        if device.is_none()
+            && let Some((adapter, ..)) = victory_shader::emit::host::hardware_adapter()
+        {
             let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device);
         }
         if device.is_none() {
-            let adapter = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
+            let fallback = CreateDXGIFactory1::<IDXGIFactory1>().ok()?.EnumAdapters1(0).ok()?;
+            D3D12CreateDevice(&fallback, D3D_FEATURE_LEVEL_11_0, &mut device).ok()?;
         }
         device?
     };
@@ -1200,6 +1536,13 @@ pub fn enable_host_fsr4(dir: &Path) -> bool {
     fsr::ml_requested() && fsr::init(dir)
 }
 
+/// Prepares AMD FSR 3 / FSR 4 frame generation on the host FidelityFX swap chain
+/// when a host-side upscaler (`VICTORY_PC_FSR=1`) feeds upscale depth and motion vectors
+/// without NVIDIA DLSS.
+pub fn enable_host_fsr_framegen(dir: &Path) -> bool {
+    fsr::asked_from_env() && fsr::init(dir)
+}
+
 pub fn serving() -> bool {
     PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
 }
@@ -1232,6 +1575,14 @@ pub fn upscaling() -> bool {
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let plan = PLAN.get()?;
     let sl = SL.get()?;
+    if let Some(why) = crate::dxgi::should_bypass_dlss_for_vendor(
+        crate::dxgi::device_vendor_id(device),
+        crate::dxgi::amd_safe_enabled(),
+    ) {
+        tracing::info!("Streamline: device_made skipped ({why}); leaving direct queue native");
+        return None;
+    }
+    let _window = crate::title_window::hold();
     // SAFETY: the native device.
     let code = unsafe { (sl.set_d3d_device)(device.as_raw()) };
     if code != 0 {
@@ -1272,13 +1623,28 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     let mut queue = None;
     if plan.reflex {
         functions.reflex_set_options = f!(abi::FEATURE_REFLEX, c"slReflexSetOptions", abi::SlReflexSetOptions);
+        functions.reflex_get_state = f!(abi::FEATURE_REFLEX, c"slReflexGetState", abi::SlReflexGetState);
+        if reflex_sleep_enabled() || victory_core::larp_bus::reflex_token_on() {
+            functions.reflex_sleep = f!(abi::FEATURE_REFLEX, c"slReflexSleep", SlReflexSleep);
+            functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        }
         log_version(sl, abi::FEATURE_REFLEX, "Reflex");
     }
     REFLEX_READY.store(functions.reflex_set_options.is_some(), Release);
+    if victory_core::larp_bus::reflex_token_on() && functions.reflex_set_options.is_some() {
+        victory_core::larp_bus::register_reflex_callbacks(
+            larp_on_sim_start,
+            larp_on_sim_end,
+            larp_on_post_token,
+        );
+        tracing::info!("Streamline: registered VICTORY_LARP_REFLEX_TOKEN simulation/frame-token callbacks");
+    }
     if plan.framegen {
         functions.dlssg_set_options = f!(abi::FEATURE_DLSS_G, c"slDLSSGSetOptions", abi::SlDlssgSetOptions);
         functions.dlssg_get_state = f!(abi::FEATURE_DLSS_G, c"slDLSSGGetState", abi::SlDlssgGetState);
-        functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        if functions.pcl_set_marker.is_none() {
+            functions.pcl_set_marker = f!(abi::FEATURE_PCL, c"slPCLSetMarker", abi::SlPclSetMarker);
+        }
         log_version(sl, abi::FEATURE_DLSS_G, "DLSS Frame Generation");
         let have = functions.dlssg_set_options.is_some()
             && functions.dlssg_get_state.is_some()
@@ -1292,13 +1658,28 @@ pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
             tracing::warn!("DLSS Frame Generation stays off: the device hand-over to Streamline did not complete");
         }
     }
-    let initial_reflex = desired_reflex_mode(plan.framegen && framegen_times() != 0);
+    let initial_reflex = desired_reflex_mode((plan.framegen || fsr::noting()) && framegen_times() != 0);
+    let initial_markers = larp_reflex_token_active();
     if initial_reflex != abi::REFLEX_OFF && functions.reflex_set_options.is_some() {
-        set_reflex_mode(&functions, initial_reflex);
-        calls().reflex_mode = initial_reflex;
+        set_reflex_mode(&functions, initial_reflex, initial_markers);
+        let mut c = calls();
+        c.reflex_mode = initial_reflex;
+        c.reflex_markers = initial_markers;
     }
     let _ = FUNCTIONS.set(functions);
     queue
+}
+
+fn reflex_sleep_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| v.trim() == "1")
+}
+
+/// `VICTORY_REFLEX_SLEEP=1` (`0` / unset by default): resolves `slReflexSleep`,
+/// invokes it before simulation/frame pacing when `VICTORY_REFLEX` is `on` or `boost`,
+/// and bypasses internal `pace` `present-hold` so they never double-sleep.
+fn reflex_sleep_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| reflex_sleep_from(std::env::var("VICTORY_REFLEX_SLEEP").ok().as_deref()))
 }
 
 fn parse_reflex_mode(name: &str) -> u32 {
@@ -1317,11 +1698,44 @@ fn reflex_mode_name(mode: u32) -> &'static str {
     }
 }
 
-fn desired_reflex_mode(framegen_active: bool) -> u32 {
-    let asked = match REFLEX_ASKED.load(Relaxed) {
+const fn reflex_mode_is_on(mode: u32) -> bool {
+    matches!(mode, abi::REFLEX_LOW_LATENCY | abi::REFLEX_LOW_LATENCY_WITH_BOOST)
+}
+
+fn larp_reflex_ab() -> Option<bool> {
+    #[cfg(any(feature = "diagnostics", feature = "ab"))]
+    {
+        crate::ab::pick("VICTORY_LARP_REFLEX_ON")
+    }
+    #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+    {
+        None
+    }
+}
+
+fn larp_reflex_token_active() -> bool {
+    match larp_reflex_ab() {
+        Some(on) => on && victory_core::larp_bus::reflex_token_on(),
+        None => victory_core::larp_bus::reflex_token_on(),
+    }
+}
+
+fn asked_reflex_mode() -> u32 {
+    if let Some(on) = larp_reflex_ab() {
+        return if on {
+            abi::REFLEX_LOW_LATENCY
+        } else {
+            abi::REFLEX_LOW_LATENCY_WITH_BOOST
+        };
+    }
+    match REFLEX_ASKED.load(Relaxed) {
         REFLEX_UNSET => std::env::var("VICTORY_REFLEX").ok().map_or(abi::REFLEX_OFF, |v| parse_reflex_mode(&v)),
         mode => mode,
-    };
+    }
+}
+
+fn desired_reflex_mode(framegen_active: bool) -> u32 {
+    let asked = asked_reflex_mode();
     if framegen_active && asked == abi::REFLEX_OFF {
         abi::REFLEX_LOW_LATENCY
     } else {
@@ -1329,20 +1743,205 @@ fn desired_reflex_mode(framegen_active: bool) -> u32 {
     }
 }
 
+const fn reflex_sleep_should_run(
+    sleep_switch: bool,
+    reflex_ready: bool,
+    has_sleep_and_pcl: bool,
+    asked_mode: u32,
+    sent_mode: u32,
+) -> bool {
+    sleep_switch
+        && reflex_ready
+        && has_sleep_and_pcl
+        && reflex_mode_is_on(asked_mode)
+        && reflex_mode_is_on(sent_mode)
+}
+
+/// Whether `slReflexSleep` pacing runs now (`VICTORY_REFLEX_SLEEP=1`, user asked
+/// `VICTORY_REFLEX` or F1 `on`/`boost`, and Streamline accepted `on`/`boost`).
+/// Frame generation alone turns driver low-latency mode on without invoking
+/// `slReflexSleep` unless Reflex itself was requested.
+pub(crate) fn reflex_sleep_active() -> bool {
+    reflex_sleep_should_run(
+        reflex_sleep_enabled() || larp_reflex_token_active(),
+        REFLEX_READY.load(Acquire),
+        FUNCTIONS
+            .get()
+            .is_some_and(|f| f.reflex_sleep.is_some() && f.pcl_set_marker.is_some()),
+        asked_reflex_mode(),
+        REFLEX_SENT.load(Acquire),
+    )
+}
+
+/// Group 15 (`VICTORY_LARP_REFLEX_TOKEN`): tracks simulation frame IDs across
+/// `frame_game_state_ingame_tick_q` (`0x00812620`) and `frame_post_frame_token` (`0x024844d0`).
+static LARP_SIM_FRAME_SEQ: AtomicU32 = AtomicU32::new(0);
+static LARP_SIM_ACTIVE_ID: AtomicU32 = AtomicU32::new(0);
+static LARP_POSTED_TOKENS: Mutex<std::collections::VecDeque<u32>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn larp_on_sim_start() {
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let token_live = larp_reflex_token_active();
+    let want_reflex = desired_reflex_mode(fsr::shown_per_frame().is_some());
+    {
+        let mut calls = calls();
+        if want_reflex != calls.reflex_mode || token_live != calls.reflex_markers {
+            set_reflex_mode(functions, want_reflex, token_live);
+            calls.reflex_mode = want_reflex;
+            calls.reflex_markers = token_live;
+        }
+    }
+    if !token_live {
+        if LARP_SIM_ACTIVE_ID.swap(0, AcqRel) != 0 {
+            if let Ok(mut q) = LARP_POSTED_TOKENS.lock() {
+                q.clear();
+            }
+        }
+        return;
+    }
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let next_id = LARP_SIM_FRAME_SEQ.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+    LARP_SIM_ACTIVE_ID.store(next_id, Release);
+    let Some(token) = frame_token(sl, next_id) else { return };
+    if reflex_sleep_active() {
+        call_reflex_sleep(functions, token);
+    }
+    let began = std::time::Instant::now();
+    // SAFETY: valid Streamline frame token for `next_id`.
+    unsafe { marker(abi::SIMULATION_START, token) };
+    spent(T_MARKERS, began);
+}
+
+fn larp_on_sim_end() {
+    if !larp_reflex_token_active() {
+        return;
+    }
+    let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
+    let id = LARP_SIM_ACTIVE_ID.load(Acquire);
+    if id == 0 {
+        return;
+    }
+    let Some(token) = frame_token(sl, id) else { return };
+    let began = std::time::Instant::now();
+    // SAFETY: valid Streamline frame token for `id`.
+    unsafe { marker(abi::SIMULATION_END, token) };
+    spent(T_MARKERS, began);
+}
+
+fn larp_on_post_token(_arg: u64) {
+    if !larp_reflex_token_active() {
+        return;
+    }
+    let id = LARP_SIM_ACTIVE_ID.load(Acquire);
+    if id == 0 {
+        return;
+    }
+    let mut q = LARP_POSTED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    while q.len() >= 8 {
+        q.pop_front();
+    }
+    q.push_back(id);
+}
+
+fn larp_take_present_frame_id(fallback: u32) -> (u32, bool) {
+    if !larp_reflex_token_active() || LARP_SIM_ACTIVE_ID.load(Acquire) == 0 {
+        return (fallback, false);
+    }
+    let mut q = LARP_POSTED_TOKENS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(id) = q.pop_front() {
+        return (id, true);
+    }
+    let latest = LARP_SIM_ACTIVE_ID.load(Acquire);
+    (if latest != 0 { latest } else { fallback }, true)
+}
+
+fn call_reflex_sleep(functions: &Functions, token: *const abi::FrameToken) {
+    let Some(sleep) = functions.reflex_sleep else { return };
+    let began = std::time::Instant::now();
+    // SAFETY: `slReflexSleep` is thread-safe per sl_reflex.h for a live frame token.
+    let _ = unsafe { sleep(token) };
+    REFLEX_SLEEP_COUNT.fetch_add(1, Relaxed);
+    REFLEX_SLEEP_US.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+}
+
 /// Applies the requested Reflex mode (`OFF` / `LOW_LATENCY` / `LOW_LATENCY_WITH_BOOST`).
-fn set_reflex_mode(functions: &Functions, mode: u32) {
+fn set_reflex_mode(functions: &Functions, mode: u32, use_markers: bool) {
     let Some(reflex) = functions.reflex_set_options else { return };
     let options = abi::ReflexOptions {
         base: abi::BaseStructure::new(abi::REFLEX_OPTIONS, 1),
         mode,
         frame_limit_us: 0,
-        use_markers_to_optimize: false,
+        use_markers_to_optimize: use_markers,
         virtual_key: 0,
         id_thread: 0,
     };
     // SAFETY: filled options.
     let code = unsafe { reflex(&options) };
-    tracing::info!(mode = reflex_mode_name(mode), code, result = abi::result_name(code), "Streamline: Reflex low latency");
+    if code == abi::RESULT_OK {
+        REFLEX_SENT.store(mode, Release);
+    }
+    tracing::info!(mode = reflex_mode_name(mode), markers = use_markers, code, result = abi::result_name(code), "Streamline: Reflex low latency");
+}
+
+/// Queries `slReflexGetState` into a heap-allocated reusable buffer and logs driver PCL/Reflex
+/// frame-report latency metrics (when PCL markers populate new frames, or once at startup).
+fn log_reflex_state(mode: &str) {
+    let Some(get_state) = FUNCTIONS.get().and_then(|f| f.reflex_get_state) else { return };
+    struct Tracker {
+        state: Box<abi::ReflexState>,
+        last_frame_id: u64,
+        logged_availability: bool,
+    }
+    // SAFETY: `state.base.next` is always null; `Tracker` owns its heap allocation exclusively behind `Mutex`.
+    unsafe impl Send for Tracker {}
+    static STATE: Mutex<Option<Tracker>> = Mutex::new(None);
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let tracker = guard.get_or_insert_with(|| Tracker {
+        state: Box::new(abi::ReflexState::default()),
+        last_frame_id: 0,
+        logged_availability: false,
+    });
+    tracker.state.base = abi::BaseStructure::new(abi::REFLEX_STATE, 1);
+    // SAFETY: heap-allocated `abi::ReflexState` matching `sl.reflex.dll`'s 0x2630-byte layout.
+    let code = unsafe { get_state(&mut *tracker.state) };
+    if code != abi::RESULT_OK {
+        return;
+    }
+    let mut max_id = tracker.last_frame_id;
+    let mut samples = 0u32;
+    let mut sim_to_gpu_us = 0u64;
+    let mut os_q_us = 0u64;
+    let mut gpu_active_us = 0u64;
+    for r in &tracker.state.frame_report {
+        if r.frame_id > tracker.last_frame_id
+            && r.sim_start_time > 0
+            && r.gpu_render_end_time > r.sim_start_time
+        {
+            let span = r.gpu_render_end_time - r.sim_start_time;
+            if span <= 5_000_000 {
+                samples += 1;
+                sim_to_gpu_us += span;
+                os_q_us += r.os_render_queue_end_time.saturating_sub(r.os_render_queue_start_time);
+                gpu_active_us += u64::from(r.gpu_active_render_time_us);
+                max_id = max_id.max(r.frame_id);
+            }
+        }
+    }
+    tracker.last_frame_id = max_id;
+    if samples > 0 || !tracker.logged_availability {
+        tracker.logged_availability = true;
+        let denom = f64::from(samples.max(1)) * 1000.0;
+        tracing::info!(
+            "NVIDIA Reflex state ({mode}): low_latency={} report={} samples={samples} sim_to_gpu_end_ms={:.2} os_render_q_ms={:.2} gpu_active_ms={:.2}",
+            tracker.state.low_latency_available,
+            tracker.state.latency_report_available,
+            (sim_to_gpu_us as f64) / denom,
+            (os_q_us as f64) / denom,
+            (gpu_active_us as f64) / denom,
+        );
+    }
 }
 
 fn active_preset(plan: &Plan) -> u32 {
@@ -1541,6 +2140,17 @@ pub fn upscale(up: &Upscale) -> Taken {
         Box::new(move |host| {
             if framegen {
                 note(host, &up, id);
+                if !dlss {
+                    observe_upscale_jitter(UpscaleJitterSample {
+                        backend: "title-fsr",
+                        jitter: up.camera.jitter,
+                        mvec_scale: up.camera.mvec_scale([1.0, 1.0]),
+                        reactive: !up.resources[REACTIVE].0.is_null(),
+                        auto_exposure: up.resources[EXPOSURE].0.is_null()
+                            || (up.camera.flags & plan::FFX_AUTO_EXPOSURE != 0),
+                        display_motion_vectors: up.camera.display_motion_vectors(),
+                    });
+                }
             }
             dlss && evaluate(host, &up, id)
         }),
@@ -1584,7 +2194,16 @@ pub fn record_host_upscale(
             if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
                 return false;
             }
-            let Some(wanted) = plan::host_state(state) else { return false };
+            let Some(raw_wanted) = plan::host_state(state) else { return false };
+            let wanted = if host.is_compute() {
+                let mapped = crate::host::two_queues::compute_state(raw_wanted);
+                if raw_wanted != 0 && mapped == 0 {
+                    return false;
+                }
+                mapped
+            } else {
+                raw_wanted
+            };
             let Some((texture, actual)) = crate::external::host_texture(host, resource, wanted) else {
                 return false;
             };
@@ -1595,6 +2214,15 @@ pub fn record_host_upscale(
         }
         if record(&host.list, textures) {
             crate::external::output_written(up.resources[OUTPUT].0);
+            observe_upscale_jitter(UpscaleJitterSample {
+                backend: "fsr",
+                jitter: up.camera.jitter,
+                mvec_scale: up.camera.mvec_scale([1.0, 1.0]),
+                reactive: !up.resources[REACTIVE].0.is_null(),
+                auto_exposure: up.resources[EXPOSURE].0.is_null()
+                    || (up.camera.flags & plan::FFX_AUTO_EXPOSURE != 0),
+                display_motion_vectors: up.camera.display_motion_vectors(),
+            });
             if fsr::noting() {
                 note(host, &up, id);
             }
@@ -1979,7 +2607,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         if i != OUTPUT && crate::external::prepare_input(host, resource).is_none() {
             return fail("an input could not be prepared");
         }
-        let wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+        let raw_wanted = if i == OUTPUT { plan::output_state(state) } else { plan::input_state(state) };
+        let wanted = if host.is_compute() {
+            let mapped = crate::host::two_queues::compute_state(raw_wanted);
+            if raw_wanted != 0 && mapped == 0 {
+                return fail("a texture needs a graphics-only state on a compute command list");
+            }
+            mapped
+        } else {
+            raw_wanted
+        };
         let Some((texture, legal)) = crate::external::host_texture(host, resource, wanted) else {
             return fail("a texture has no host copy");
         };
@@ -1988,7 +2625,33 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+    // S9 Enhanced Barriers + Streamline DLSS SR interop:
+    // Streamline (`sl.dlss`) may record internal legacy `ResourceBarrier`
+    // transitions on tagged inputs/output. Per D3D12 Enhanced Barriers spec,
+    // `COMMON` is the sole legal bridge between enhanced and legacy barrier
+    // domains: bracket enhanced textures into `LAYOUT_COMMON`, pass
+    // `D3D12_RESOURCE_STATE_COMMON` (`0`), and restore right after evaluate.
+    let mut enh_post = Vec::new();
+    if crate::barriers::on() {
+        let mut enh_pre = Vec::new();
+        for slot in &mut textures {
+            if let Some((tex, state)) = slot.as_mut()
+                && let Some(copy) = crate::resource::enhanced_copy_of(tex)
+            {
+                let layouts = host.layouts_now(&copy);
+                let (there, back) = crate::barriers::bracket_common_layouts(tex, &layouts);
+                enh_pre.extend(there);
+                enh_post.extend(back);
+                *state = 0; // D3D12_RESOURCE_STATE_COMMON
+            }
+        }
+        crate::barriers::record_textures(&host.list, &enh_pre);
+    }
+    let recorded = record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id);
+    if !enh_post.is_empty() {
+        crate::barriers::record_textures(&host.list, &enh_post);
+    }
+    let recorded = match recorded {
         Ok(recorded) => recorded,
         Err(why) => return fail(&why),
     };
@@ -2005,6 +2668,14 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             );
         }
     }
+    observe_upscale_jitter(UpscaleJitterSample {
+        backend: "dlss",
+        jitter: recorded.jitter,
+        mvec_scale: recorded.mvec_scale,
+        reactive: textures[REACTIVE].is_some(),
+        auto_exposure: textures[EXPOSURE].is_none(),
+        display_motion_vectors: camera.display_motion_vectors(),
+    });
     if all == 1 || recorded.changed {
         tracing::info!(
             render = ?camera.render,
@@ -2206,8 +2877,25 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
     *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, asked_preset, std::time::Instant::now()));
+    if output[0] > 0 {
+        crate::descriptor::host::mip_bias::set_render_ratio(Some(
+            camera.render[0] as f32 / output[0] as f32,
+        ));
+    }
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
-    let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
+    let in_order = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_DLSS_PLANES_ORDER").is_some_and(|v| v == "1"))
+    };
+    let mut cam_for_sl = camera.for_upscaling(in_order);
+    // Match larp-main (`dlssfg.rs`): treat zero motion-vector scale from the title as 1.0
+    // so Streamline never receives degenerate zero `mvec_scale`.
+    for s in &mut cam_for_sl.motion_scale {
+        if *s == 0.0 {
+            *s = 1.0;
+        }
+    }
+    let mut constants = cam_for_sl.constants(plan.asked.jitter, plan.asked.mvec);
     if DLSS_RESET_ONCE.swap(false, AcqRel) {
         constants.reset = abi::TRUE;
     }
@@ -2385,13 +3073,38 @@ pub(crate) fn before_target_draw(
     let id = HUD_NEXT_ID.fetch_add(1, Relaxed) + 1;
     let Some(copy) = hudless_texture(texture, id) else { return };
     // The target as a copy's source: the composite's own preparation makes
-    // it a render target again.
+    // it a render target again (or under S9 Enhanced Barriers, bracketed via
+    // `barriers::around` from its current layout and back).
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::ensure_state(list, target, COPY_SOURCE);
-    // SAFETY: an open list; the source is in the copy source state in it,
-    // ours stays a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    if let Some(copy_ht) = crate::resource::enhanced_copy_of(texture) {
+        let layout = list
+            .layout_now(&copy_ht)
+            .unwrap_or(crate::barriers::LAYOUT_RENDER_TARGET);
+        let needs_bracket = !crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE);
+        let pair = needs_bracket.then(|| {
+            crate::barriers::around(
+                texture,
+                crate::barriers::WHOLE,
+                layout,
+                crate::barriers::ACCESS_COPY_SOURCE,
+            )
+        });
+        if let Some([to, _]) = pair {
+            crate::barriers::record_textures(&list.list, &[to]);
+        }
+        // SAFETY: an open list; source is in a COPY_SOURCE-compatible layout,
+        // `copy` stays a legacy COPY_DEST; same size, one level, compatible format.
+        unsafe { list.list.CopyResource(&copy, texture) };
+        if let Some([_, back]) = pair {
+            crate::barriers::record_textures(&list.list, &[back]);
+        }
+    } else {
+        crate::list::ensure_state(list, target, COPY_SOURCE);
+        // SAFETY: an open list; the source is in the copy source state in it,
+        // ours stays a copy's destination; same size, one level, formats of one
+        // family.
+        unsafe { list.list.CopyResource(&copy, texture) };
+    }
     list.keep(&copy);
     list.keep(texture);
     let mut pending = lock(&HUD_PENDING);
@@ -2490,6 +3203,153 @@ pub(crate) struct Planes<'a> {
     pub size: [u32; 2],
 }
 
+/// Layer-owned legacy staging copies for S9 Enhanced Barriers + Frame Generation
+/// (DLSS-G / FSR3): avoids handing enhanced title textures to external `Present`
+/// callbacks that may emit legacy `ResourceBarrier` calls.
+/// Slots: `0 = depth`, `1 = motion`, `2 = base`, `3 = overlay`.
+#[derive(Default)]
+struct EnhancedFgCache {
+    slots: [Option<(u64, u32, i32, ID3D12Resource)>; 4],
+    /// Staged for the current present (`(src_raw, legacy_copy)`).
+    staged: [Option<(usize, ID3D12Resource)>; 4],
+}
+
+static ENHANCED_FG_CACHE: Mutex<EnhancedFgCache> = Mutex::new(EnhancedFgCache {
+    slots: [None, None, None, None],
+    staged: [None, None, None, None],
+});
+
+/// Copies an enhanced-barrier title texture `src` into a cached layer-owned
+/// legacy texture in `D3D12_RESOURCE_STATE_COPY_DEST`, bracketing `src` with
+/// `barriers::bracket(src, ACCESS_COPY_SOURCE)`.
+pub(super) fn stage_enhanced_texture(
+    slot: usize,
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    src: &crate::resource::HostTexture,
+) -> Option<ID3D12Resource> {
+    if slot >= 4 {
+        return None;
+    }
+    // SAFETY: live resource.
+    let desc = unsafe { src.texture.GetDesc() };
+    let key = (desc.Width, desc.Height, desc.Format.0);
+    let dst = {
+        let mut cache = lock(&ENHANCED_FG_CACHE);
+        if let Some((w, h, f, ref tex)) = cache.slots[slot]
+            && (w, h, f) == key
+        {
+            tex.clone()
+        } else {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let copy_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Alignment: 0,
+                Width: desc.Width,
+                Height: desc.Height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: desc.Format,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: D3D12_RESOURCE_FLAG_NONE,
+            };
+            let mut created: Option<ID3D12Resource> = None;
+            // SAFETY: valid heap & desc, legacy COPY_DEST initial state.
+            let ok = unsafe {
+                device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &copy_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut created,
+                )
+            };
+            if let Err(e) = ok {
+                once!(warn, error = %e, slot, "S9 Enhanced Barriers: could not create legacy FG staging texture");
+                return None;
+            }
+            let tex = created?;
+            cache.slots[slot] = Some((key.0, key.1, key.2, tex.clone()));
+            tex
+        }
+    };
+    let (there, back) = crate::barriers::bracket(src, crate::barriers::ACCESS_COPY_SOURCE);
+    crate::barriers::record_textures(list, &there);
+    // SAFETY: open list, live matching textures (`src` bracketed to COPY_SOURCE, `dst` in COPY_DEST).
+    unsafe { list.CopyResource(&dst, &src.texture) };
+    crate::barriers::record_textures(list, &back);
+    lock(&ENHANCED_FG_CACHE).staged[slot] = Some((src.texture.as_raw() as usize, dst.clone()));
+    Some(dst)
+}
+
+/// Called from `Host::present_placed_from` (while the present command list is
+/// still open) when `barriers::on()` is active: stages any enhanced-barrier
+/// depth, motion, base, or overlay textures into layer-owned legacy copies
+/// before `present_begins` hands them to Streamline DLSS-G `slSetTagForFrame`.
+pub(crate) fn stage_enhanced_fg_inputs(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    base: &ID3D12Resource,
+    overlay: Option<&ID3D12Resource>,
+) {
+    if !crate::barriers::on()
+        || framegen_wanted() == 0
+        || !(FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire))
+    {
+        return;
+    }
+    {
+        let mut cache = lock(&ENHANCED_FG_CACHE);
+        cache.staged = [None, None, None, None];
+    }
+    let dm = {
+        let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+        latest.as_ref().and_then(|n| {
+            let d = match &n.depth {
+                Source::Host(h) if h.rest().is_none() => Some(h.clone()),
+                _ => None,
+            };
+            let m = match &n.motion {
+                Source::Host(h) if h.rest().is_none() => Some(h.clone()),
+                _ => None,
+            };
+            Some((d, m))
+        })
+    };
+    if let Some((depth, motion)) = dm {
+        if let Some(d) = depth {
+            let _ = stage_enhanced_texture(0, device, list, &d);
+        }
+        if let Some(m) = motion {
+            let _ = stage_enhanced_texture(1, device, list, &m);
+        }
+    }
+    if let Some(over) = overlay {
+        if let Some(bcopy) = crate::resource::enhanced_copy_of(base) {
+            let _ = stage_enhanced_texture(2, device, list, &bcopy);
+        }
+        if let Some(ocopy) = crate::resource::enhanced_copy_of(over) {
+            let _ = stage_enhanced_texture(3, device, list, &ocopy);
+        }
+    }
+}
+
+fn take_staged_enhanced(slot: usize, expected_raw: usize) -> Option<ID3D12Resource> {
+    if !crate::barriers::on() {
+        return None;
+    }
+    let cache = lock(&ENHANCED_FG_CACHE);
+    cache.staged[slot]
+        .as_ref()
+        .filter(|(raw, _)| *raw == expected_raw)
+        .map(|(_, tex)| tex.clone())
+}
+
 /// What [`present_begins`] began, for [`present_ends`].
 pub(crate) struct Presenting {
     token: *mut abi::FrameToken,
@@ -2501,36 +3361,46 @@ pub(crate) struct Presenting {
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    let fg_ready = FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire);
+    let reflex_pacing =
+        (reflex_sleep_enabled() || larp_reflex_token_active()) && REFLEX_READY.load(Acquire);
+    if !fg_ready && !reflex_pacing {
         return None;
     }
     // The tagged textures' states are those the submissions before this
     // present left: only the line of submissions orders the two.
-    if !crate::queue::line_on() && !CHECKING.load(Relaxed) {
+    let line_ok = crate::queue::line_on() || CHECKING.load(Relaxed);
+    if fg_ready && !line_ok {
         HUDLESS_WANTED.store(false, Relaxed);
         once!(warn, "DLSS Frame Generation: the line of submissions did not start; frame generation stays off");
-        return None;
+        if !reflex_pacing {
+            return None;
+        }
     }
-    // Where the interface is no plane of its own (Series X): the copy of
-    // this texture taken in front of the title's interface composite.
-    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let fg_active = fg_ready && line_ok;
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else {
-        once!(warn, "DLSS Frame Generation: present_begins: Streamline or its functions not set");
+        once!(warn, "Streamline: present_begins: Streamline or its functions not set");
         return None;
     };
-    let (Some(set_options), Some(marker)) = (functions.dlssg_set_options, functions.pcl_set_marker) else {
+    let Some(marker) = functions.pcl_set_marker else {
+        once!(warn, "Streamline: present_begins: slPCLSetMarker missing");
+        return None;
+    };
+    if fg_active && functions.dlssg_set_options.is_none() {
         once!(
             warn,
             "DLSS Frame Generation: present_begins: slDLSSGSetOptions {} / slPCLSetMarker {}",
             functions.dlssg_set_options.is_some(),
             functions.pcl_set_marker.is_some()
         );
-        return None;
-    };
+        if !reflex_pacing {
+            return None;
+        }
+    }
     let began = std::time::Instant::now();
-    let frame = frame as u32;
+    let (frame, larp_sim_driven) = larp_take_present_frame_id(frame as u32);
     let Some(token) = frame_token(sl, frame) else {
-        once!(warn, frame, "DLSS Frame Generation: present_begins: no frame token");
+        once!(warn, frame, "Streamline: present_begins: no frame token");
         return None;
     };
     let mark = |m: u32| {
@@ -2539,14 +3409,42 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         unsafe { marker(m, token) };
         spent(T_MARKERS, began);
     };
-    let mut calls = calls();
-    if calls.simulating != Some(frame) {
-        mark(abi::SIMULATION_START);
+    if !larp_sim_driven {
+        let need_sim_start = {
+            let mut calls = calls();
+            let need = calls.simulating != Some(frame);
+            calls.simulating = None;
+            need
+        };
+        if need_sim_start {
+            if reflex_sleep_active() {
+                call_reflex_sleep(functions, token);
+            }
+            mark(abi::SIMULATION_START);
+        }
+        mark(abi::SIMULATION_END);
     }
-    calls.simulating = None;
-    mark(abi::SIMULATION_END);
     mark(abi::RENDER_SUBMIT_START);
     mark(abi::RENDER_SUBMIT_END);
+    if !fg_active || functions.dlssg_set_options.is_none() {
+        let mut calls = calls();
+        let want_reflex = desired_reflex_mode(fsr::shown_per_frame().is_some());
+        let want_markers = larp_reflex_token_active();
+        if want_reflex != calls.reflex_mode || want_markers != calls.reflex_markers {
+            set_reflex_mode(functions, want_reflex, want_markers);
+            calls.reflex_mode = want_reflex;
+            calls.reflex_markers = want_markers;
+        }
+        drop(calls);
+        mark(abi::PRESENT_START);
+        spent(T_BEFORE, began);
+        return Some(Presenting { token, frame });
+    }
+    let set_options = functions.dlssg_set_options?;
+    // Where the interface is no plane of its own (Series X): the copy of
+    // this texture taken in front of the title's interface composite.
+    let hudless = if planes.overlay.is_none() && hudless_wanted() { hudless_for(planes.base.0) } else { None };
+    let mut calls = calls();
     let fresh = {
         let latest = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
         latest
@@ -2567,16 +3465,40 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
         if code != 0 {
             once!(warn, "frame generation: slSetConstants: {} ({code})", abi::result_name(code));
         }
+        let staged_depth = match &depth {
+            Source::Host(h) => take_staged_enhanced(0, h.texture.as_raw() as usize),
+            _ => None,
+        };
+        let staged_motion = match &motion {
+            Source::Host(h) => take_staged_enhanced(1, h.texture.as_raw() as usize),
+            _ => None,
+        };
+        let depth_res = staged_depth
+            .as_ref()
+            .map_or_else(|| depth.tagged(), |t| abi::Resource::texture(t.as_raw(), COPY_DEST));
+        let motion_res = staged_motion
+            .as_ref()
+            .map_or_else(|| motion.tagged(), |t| abi::Resource::texture(t.as_raw(), COPY_DEST));
         let mut resources = vec![
-            (depth.tagged(), abi::BUFFER_DEPTH, camera.render),
-            (motion.tagged(), abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
+            (depth_res, abi::BUFFER_DEPTH, camera.render),
+            (motion_res, abi::BUFFER_MOTION_VECTORS, camera.motion_size()),
         ];
         // Two planes: the scene is the colour without the interface, the
         // interface plane its colour and alpha (premultiplied, as `compose`
         // blends it).
+        let _staged_base;
+        let _staged_over;
         if let Some((over, over_state)) = planes.overlay {
-            resources.push((abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), abi::BUFFER_HUDLESS_COLOR, planes.size));
-            resources.push((abi::Resource::texture(over.as_raw(), over_state), abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
+            _staged_base = take_staged_enhanced(2, planes.base.0.as_raw() as usize);
+            _staged_over = take_staged_enhanced(3, over.as_raw() as usize);
+            let base_res = _staged_base
+                .as_ref()
+                .map_or_else(|| abi::Resource::texture(planes.base.0.as_raw(), planes.base.1), |t| abi::Resource::texture(t.as_raw(), COPY_DEST));
+            let over_res = _staged_over
+                .as_ref()
+                .map_or_else(|| abi::Resource::texture(over.as_raw(), over_state), |t| abi::Resource::texture(t.as_raw(), COPY_DEST));
+            resources.push((base_res, abi::BUFFER_HUDLESS_COLOR, planes.size));
+            resources.push((over_res, abi::BUFFER_UI_COLOR_AND_ALPHA, planes.size));
         } else if let Some(copy) = &hudless {
             // One plane with the interface drawn into it: the copy taken in
             // front of the interface composite (ours, always a copy's
@@ -2644,9 +3566,11 @@ pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Opt
     }
     let wanted = framegen_wanted();
     let want_reflex = desired_reflex_mode(wanted != 0);
-    if want_reflex != calls.reflex_mode {
-        set_reflex_mode(functions, want_reflex);
+    let want_markers = larp_reflex_token_active();
+    if want_reflex != calls.reflex_mode || want_markers != calls.reflex_markers {
+        set_reflex_mode(functions, want_reflex, want_markers);
         calls.reflex_mode = want_reflex;
+        calls.reflex_markers = want_markers;
     }
     // After a rearm (below): off for a few presents before it is asked on again, so that
     // Streamline has whole frames with it off. Switched off after one present and on at the next,
@@ -2824,6 +3748,12 @@ fn framegen_wanted() -> u32 {
     }
 }
 
+/// Whether our swap chain is Streamline's proxy (`crate::host::pace` leaves
+/// proxied swap chains unheld).
+pub(crate) fn swap_chain_proxied() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire)
+}
+
 /// Whether frame generation can be switched and changed while the title runs: it was planned
 /// at the start, so our swap chain is Streamline's proxy (the F1 menu asks).
 pub(crate) fn framegen_live() -> bool {
@@ -2906,9 +3836,11 @@ pub(crate) fn set_reflex_live(name: &str) -> &'static str {
         && functions.reflex_set_options.is_some()
     {
         let mut c = calls();
-        if c.reflex_mode != effective {
-            set_reflex_mode(functions, effective);
+        let want_markers = larp_reflex_token_active();
+        if c.reflex_mode != effective || c.reflex_markers != want_markers {
+            set_reflex_mode(functions, effective, want_markers);
             c.reflex_mode = effective;
+            c.reflex_markers = want_markers;
         }
     }
     reflex_mode_name(effective)
@@ -2947,18 +3879,28 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
     let Some(Presenting { token, frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
-    let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
+    let Some(marker) = functions.pcl_set_marker else { return };
     let began = std::time::Instant::now();
     // SAFETY: a marker for this frame's token.
     unsafe { marker(abi::PRESENT_END, token) };
-    let mut calls = calls();
-    if let Some(next) = frame_token(sl, frame.wrapping_add(1)) {
-        // SAFETY: as above, for the next frame.
-        unsafe { marker(abi::SIMULATION_START, next) };
-        calls.simulating = Some(frame.wrapping_add(1));
-    }
     spent(T_MARKERS, began);
-    if calls.framegen_on {
+    if !(larp_reflex_token_active() && LARP_SIM_ACTIVE_ID.load(Acquire) != 0) {
+        let next_frame = frame.wrapping_add(1);
+        if let Some(next) = frame_token(sl, next_frame) {
+            if reflex_sleep_active() {
+                call_reflex_sleep(functions, next);
+            }
+            let sim_began = std::time::Instant::now();
+            // SAFETY: as above, for the next frame.
+            unsafe { marker(abi::SIMULATION_START, next) };
+            spent(T_MARKERS, sim_began);
+            calls().simulating = Some(next_frame);
+        }
+    }
+    let mut calls = calls();
+    if calls.framegen_on
+        && let Some(get_state) = functions.dlssg_get_state
+    {
         let mut state = abi::DlssgState::default();
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         let asked = std::time::Instant::now();
@@ -3161,6 +4103,12 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     let check_fsr_framegen = present && asked.fsr_framegen;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
     asked.framegen = !asked.present_hook && !check_fsr_framegen;
+    let vendor_id = default_adapter_info().map(|a| a.2);
+    if let Some(why) =
+        crate::dxgi::should_bypass_dlss_for_vendor(vendor_id, crate::dxgi::amd_safe_enabled())
+    {
+        return vec![format!("Streamline skipped: {why}")];
+    }
     let outcome = match load_and_init(&asked, false, mfg_loaded()) {
         Ok(outcome) => outcome,
         Err(why) => return vec![format!("Streamline did not load from {}: {why}", asked.dir.display())],
@@ -3508,6 +4456,16 @@ pub(crate) fn line(frames: f64) {
             past_budget(over_budget, frames)
         );
     }
+    if REFLEX_READY.load(Acquire) {
+        let mode = reflex_mode_name(REFLEX_SENT.load(Acquire));
+        if reflex_sleep_enabled() {
+            let sleeps = REFLEX_SLEEP_COUNT.swap(0, Relaxed);
+            let sleep_us = REFLEX_SLEEP_US.swap(0, Relaxed);
+            let sleep_avg = if sleeps > 0 { sleep_us as f64 / 1000.0 / sleeps as f64 } else { 0.0 };
+            tracing::info!("NVIDIA Reflex ({mode}): {sleeps} sleeps ({sleep_avg:.2} ms/sleep)");
+        }
+        log_reflex_state(mode);
+    }
     if plan.framegen {
         tracing::info!(
             "DLSS Frame Generation: {on} presents with it on, {off} off, {shown} frames shown by it (status {:#x}){}",
@@ -3850,10 +4808,12 @@ mod framegen_tests {
         // Multi-frame generation (up to 6X) presents up to 5 synthesized frames per engine
         // frame. In DXGI flip-discard mode, at least 8 swap chain buffers are required so that
         // the GPU and compositor never run out of back buffers while presenting.
-        assert!(
-            crate::host::BUFFERS >= 8,
-            "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
-        );
+        const {
+            assert!(
+                crate::host::BUFFERS >= 8,
+                "swap chain buffer count must be at least 8 to prevent DXGI flip-discard starvation"
+            );
+        }
     }
 
     #[test]
@@ -3936,5 +4896,243 @@ mod framegen_tests {
         assert_eq!(resolve_generated(3, -1, 0), 3, "Query failure preserves asked multiplier");
         assert_eq!(resolve_generated(4, 1, 1), 4, "Non-zero error code preserves asked multiplier");
         assert_eq!(resolve_generated(5, 0, 0), 5, "Zero max from driver falls back to asked multiplier");
+    }
+
+    #[test]
+    fn amd_vendor_bypasses_streamline_dlss_while_nvidia_is_never_bypassed() {
+        use crate::dxgi::{
+            VENDOR_AMD, VENDOR_NVIDIA, amd_safe_active_for_vendor, should_bypass_dlss_for_vendor,
+        };
+
+        // NVIDIA (`0x10DE`) NEVER bypasses Streamline/DLSS, even if `VICTORY_AMD_SAFE=1` is set!
+        for amd_safe in [false, true] {
+            assert_eq!(
+                should_bypass_dlss_for_vendor(Some(VENDOR_NVIDIA), amd_safe),
+                None
+            );
+            assert!(!amd_safe_active_for_vendor(Some(VENDOR_NVIDIA), amd_safe));
+        }
+
+        // AMD (`0x1002`) cleanly bypasses `sl.interposer.dll` / NGX init.
+        let amd_why = should_bypass_dlss_for_vendor(Some(VENDOR_AMD), false).unwrap();
+        assert!(amd_why.contains("0x1002"));
+        assert!(amd_safe_active_for_vendor(Some(VENDOR_AMD), true));
+        assert!(!amd_safe_active_for_vendor(Some(VENDOR_AMD), false));
+    }
+
+    #[test]
+    fn reflex_sleep_defaults_off_and_only_runs_when_explicitly_requested_and_sent() {
+        assert!(!reflex_sleep_from(None));
+        assert!(!reflex_sleep_from(Some("")));
+        assert!(!reflex_sleep_from(Some("0")));
+        assert!(reflex_sleep_from(Some("1")));
+        assert!(reflex_sleep_from(Some(" 1 ")));
+        assert!(!reflex_sleep_enabled());
+
+        // Switch off (=0): never runs even when Reflex is ready, asked, and sent.
+        assert!(!reflex_sleep_should_run(
+            false,
+            true,
+            true,
+            abi::REFLEX_LOW_LATENCY,
+            abi::REFLEX_LOW_LATENCY,
+        ));
+        // FrameGen alone turns driver low-latency on (`sent = LOW_LATENCY`) while `asked = OFF`:
+        // must NOT sleep unless the user asked for Reflex (`on` or `boost`).
+        assert!(!reflex_sleep_should_run(
+            true,
+            true,
+            true,
+            abi::REFLEX_OFF,
+            abi::REFLEX_LOW_LATENCY,
+        ));
+        // Before Streamline accepted `on`/`boost` (`sent = OFF`): must NOT sleep.
+        assert!(!reflex_sleep_should_run(
+            true,
+            true,
+            true,
+            abi::REFLEX_LOW_LATENCY,
+            abi::REFLEX_OFF,
+        ));
+        // Missing `slReflexSleep` or `slPCLSetMarker`: must NOT sleep.
+        assert!(!reflex_sleep_should_run(
+            true,
+            true,
+            false,
+            abi::REFLEX_LOW_LATENCY,
+            abi::REFLEX_LOW_LATENCY,
+        ));
+        // `VICTORY_REFLEX_SLEEP=1` + `VICTORY_REFLEX=on` or `boost` + ready + sent: active!
+        assert!(reflex_sleep_should_run(
+            true,
+            true,
+            true,
+            abi::REFLEX_LOW_LATENCY,
+            abi::REFLEX_LOW_LATENCY,
+        ));
+        assert!(reflex_sleep_should_run(
+            true,
+            true,
+            true,
+            abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+            abi::REFLEX_LOW_LATENCY_WITH_BOOST,
+        ));
+    }
+
+    #[test]
+    fn fg_auto_async_preserves_fg_off_enables_for_fg_on_and_respects_opt_out() {
+        // FG off (unset or all zeroes): preserves ASYNC_SUBMIT=0 / unset without touching THIN=0.
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), None, None, None, None, None, None),
+            FgAsyncDecision::Preserve
+        );
+        assert_eq!(
+            decide_fg_auto_async(
+                Some("0"),
+                Some("0"),
+                None,
+                Some("0"),
+                Some("0"),
+                Some("0"),
+                Some("0"),
+            ),
+            FgAsyncDecision::Preserve
+        );
+
+        // Already on via VICTORY_THIN=1 or VICTORY_ASYNC_SUBMIT=1: preserves without override.
+        assert_eq!(
+            decide_fg_auto_async(Some("1"), Some("0"), None, Some("1"), None, Some("2"), Some("2")),
+            FgAsyncDecision::Preserve
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("1"), None, None, Some("1"), Some("2"), Some("2")),
+            FgAsyncDecision::Preserve
+        );
+
+        // Enabled via F1 VICTORY_MENU_FRAMEGEN=1 or 2 even when VICTORY_THIN=0 and VICTORY_ASYNC_SUBMIT=0.
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), None, Some("0"), Some("0"), Some("0"), Some("1")),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_MENU_FRAMEGEN" }
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), None, None, Some("0"), Some("0"), Some("0"), Some("2")),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_MENU_FRAMEGEN" }
+        );
+
+        // Enabled via env VICTORY_FRAMEGEN=1 / VICTORY_FSR_FRAMEGEN=1|4 / VICTORY_FRAMEGEN_X=1|2.
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), None, Some("1"), None, None, None),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FRAMEGEN=1" }
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), None, None, Some("1"), None, None),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FSR_FRAMEGEN" }
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), None, None, None, Some("4"), None, None),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FSR_FRAMEGEN" }
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), None, Some("1"), Some("1"), Some("2"), Some("2")),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FRAMEGEN=1 + VICTORY_FSR_FRAMEGEN=1" }
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), None, Some("0"), Some("0"), Some("1"), None),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FRAMEGEN_X" }
+        );
+
+        // Explicit opt-out via VICTORY_FG_AUTO_ASYNC=0 keeps ASYNC_SUBMIT off.
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), Some("0"), Some("1"), Some("1"), Some("2"), Some("2")),
+            FgAsyncDecision::OptedOut
+        );
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), None, Some(" 0 "), None, Some("1"), None, Some("2")),
+            FgAsyncDecision::OptedOut
+        );
+        // VICTORY_FG_AUTO_ASYNC=1 still auto-enables.
+        assert_eq!(
+            decide_fg_auto_async(Some("0"), Some("0"), Some("1"), None, Some("1"), None, None),
+            FgAsyncDecision::AutoEnable { reason: "VICTORY_FSR_FRAMEGEN" }
+        );
+    }
+
+    #[test]
+    fn upscale_jitter_tracker_accumulates_minmax_and_rolls_5s_windows() {
+        let mut tracker = UpscaleJitterTracker::new();
+        let t0 = std::time::Instant::now();
+        let interval = std::time::Duration::from_secs(5);
+        let mk = |jitter: [f32; 2], reactive: bool, auto_exposure: bool, display_mv: bool| {
+            UpscaleJitterSample {
+                backend: "dlss",
+                jitter,
+                mvec_scale: [1.0 / 960.0, 1.0 / 540.0],
+                reactive,
+                auto_exposure,
+                display_motion_vectors: display_mv,
+            }
+        };
+
+        // Frame 1 at t=0s: [-0.0, -0.0] counts as zero jitter, normalizes -0.0 -> 0.0, does not flush yet.
+        assert_eq!(tracker.observe_at(mk([-0.0, -0.0], false, true, false), t0, interval), None);
+        // Frame 2 at t=1s: positive/negative Halton jitter.
+        assert_eq!(
+            tracker.observe_at(
+                mk([0.25, -0.375], false, true, false),
+                t0 + std::time::Duration::from_secs(1),
+                interval,
+            ),
+            None
+        );
+        // Frame 3 at t=2s: non-finite jitter is ignored for min/max & non_zero_jitter.
+        assert_eq!(
+            tracker.observe_at(
+                mk([f32::NAN, f32::INFINITY], false, true, false),
+                t0 + std::time::Duration::from_secs(2),
+                interval,
+            ),
+            None
+        );
+        // Frame 4 at t=5s: flushes first 5s window with exact min/max & counts.
+        let s1 = tracker
+            .observe_at(
+                mk([-0.5, 0.4375], false, true, false),
+                t0 + std::time::Duration::from_secs(5),
+                interval,
+            )
+            .expect("5s window must flush");
+        assert_eq!(s1.backend, "dlss");
+        assert_eq!(s1.frames, 4);
+        assert_eq!(s1.non_zero_jitter, 2);
+        assert_eq!(s1.jitter_x, [-0.5, 0.25]);
+        assert_eq!(s1.jitter_y, [-0.375, 0.4375]);
+        assert_eq!(s1.mvec_scale, [1.0 / 960.0, 1.0 / 540.0]);
+        assert!(!s1.reactive);
+        assert!(s1.auto_exposure);
+        assert!(!s1.display_motion_vectors);
+
+        // Next window starts fresh after flush (old extremes must not bleed over).
+        assert_eq!(
+            tracker.observe_at(
+                mk([0.125, 0.0], true, false, true),
+                t0 + std::time::Duration::from_secs(7),
+                interval,
+            ),
+            None
+        );
+        let s2 = tracker
+            .observe_at(
+                mk([0.0, 0.0], true, false, true),
+                t0 + std::time::Duration::from_secs(10),
+                interval,
+            )
+            .expect("second 5s window must flush");
+        assert_eq!(s2.frames, 2);
+        assert_eq!(s2.non_zero_jitter, 1);
+        assert_eq!(s2.jitter_x, [0.0, 0.125]);
+        assert_eq!(s2.jitter_y, [0.0, 0.0]);
+        assert!(s2.reactive);
+        assert!(!s2.auto_exposure);
+        assert!(s2.display_motion_vectors);
     }
 }

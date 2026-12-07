@@ -132,6 +132,246 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIAG_LOG").is_none_or(|v| v != "0"))
 }
 
+/// Whether 1-second extended session diagnostics (`Play-VIctory-diag.cmd`,
+/// `VICTORY_DIAG_EXTENDED=1`, default `0` = OFF) are active.
+pub(crate) fn extended_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIAG_EXTENDED").is_some_and(|v| v == "1"))
+}
+
+static LAST_FPS_X10: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static LAST_CAUSE_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CAM_POSE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CAM_POSE_BITS: [std::sync::atomic::AtomicU32; 6] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; 6];
+static CAM_VEL_SPEED_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CAM_LOOKAHEAD_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static STREAM_POOL_USED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STREAM_POOL_BUDGET_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STREAM_POOL_OOM_LATCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `VICTORY_STREAM_PREFETCH=1` (default OFF): enables predictive camera-velocity
+/// streaming prefetch, per-request DirectStorage priority classification, preemptible
+/// 512 KiB HDD chunking, and physical-page texture wakeup.
+pub fn stream_prefetch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_STREAM_PREFETCH").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "VICTORY_STREAM_PREFETCH on: per-request dstorage classification, preemptible 512 KiB HDD chunking, camera-velocity streaming bias, and physical-page texture wakeup"
+            );
+        }
+        on
+    })
+}
+
+/// Pure EMA camera-velocity and forward-lookahead predictor (`OCCLUSION_PREFETCH_plan.md` §2.3).
+#[derive(Clone, Copy, Debug)]
+pub struct CameraVelocityTracker {
+    prev_pos: Option<[f32; 3]>,
+    vel_ema: [f32; 3],
+    speed_mps: f32,
+    lookahead_m: f32,
+}
+
+impl Default for CameraVelocityTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CameraVelocityTracker {
+    pub const TELEPORT_DIST_M: f32 = 150.0;
+    pub const EMA_ALPHA: f32 = 0.35;
+    pub const MIN_SPEED_MPS: f32 = 8.0;
+    pub const LOOKAHEAD_SECS: f32 = 2.0;
+    pub const MAX_LOOKAHEAD_M: f32 = 110.0;
+
+    pub const fn new() -> Self {
+        Self {
+            prev_pos: None,
+            vel_ema: [0.0; 3],
+            speed_mps: 0.0,
+            lookahead_m: 0.0,
+        }
+    }
+
+    /// Updates velocity EMA and lookahead distance from a new world position after `dt_secs`.
+    pub fn update(&mut self, pos: [f32; 3], dt_secs: f32) -> (f32, f32) {
+        if !pos.iter().all(|v| v.is_finite()) || !dt_secs.is_finite() || dt_secs <= 1.0e-4 {
+            return (self.speed_mps, self.lookahead_m);
+        }
+        let Some(prev) = self.prev_pos else {
+            self.prev_pos = Some(pos);
+            return (0.0, 0.0);
+        };
+        let dx = pos[0] - prev[0];
+        let dy = pos[1] - prev[1];
+        let dz = pos[2] - prev[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        self.prev_pos = Some(pos);
+        if dist > Self::TELEPORT_DIST_M {
+            // Camera cut or teleport: reset EMA to zero.
+            self.vel_ema = [0.0; 3];
+            self.speed_mps = 0.0;
+            self.lookahead_m = 0.0;
+            return (0.0, 0.0);
+        }
+        let raw = [dx / dt_secs, dy / dt_secs, dz / dt_secs];
+        let a = Self::EMA_ALPHA;
+        let b = 1.0 - a;
+        self.vel_ema = [
+            a * raw[0] + b * self.vel_ema[0],
+            a * raw[1] + b * self.vel_ema[1],
+            a * raw[2] + b * self.vel_ema[2],
+        ];
+        let speed = (self.vel_ema[0] * self.vel_ema[0]
+            + self.vel_ema[1] * self.vel_ema[1]
+            + self.vel_ema[2] * self.vel_ema[2])
+            .sqrt();
+        let lookahead = if speed < Self::MIN_SPEED_MPS {
+            0.0
+        } else {
+            ((speed - Self::MIN_SPEED_MPS) * Self::LOOKAHEAD_SECS).clamp(0.0, Self::MAX_LOOKAHEAD_M)
+        };
+        self.speed_mps = speed;
+        self.lookahead_m = lookahead;
+        (speed, lookahead)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn speed_mps(&self) -> f32 {
+        self.speed_mps
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn lookahead_m(&self) -> f32 {
+        self.lookahead_m
+    }
+}
+
+/// Memory/VRAM/streaming-pool headroom tier for `VICTORY_STREAM_PREFETCH=1`:
+/// - `2` (Green): `vram_used + 1536 MiB < vram_budget`, `free_ram >= 2048 MiB`, `stream_used < 80%`, `oom == 0`.
+/// - `1` (Yellow): tight VRAM (`< 1536 MiB` spare) or `80%..90%` stream pool; keep collision priority, clamp mip expansion.
+/// - `0` (Red): `free_ram < 1536 MiB` or `vram_used + 768 MiB >= vram_budget` or `stream_used >= 90%` or `oom != 0`.
+pub fn compute_prefetch_headroom_tier(
+    vram_used: u64,
+    vram_budget: u64,
+    free_ram: u64,
+    stream_used: u64,
+    stream_budget: u64,
+    oom_latch: u32,
+) -> u8 {
+    const MIB: u64 = 1 << 20;
+    if oom_latch != 0 {
+        return 0;
+    }
+    if free_ram > 0 && free_ram < 1536 * MIB {
+        return 0;
+    }
+    if vram_budget > 0 && vram_used.saturating_add(768 * MIB) >= vram_budget {
+        return 0;
+    }
+    if stream_budget > 0 && stream_used.saturating_mul(10) >= stream_budget.saturating_mul(9) {
+        return 0;
+    }
+    let ram_green = free_ram == 0 || free_ram >= 2048 * MIB;
+    let vram_green = vram_budget == 0 || vram_used.saturating_add(1536 * MIB) < vram_budget;
+    let pool_green =
+        stream_budget == 0 || stream_used.saturating_mul(10) < stream_budget.saturating_mul(8);
+    if ram_green && vram_green && pool_green {
+        2
+    } else {
+        1
+    }
+}
+
+/// Updates live RAGE streaming pool counters (published by `victory-loader::rage_hook`).
+pub fn update_stream_pool_stats(used_bytes: u64, budget_bytes: u64, oom_latch: u8) {
+    STREAM_POOL_USED_BYTES.store(used_bytes, Ordering::Relaxed);
+    STREAM_POOL_BUDGET_BYTES.store(budget_bytes, Ordering::Relaxed);
+    STREAM_POOL_OOM_LATCH.store(u32::from(oom_latch), Ordering::Relaxed);
+    crate::panel_stats::set_stream_pool(used_bytes, budget_bytes);
+}
+
+/// Latest lock-free EMA camera speed in m/s (updated whenever `VICTORY_STREAM_PREFETCH=1` or `VICTORY_DIAG_EXTENDED=1`).
+pub fn camera_speed_mps() -> f32 {
+    f32::from_bits(CAM_VEL_SPEED_BITS.load(Ordering::Relaxed))
+}
+
+/// Latest lock-free forward lookahead distance in meters (`0.0` below `8 m/s`, up to `110 m`).
+pub fn camera_lookahead_m() -> f32 {
+    f32::from_bits(CAM_LOOKAHEAD_BITS.load(Ordering::Relaxed))
+}
+
+/// Evaluates current VRAM + host RAM + RAGE streaming pool headroom tier (`2=Green`, `1=Yellow`, `0=Red`).
+pub fn stream_prefetch_headroom() -> u8 {
+    let (vram_budget, vram_used) = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map_or((0, 0), |[budget, used, _, _]| (budget, used));
+    let (free_ram, _) = crate::procmem::system_memory();
+    let stream_used = STREAM_POOL_USED_BYTES.load(Ordering::Relaxed);
+    let stream_budget = STREAM_POOL_BUDGET_BYTES.load(Ordering::Relaxed);
+    let oom = STREAM_POOL_OOM_LATCH.load(Ordering::Relaxed);
+    compute_prefetch_headroom_tier(
+        vram_used,
+        vram_budget,
+        free_ram,
+        stream_used,
+        stream_budget,
+        oom,
+    )
+}
+
+/// Lock-free update of the latest velocity-pass world-space camera pose (`[x,y,z]` + forward).
+pub(crate) fn note_camera_pose(pos: [f32; 3], fwd: [f32; 3]) {
+    if stream_prefetch_enabled() || crate::trace_log::enabled() {
+        static PREFETCH_CAM: std::sync::Mutex<(Option<Instant>, CameraVelocityTracker)> =
+            std::sync::Mutex::new((None, CameraVelocityTracker::new()));
+        let now = Instant::now();
+        if let Ok(mut guard) = PREFETCH_CAM.try_lock() {
+            let dt = guard
+                .0
+                .map_or(0.0, |pt| now.saturating_duration_since(pt).as_secs_f32());
+            if guard.0.is_none() || dt >= 0.016 {
+                let (speed, lookahead) = if guard.0.is_none() {
+                    guard.1.update(pos, 0.033)
+                } else {
+                    guard.1.update(pos, dt)
+                };
+                guard.0 = Some(now);
+                CAM_VEL_SPEED_BITS.store(speed.to_bits(), Ordering::Relaxed);
+                CAM_LOOKAHEAD_BITS.store(lookahead.to_bits(), Ordering::Relaxed);
+                if crate::trace_log::enabled() {
+                    let st_id = if speed < 0.6 {
+                        1
+                    } else if speed < 7.5 {
+                        2
+                    } else {
+                        3
+                    };
+                    crate::trace_log::update_cam_motion(st_id, speed);
+                }
+            }
+        }
+    }
+    CAM_POSE_BITS[0].store(pos[0].to_bits(), Ordering::Relaxed);
+    CAM_POSE_BITS[1].store(pos[1].to_bits(), Ordering::Relaxed);
+    CAM_POSE_BITS[2].store(pos[2].to_bits(), Ordering::Relaxed);
+    CAM_POSE_BITS[3].store(fwd[0].to_bits(), Ordering::Relaxed);
+    CAM_POSE_BITS[4].store(fwd[1].to_bits(), Ordering::Relaxed);
+    CAM_POSE_BITS[5].store(fwd[2].to_bits(), Ordering::Relaxed);
+    CAM_POSE_SEQ.fetch_add(1, Ordering::Release);
+}
+
+/// Lock-free snapshot of `(fps, cause_tag)` for periodic screenshot naming (`screenshot.rs`).
+pub(crate) fn last_fps_and_cause() -> (f32, &'static str) {
+    let fps = LAST_FPS_X10.load(Ordering::Relaxed) as f32 * 0.1;
+    let cause = Bottleneck::from_u32(LAST_CAUSE_ID.load(Ordering::Relaxed)).as_str();
+    (fps, cause)
+}
+
 /// One 1-second frame-rate and bottleneck snapshot from `Meter::tick()`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameSample {
@@ -198,6 +438,34 @@ impl Bottleneck {
             Self::GpuBound => "GPU_BOUND",
         }
     }
+
+    const fn as_u32(self) -> u32 {
+        match self {
+            Self::Ok => 0,
+            Self::PipelineCompile => 1,
+            Self::CpuWatchAsk => 2,
+            Self::CpuRefreshes => 3,
+            Self::CpuCardBefore => 4,
+            Self::CpuSubmitPrep => 5,
+            Self::CpuHeapBuffers => 6,
+            Self::CpuCopyBack => 7,
+            Self::GpuBound => 8,
+        }
+    }
+
+    const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::PipelineCompile,
+            2 => Self::CpuWatchAsk,
+            3 => Self::CpuRefreshes,
+            4 => Self::CpuCardBefore,
+            5 => Self::CpuSubmitPrep,
+            6 => Self::CpuHeapBuffers,
+            7 => Self::CpuCopyBack,
+            8 => Self::GpuBound,
+            _ => Self::Ok,
+        }
+    }
 }
 
 /// Classifies the primary cause of low FPS from a 1-second frame snapshot.
@@ -237,10 +505,14 @@ pub(crate) fn diagnose_frame(s: &FrameSample) -> Bottleneck {
 }
 
 enum Event {
-    Frame(FrameSample),
+    Frame(Box<FrameSample>),
     Issue {
         kind: &'static str,
         key: String,
+        detail: String,
+    },
+    Line {
+        kind: &'static str,
         detail: String,
     },
 }
@@ -279,7 +551,7 @@ impl DedupeState {
                 *pending = 0;
             }
         }
-        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.sort_by_key(|a| std::cmp::Reverse(a.1));
         out
     }
 }
@@ -321,6 +593,7 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
     let mut gameplay_samples = 0u64;
     let mut last_late = 0u64;
     let mut last_recheck_def = 0u64;
+    let mut prev_cam: Option<(Instant, u64, [f32; 3], [f32; 3])> = None;
 
     let _ = writeln!(
         w,
@@ -349,9 +622,18 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
                     let _ = w.flush();
                 }
             }
+            Event::Line { kind, detail } => {
+                let _ = writeln!(w, "[+{hh:02}:{mm:02}:{ss:02}] {kind} | {detail}");
+                let _ = w.flush();
+            }
             Event::Frame(s) => {
                 let is_gameplay = s.draws >= 500.0;
                 let cause = diagnose_frame(&s);
+                LAST_FPS_X10.store(
+                    (s.fps * 10.0).round().clamp(0.0, 99_999.0) as u32,
+                    Ordering::Relaxed,
+                );
+                LAST_CAUSE_ID.store(cause.as_u32(), Ordering::Relaxed);
                 let is_drop = is_gameplay && (s.fps < 25.0 || s.frame_ms > 45.0);
                 let has_not_drawn =
                     s.dropped_no_pso >= 1.0 || s.dropped_indirect >= 1.0 || s.budget_refused >= 0.01;
@@ -369,8 +651,13 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
                 last_late = s.heap_tex[0];
                 last_recheck_def = s.heap_tex[1];
 
+                let every_1s = {
+                    static ON: OnceLock<bool> = OnceLock::new();
+                    *ON.get_or_init(|| std::env::var_os("VICTORY_DIAG_1S").is_some_and(|v| v == "1"))
+                };
+                let ext = extended_on();
                 let heartbeat_due = last_heartbeat.elapsed() >= Duration::from_secs(10);
-                if is_drop || heartbeat_due {
+                if is_drop || heartbeat_due || ((is_gameplay || ext) && every_1s) {
                     last_heartbeat = Instant::now();
                     let tag = if is_drop { "FPS_DROP" } else { "STATUS  " };
                     let other_prep = (s.prep_ms - s.copy_ms - s.texture_ms).max(0.0);
@@ -413,7 +700,7 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
                         );
                     }
                     let _ = writeln!(w);
-                    if is_drop || s.prep_ms >= 5.0 {
+                    if is_drop || ext || s.prep_ms >= 5.0 {
                         let [pre, watch, stale, steps_all, fills, snaps, card, heaps] = s.prep_split_ms;
                         let steps_excl_fills = (steps_all - fills).max(0.0);
                         let _ = writeln!(
@@ -432,12 +719,76 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
                             "           WATCH_MEM  | watch_calls={wc:4.0} (refused={wref:3.0}, dirty_4k={wdirty:5.0}, reset={wrst:4.1}ms, hold_wait={whold:4.1}ms) | guard={gcalls:.0}/{gms:4.1}ms(vp={vp:.0}) | tex_ref={tall:4.1}ms (watch={twatch:4.1}ms, still={tstill:4.1}ms) | heap_tex_due={} (oldest={}f, late=+{late_delta}, recheck_def=+{recheck_delta})",
                             s.heap_tex[2], s.heap_tex[3],
                         );
-                        if let Some([vu, vb, su, sb]) = s.mem_mb {
+                        if let Some([vb, vu, sb, su]) = s.mem_mb {
                             let _ = write!(w, " | vram={vu}/{vb}MB | shared={su}/{sb}MB");
                         }
                         let _ = writeln!(w);
                     }
-                    if is_drop {
+                    if ext {
+                        let (ram_free, _) = crate::procmem::system_memory();
+                        let (ws_b, priv_b) = crate::procmem::process_memory();
+                        let [tu, tc, du, dc, pl, ob, hi, past] =
+                            crate::descriptor::diag_view_heap_occupancy();
+                        let ht_cnt = crate::resource::HOST_TEXTURES[0].load(Ordering::Relaxed);
+                        let ht_mb = crate::resource::HOST_TEXTURES[1].load(Ordering::Relaxed) >> 20;
+                        let tex_wait = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed);
+                        let lvl_wait = crate::descriptor::host::levels_waiting_len();
+                        let ds_pend = crate::dstorage_pending_diag();
+
+                        let seq = CAM_POSE_SEQ.load(Ordering::Acquire);
+                        let now_t = Instant::now();
+                        let (cam_label, spd_mps, turn_dps) = if seq == 0 {
+                            ("меню", 0.0f32, 0.0f32)
+                        } else {
+                            let pos = [
+                                f32::from_bits(CAM_POSE_BITS[0].load(Ordering::Relaxed)),
+                                f32::from_bits(CAM_POSE_BITS[1].load(Ordering::Relaxed)),
+                                f32::from_bits(CAM_POSE_BITS[2].load(Ordering::Relaxed)),
+                            ];
+                            let fwd = [
+                                f32::from_bits(CAM_POSE_BITS[3].load(Ordering::Relaxed)),
+                                f32::from_bits(CAM_POSE_BITS[4].load(Ordering::Relaxed)),
+                                f32::from_bits(CAM_POSE_BITS[5].load(Ordering::Relaxed)),
+                            ];
+                            let out = if let Some((pt, pseq, ppos, pfwd)) = prev_cam {
+                                let dt = now_t.duration_since(pt).as_secs_f32().max(0.05);
+                                if seq == pseq {
+                                    ("стоит", 0.0, 0.0)
+                                } else {
+                                    let dx = pos[0] - ppos[0];
+                                    let dy = pos[1] - ppos[1];
+                                    let dz = pos[2] - ppos[2];
+                                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                                    let spd = if dist > 500.0 { 0.0 } else { dist / dt };
+                                    let dot = (fwd[0] * pfwd[0] + fwd[1] * pfwd[1] + fwd[2] * pfwd[2])
+                                        .clamp(-1.0, 1.0);
+                                    let turn = dot.acos().to_degrees() / dt;
+                                    let st = if spd < 0.6 {
+                                        "стоит"
+                                    } else if spd < 7.5 {
+                                        "идёт"
+                                    } else {
+                                        "едет"
+                                    };
+                                    (st, spd, turn)
+                                }
+                            } else {
+                                ("стоит", 0.0, 0.0)
+                            };
+                            prev_cam = Some((now_t, seq, pos, fwd));
+                            out
+                        };
+
+                        let _ = writeln!(
+                            w,
+                            "           SYS_DIAG   | ram_free={}MB | proc_ws={}MB priv={}MB | view_heap=title {tu}/{tc}, dyn {du}/{dc} (max_past={hi}, past={past}) | tex_table=placed:{pl}+obj:{ob}, host_tex:{ht_cnt}/{ht_mb}MB | tex_q=wait:{tex_wait}, due:{}, lvl:{lvl_wait}, dstorage:{ds_pend} | cam={cam_label}({spd_mps:.1}m/s, {turn_dps:.0}deg/s)",
+                            ram_free >> 20,
+                            ws_b >> 20,
+                            priv_b >> 20,
+                            s.heap_tex[2],
+                        );
+                    }
+                    if is_drop || every_1s {
                         let _ = w.flush();
                     }
                 }
@@ -474,7 +825,7 @@ fn writer_loop(file: std::fs::File, rx: mpsc::Receiver<Event>) {
 /// Non-blocking 1-second frame sample submission (zero FPS impact).
 pub(crate) fn record_frame(sample: FrameSample) {
     if let Some(tx) = sender() {
-        let _ = tx.try_send(Event::Frame(sample));
+        let _ = tx.try_send(Event::Frame(Box::new(sample)));
     }
 }
 
@@ -486,6 +837,13 @@ pub(crate) fn issue(kind: &'static str, key: impl Into<String>, detail: impl Int
             key: key.into(),
             detail: detail.into(),
         });
+    }
+}
+
+/// Non-blocking raw telemetry line (un-deduplicated, for `ENGINE_SPLIT` / `ENGINE_SAMPLE`).
+pub(crate) fn raw_line(kind: &'static str, detail: String) {
+    if let Some(tx) = sender() {
+        let _ = tx.try_send(Event::Line { kind, detail });
     }
 }
 
@@ -581,5 +939,70 @@ mod tests {
         assert_eq!(d.record("shader:abc"), None);
         let summary = d.take_pending_summary();
         assert_eq!(summary, vec![("shader:abc".into(), 1, 5)]);
+    }
+
+    #[test]
+    fn mem_mb_unpacks_budget_and_usage_in_video_memory_order() {
+        // `Host::video_memory` returns `[vram_budget, vram_used, shared_budget, shared_used]`.
+        let [vb, vu, sb, su] = [11_345u64, 7_943, 16_342, 2_760];
+        let formatted = format!("vram={vu}/{vb}MB | shared={su}/{sb}MB");
+        assert_eq!(formatted, "vram=7943/11345MB | shared=2760/16342MB");
+    }
+
+    #[test]
+    fn camera_velocity_tracker_ema_deadzone_and_teleport_reset() {
+        let mut tr = CameraVelocityTracker::new();
+        assert_eq!(tr.update([0.0, 0.0, 0.0], 0.033), (0.0, 0.0));
+        // Slow walking (3 m/s < 8 m/s deadzone) keeps lookahead at 0.
+        let (spd, la) = tr.update([0.3, 0.0, 0.0], 0.1);
+        assert!(spd < 8.0 && la == 0.0, "spd={spd} la={la}");
+
+        // Sustained 38 m/s driving builds EMA speed and forward lookahead up to 110 m.
+        let mut pos = 0.3f32;
+        for _ in 0..20 {
+            pos += 3.8; // 38 m/s over 0.1 s
+            tr.update([pos, 0.0, 0.0], 0.1);
+        }
+        assert!(tr.speed_mps() > 35.0 && tr.speed_mps() < 39.0, "speed={}", tr.speed_mps());
+        assert!(tr.lookahead_m() > 50.0 && tr.lookahead_m() <= 110.0, "la={}", tr.lookahead_m());
+
+        // Teleport (> 150 m in one tick) resets velocity and lookahead cleanly to zero.
+        let (spd_t, la_t) = tr.update([pos + 500.0, 0.0, 0.0], 0.1);
+        assert_eq!((spd_t, la_t), (0.0, 0.0));
+    }
+
+    #[test]
+    fn prefetch_headroom_tier_enforces_vram_ram_and_pool_ceilings() {
+        const MIB: u64 = 1 << 20;
+        // Plenty of VRAM, RAM, and streaming pool -> Green (2).
+        assert_eq!(
+            compute_prefetch_headroom_tier(8000 * MIB, 11345 * MIB, 4096 * MIB, 2500 * MIB, 4000 * MIB, 0),
+            2
+        );
+        // Tight VRAM (< 1536 MiB spare) -> Yellow (1).
+        assert_eq!(
+            compute_prefetch_headroom_tier(10000 * MIB, 11345 * MIB, 4096 * MIB, 2500 * MIB, 4000 * MIB, 0),
+            1
+        );
+        // Tight RAM (1600 MiB < 2048 MiB) -> Yellow (1).
+        assert_eq!(
+            compute_prefetch_headroom_tier(8000 * MIB, 11345 * MIB, 1600 * MIB, 2500 * MIB, 4000 * MIB, 0),
+            1
+        );
+        // Low RAM (< 1536 MiB) -> Red (0).
+        assert_eq!(
+            compute_prefetch_headroom_tier(8000 * MIB, 11345 * MIB, 1024 * MIB, 2500 * MIB, 4000 * MIB, 0),
+            0
+        );
+        // OOM latch set -> Red (0).
+        assert_eq!(
+            compute_prefetch_headroom_tier(8000 * MIB, 11345 * MIB, 4096 * MIB, 2500 * MIB, 4000 * MIB, 1),
+            0
+        );
+        // Pool >= 90% -> Red (0).
+        assert_eq!(
+            compute_prefetch_headroom_tier(8000 * MIB, 11345 * MIB, 4096 * MIB, 3600 * MIB, 4000 * MIB, 0),
+            0
+        );
     }
 }

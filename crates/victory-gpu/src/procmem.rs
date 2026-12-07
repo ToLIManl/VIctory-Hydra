@@ -132,18 +132,46 @@ pub(crate) fn tally(regions: impl IntoIterator<Item = Region>, in_title: impl Fn
     c
 }
 
+/// Pure throttle predicate for `procmem::line()` under `VICTORY_B2_STALL_FIX=1`:
+/// stock runs every 5 s; when `b2_fix` is ON, throttles to 30 s (or 60 s after any walk > 50 ms).
+pub(crate) fn procmem_should_walk(elapsed_ms: u64, prev_walk_ms: u64, b2_fix: bool) -> bool {
+    if !b2_fix {
+        return true;
+    }
+    let min_interval_ms = if prev_walk_ms > 50 { 60_000 } else { 30_000 };
+    elapsed_ms >= min_interval_ms
+}
+
 /// The committed regions of this process, by a walk over the address space.
 fn committed_regions() -> Vec<Region> {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
+    let b2_fix = crate::host::sweeper::b2_stall_fix();
+    let started = b2_fix.then(std::time::Instant::now);
+    const MAX_QUERIES_B2: u32 = 16_384;
+    const MAX_WALK_MS_B2: u128 = 250;
+    let mut queries = 0u32;
     let mut out = Vec::new();
     let mut at = 0usize;
     loop {
+        if b2_fix {
+            if queries >= MAX_QUERIES_B2
+                || started.is_some_and(|t| t.elapsed().as_millis() >= MAX_WALK_MS_B2)
+            {
+                break;
+            }
+            if queries > 0 && queries.is_multiple_of(256) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else if queries > 0 && queries.is_multiple_of(64) {
+                std::thread::yield_now();
+            }
+        }
         // SAFETY: plain data the call fills in; it reads the address space's
         // bookkeeping, not the memory at `at`.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let read = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        queries = queries.saturating_add(1);
         if read == 0 || info.RegionSize == 0 {
             break;
         }
@@ -218,16 +246,82 @@ fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PROCESS_MEMORY").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_RAM_DIET=1` (off by default): reclaims idle read-only (>= 256 KiB)
+/// `CardCpu::Private` mirrors after 5 s, skips unused FSR 3 interpolation swap chain
+/// when `VICTORY_FRAMEGEN_X=0`, and compacts NT process heaps on the background memory
+/// thread when free physical RAM drops below 6 GiB without flushing hot D3D12 L0/UPLOAD pages.
+pub(crate) fn ram_diet() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_RAM_DIET").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("memory: RAM diet enabled (VICTORY_RAM_DIET=1: 5s >=256K mirror reclaim, idle FG skip, NT heap compact <6 GiB)");
+        }
+        on
+    })
+}
+
+fn ram_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RAM_AUDIT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn soft_trim_working_set_and_heaps() -> usize {
+    use windows_sys::Win32::System::Memory::{GetProcessHeaps, HeapCompact};
+    let mut compacted = 0usize;
+    // SAFETY: compacting own process NT heaps only (coalescing free heap segments without
+    // calling SetProcessWorkingSetSizeEx(MAX, MAX), which would evict D3D12 UPLOAD/L0 pages).
+    unsafe {
+        let n = GetProcessHeaps(0, std::ptr::null_mut()) as usize;
+        let mut handles = vec![std::ptr::null_mut(); n + 8];
+        let n = (GetProcessHeaps(handles.len() as u32, handles.as_mut_ptr()) as usize).min(handles.len());
+        for &h in &handles[..n] {
+            if !h.is_null() && HeapCompact(h, 0) != 0 {
+                compacted += 1;
+            }
+        }
+    }
+    compacted
+}
+
+static LAST_WALK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WALK_DURATION_MS: AtomicU64 = AtomicU64::new(0);
+
 /// Starts the line on a thread of its own; called with the frame-rate
 /// line's five-second part. A walk still running when the next is due is
 /// not doubled.
 pub(crate) fn line() {
     static WALKING: AtomicBool = AtomicBool::new(false);
-    if !on() || WALKING.swap(true, Relaxed) {
+    if !on() {
         return;
     }
-    let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(|| {
+    let b2_fix = crate::host::sweeper::b2_stall_fix();
+    if b2_fix {
+        let now = crate::host::coarse_ms().max(1);
+        let last = LAST_WALK_MS.load(Relaxed);
+        let prev_dur = LAST_WALK_DURATION_MS.load(Relaxed);
+        if last != 0 && !procmem_should_walk(now.saturating_sub(last), prev_dur, true) {
+            return;
+        }
+    }
+    if WALKING.swap(true, Relaxed) {
+        return;
+    }
+    let started = std::thread::Builder::new().name("victory-process-memory".into()).spawn(move || {
+        if b2_fix {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            // SAFETY: lowers priority of this own diagnostic background thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+        }
+        let t0 = std::time::Instant::now();
         log();
+        if b2_fix {
+            LAST_WALK_DURATION_MS.store(t0.elapsed().as_millis() as u64, Relaxed);
+            LAST_WALK_MS.store(crate::host::coarse_ms().max(1), Relaxed);
+        }
         WALKING.store(false, Relaxed);
     });
     if started.is_err() {
@@ -263,13 +357,38 @@ fn log() {
     let seen = census.private[0] + census.private[1] + census.mapped[0] + mapped_other;
     let tex_discarded = crate::discarded_texture_ram_stats();
     let b = census.host_private_buckets;
-    let heaps = if std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
+    #[cfg(windows)]
+    if ram_diet() && free < (6u64 << 30) {
+        static LAST_TRIM_MS: AtomicU64 = AtomicU64::new(0);
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+        let prev_ms = LAST_TRIM_MS.load(Relaxed);
+        if prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 20_000 {
+            LAST_TRIM_MS.store(now_ms.max(1), Relaxed);
+            let compacted = soft_trim_working_set_and_heaps();
+            let (ws_after, _) = process_memory();
+            let (free_after, _) = system_memory();
+            tracing::info!(
+                ws_before_mb = mb(working),
+                ws_after_mb = mb(ws_after),
+                free_before_mb = mb(free),
+                free_after_mb = mb(free_after),
+                heaps_compacted = compacted,
+                "ram_diet: soft working-set + NT heap trim completed"
+            );
+        }
+    }
+    let heaps = if ram_audit() || std::env::var_os("VICTORY_PROCESS_HEAPS").is_some_and(|v| v != "0") {
         let (allocated, committed, n) = heaps();
+        let unnamed_total = private.saturating_sub(found);
+        let nt_heap_outside_xmem = committed.saturating_sub(heap[1]);
+        let wddm_and_driver_est = unnamed_total.saturating_sub(nt_heap_outside_xmem);
         format!(
-            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept)",
+            "; the process's {n} heaps hold {} MB in blocks and {} MB committed ({} MB free but kept; est WDDM/D3D12+driver private={} MB)",
             mb(allocated),
             mb(committed),
-            mb(committed.saturating_sub(allocated))
+            mb(committed.saturating_sub(allocated)),
+            mb(wddm_and_driver_est)
         )
     } else {
         String::new()
@@ -382,5 +501,17 @@ mod tests {
         assert!(c.image > 0);
         assert!(c.regions > 10);
         drop(big);
+    }
+
+    #[test]
+    fn b2_procmem_throttle_cadence_and_backoff() {
+        // Default OFF: always walks immediately (stock 5 s cadence).
+        assert!(procmem_should_walk(5_000, 0, false));
+        assert!(procmem_should_walk(5_000, 1_710, false));
+        // B2 ON: 30 s cadence when previous walk <= 50 ms, 60 s backoff when > 50 ms.
+        assert!(!procmem_should_walk(29_999, 20, true));
+        assert!(procmem_should_walk(30_000, 20, true));
+        assert!(!procmem_should_walk(59_999, 120, true));
+        assert!(procmem_should_walk(60_000, 120, true));
     }
 }

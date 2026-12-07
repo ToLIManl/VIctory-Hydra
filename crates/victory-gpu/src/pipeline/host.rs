@@ -6,7 +6,7 @@
 //! the immediate samplers, and directly indexed heaps.
 
 use std::ffi::{CStr, CString};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE, USER_VIEW_BIAS, UserData};
 use victory_shader::RootType;
@@ -17,6 +17,116 @@ use windows::core::PCSTR;
 
 use super::{Shader, Translated};
 use crate::host::host;
+
+/// S8 (`VICTORY_LS_STAGE=1`): per-stage descriptor-table plan laid out once at
+/// shader translation time (ported from `larp-gpu/src/pipeline/host.rs` `Plan`).
+#[derive(Default)]
+pub(crate) struct LsPlan {
+    /// Whether the stage reads its view tables through `t<SLOT_TABLES>` (`t252`).
+    pub(crate) lists: bool,
+    /// Per root parameter table plan, ordered by `slot`.
+    pub(crate) tables: Vec<LsTablePlan>,
+}
+
+/// One descriptor table inside an [`LsPlan`].
+pub(crate) struct LsTablePlan {
+    pub(crate) slot: u8,
+    pub(crate) used: Vec<victory_shader::UsedResource>,
+    pub(crate) named: Vec<Option<victory_shader::ResourceType>>,
+    pub(crate) named_bits: Vec<u64>,
+    pub(crate) indexed: Vec<victory_shader::resource::RootIndexedView>,
+    /// Entries (`dword / 8`) the shader moves 16-bit halves through (`halves.rs`).
+    pub(crate) halves: Vec<u32>,
+    pub(crate) half_dwords: Vec<u32>,
+    /// Entries whose `SLOT_TABLES` word is taken as a heap slot alone (`slot_views`).
+    pub(crate) slot_bits: Vec<u64>,
+    pub(crate) every_slot: bool,
+}
+
+impl LsPlan {
+    pub(crate) fn of(
+        host: &victory_shader::emit::HostShader,
+        used_all: &[victory_shader::UsedResource],
+    ) -> Self {
+        let lists = victory_core::larp_bus::ls_stage_on()
+            && host.root_srvs.contains(&victory_shader::emit::SLOT_TABLES);
+        if !lists && host.half_views.is_empty() && host.slot_views.is_empty() {
+            return Self::default();
+        }
+        let table_used: Vec<_> = used_all
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .copied()
+            .collect();
+        let mut slots: Vec<u8> = host
+            .user_data
+            .iter()
+            .filter(|u| u.root == RootType::Table)
+            .map(|u| u.slot)
+            .chain(table_used.iter().map(|u| u.slot))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        let tables = slots
+            .into_iter()
+            .map(|slot| {
+                let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
+                let mut named = Vec::new();
+                for u in &used {
+                    let k = (u.table_offset_dwords / 8) as usize;
+                    if named.len() <= k {
+                        named.resize(k + 1, None);
+                    }
+                    named[k].get_or_insert(u.kind);
+                }
+                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
+                for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
+                    named_bits[k / 64] |= 1 << (k % 64);
+                }
+                let half_dwords: Vec<u32> = host
+                    .half_views
+                    .iter()
+                    .filter(|h| h.0 == slot)
+                    .map(|h| h.1)
+                    .collect();
+                let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
+                halves.sort_unstable();
+                halves.dedup();
+                let mut slot_bits = Vec::new();
+                for v in host
+                    .slot_views
+                    .iter()
+                    .filter(|v| v.0 == slot && v.1 != victory_shader::emit::EVERY_ENTRY)
+                {
+                    let at = v.1 as usize / 64;
+                    if slot_bits.len() <= at {
+                        slot_bits.resize(at + 1, 0u64);
+                    }
+                    slot_bits[at] |= 1 << (v.1 % 64);
+                }
+                LsTablePlan {
+                    slot,
+                    used,
+                    named,
+                    named_bits,
+                    indexed: host
+                        .root_indexed_views
+                        .iter()
+                        .filter(|v| v.table_slot == slot)
+                        .copied()
+                        .collect(),
+                    halves,
+                    half_dwords,
+                    slot_bits,
+                    every_slot: host
+                        .slot_views
+                        .contains(&(slot, victory_shader::emit::EVERY_ENTRY)),
+                }
+            })
+            .collect();
+        Self { lists, tables }
+    }
+}
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -203,11 +313,12 @@ impl GraphicsState {
     }
 
     /// Takes in one subobject of a stream: its type, then its data at +4
-    /// (+8 for those holding pointers).
+    /// (+8 for those holding pointers). Returns whether the subobject was
+    /// consumed by the graphics state (for `created::Record::subobject`).
     ///
     /// # Safety
     /// `at` points at a whole subobject of type `kind`.
-    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) {
+    pub(crate) unsafe fn read(&mut self, kind: u32, at: *const u8) -> bool {
         // SAFETY: the caller passes a whole subobject.
         unsafe {
             let data = at.add(4);
@@ -236,7 +347,7 @@ impl GraphicsState {
                 12 => {
                     let layout = at.add(8).cast::<D3D12_INPUT_LAYOUT_DESC>().read_unaligned();
                     if layout.pInputElementDescs.is_null() {
-                        return;
+                        return false;
                     }
                     let elements = std::slice::from_raw_parts(
                         layout.pInputElementDescs,
@@ -279,9 +390,35 @@ impl GraphicsState {
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
-                _ => {}
+                _ => return false,
             }
         }
+        true
+    }
+
+    /// Installs input layout elements directly from owned semantic names and
+    /// `[semantic_index, format, input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`
+    /// records (matching `read(12, ...)` without an intermediate copy).
+    pub(crate) fn set_input_layout(
+        &mut self,
+        names: Vec<CString>,
+        fields: impl IntoIterator<Item = [u32; 6]>,
+    ) {
+        self.names = names;
+        self.inputs = self
+            .names
+            .iter()
+            .zip(fields)
+            .map(|(name, f)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: f[0],
+                Format: DXGI_FORMAT(crate::resource::pc_format(f[1]) as i32),
+                InputSlot: f[2],
+                AlignedByteOffset: f[3],
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION(f[4] as i32),
+                InstanceDataStepRate: f[5],
+            })
+            .collect();
     }
 
     /// Everything the state holds, as text: part of a pipeline's name in
@@ -330,6 +467,23 @@ impl GraphicsState {
             BackFace: d.BackFace,
             DepthBoundsTestEnable: self.depth_bounds.into(),
         }
+    }
+
+    fn writes_depth_plane(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.DepthEnable.as_bool()
+            && self.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO
+    }
+
+    fn writes_stencil_plane(&self) -> bool {
+        self.depth_format != DXGI_FORMAT_UNKNOWN
+            && self.depth.StencilEnable.as_bool()
+            && self.depth.StencilWriteMask != 0
+            && [self.depth.FrontFace, self.depth.BackFace].iter().any(|f| {
+                f.StencilFailOp != D3D12_STENCIL_OP_KEEP
+                    || f.StencilDepthFailOp != D3D12_STENCIL_OP_KEEP
+                    || f.StencilPassOp != D3D12_STENCIL_OP_KEEP
+            })
     }
 
     /// The vertex buffer slots the input layout reads.
@@ -497,6 +651,10 @@ pub(crate) struct HostPipeline {
     /// (`victory_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
     pub(crate) rects: bool,
+    /// Whether this graphics pipeline can write to the depth plane.
+    pub(crate) writes_depth: bool,
+    /// Whether this graphics pipeline can write to the stencil plane.
+    pub(crate) writes_stencil: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -517,12 +675,47 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
 }
 
 impl HostPipeline {
+    pub(crate) fn has_bvh(&self) -> bool {
+        self.stages.iter().any(|stage| stage.translated().has_bvh)
+    }
+
+    #[inline]
+    pub(crate) fn bvh_skip_bit(&self) -> Option<u8> {
+        if !self.compute {
+            return None;
+        }
+        let bit = self.stages.first()?.translated().bvh_skip_bit;
+        (bit != u8::MAX).then_some(bit)
+    }
+
+    pub(crate) fn pass_meter_label(&self) -> String {
+        let mut parts = Vec::with_capacity(self.stages.len());
+        for s in &self.stages {
+            let t = s.translated();
+            match &t.wrapped_name {
+                Some(w) => parts.push(format!("{} {} ({w})", s.shader.stage, s.shader.hash)),
+                None => parts.push(format!("{} {}", s.shader.stage, s.shader.hash)),
+            }
+        }
+        if self.has_bvh() {
+            format!("[BVH] [{}]", parts.join(", "))
+        } else {
+            format!("[{}]", parts.join(", "))
+        }
+    }
+
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>) -> Option<HostPipeline> {
+        let use_blobs = super::use_blobs_cache();
         // For the report when the host device is removed: what this thread
-        // has in the library from here on.
-        super::library::label(format!("{shaders:?}"));
+        // has in the library / blobs from here on.
+        let label_text = format!("{shaders:?}");
+        if use_blobs {
+            super::blobs::label(label_text);
+        } else {
+            super::library::label(label_text);
+        }
         let find = |stage| shaders.iter().find(|s| s.stage == stage);
         let compute = match shaders {
             [cs] if cs.stage == "compute" => Some(cs),
@@ -632,12 +825,22 @@ impl HostPipeline {
                             || slot == victory_shader::emit::SLOT_PAIR_MISSES
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
-                            || slot == victory_shader::emit::SLOT_TABLE_STRIDES
+                            || (!victory_core::larp_bus::ls_stage_on()
+                                && slot == victory_shader::emit::SLOT_TABLE_STRIDES)
+                            || slot == victory_shader::emit::SLOT_SHIFTS
                             || slot == victory_shader::emit::SLOT_VIEW_ADDRESSES
                             || slot == victory_shader::emit::SLOT_CODE_TABLE
+                            || slot == victory_shader::emit::SLOT_VIEW_REMAP
                             || slot == victory_shader::emit::SLOT_MEMORY
+                            || (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX).contains(&slot)
                     };
-                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
+                    if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV)
+                        && !ours
+                        && (bounded_root_srvs()
+                            || (!uav
+                                && victory_core::larp_bus::ls_stage_on()
+                                && slot == victory_shader::emit::SLOT_TABLES))
+                    {
                         // A one-view table: the view's size bounds the
                         // reads (and a root UAV's writes), which a root
                         // descriptor leaves unbounded.
@@ -728,6 +931,9 @@ impl HostPipeline {
                 },
             )
         };
+        // The same code as bytes for the pipeline's name on disk, borrowed
+        // (a stage's DXIL runs to hundreds of kilobytes).
+        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _)| s.translated()));
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -735,14 +941,33 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
-            let made = super::library::pipeline(
-                &name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateComputePipelineState(&desc) },
-            );
+            let name = if use_blobs {
+                super::blobs::name("compute", &root_blob, &[dxil(0)], "")
+            } else {
+                super::library::name("compute", &root_blob, &[dxil(0)], "")
+            };
+            let made = if use_blobs {
+                super::blobs::pipeline(
+                    &name,
+                    "compute",
+                    // SAFETY: the description points at live data; cached blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateComputePipelineState(&*with_cached(
+                            &desc,
+                            cached,
+                            |d, c| d.CachedPSO = c,
+                        ))
+                    },
+                )
+            } else {
+                super::library::pipeline(
+                    &name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateComputePipelineState(&desc) },
+                )
+            };
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
@@ -764,6 +989,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: false,
+                writes_stencil: false,
                 state: String::new(),
             });
         }
@@ -785,6 +1012,15 @@ impl HostPipeline {
         } else {
             false
         };
+        let quad_masked = stages.iter().any(|(s, _)| s.masked);
+        // The quad-mask variant enables all samples in the PSO itself so the
+        // shader's per-quad mask (`USER_PIXEL_MASK`) is in sole control (#1640),
+        // unless `VICTORY_QUAD_FULL_SAMPLE_MASK=0` keeps `g.sample_mask`.
+        let sample_mask = effective_pso_sample_mask(
+            quad_masked,
+            g.sample_mask,
+            quad_full_sample_mask(),
+        );
         let state = g.describe();
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
@@ -796,6 +1032,8 @@ impl HostPipeline {
             let linked_ps;
             let mut ms = code(0);
             let mut ps = code(1);
+            let mut ms_bytes = dxil(0);
+            let mut ps_bytes = dxil(1);
             if mesh_shader.translated()?.mesh_requires_link {
                 use crate::shader_cache::{linked_shader, MeshLink};
                 linked_ps = stages
@@ -817,19 +1055,24 @@ impl HostPipeline {
                     pShaderBytecode: bytes.as_ptr().cast(),
                     BytecodeLength: bytes.len(),
                 };
-                ms = bytecode(&linked_ms.dxil);
+                ms_bytes = linked_ms.dxil.as_slice();
+                ms = bytecode(ms_bytes);
                 if let Some(shader) = &linked_ps {
-                    ps = bytecode(&shader.dxil);
+                    ps_bytes = shader.dxil.as_slice();
+                    ps = bytecode(ps_bytes);
                 }
             }
-            let name = super::library::name(
-                "mesh triangles",
-                &root_blob,
-                &[&code_bytes(&ms), &code_bytes(&ps)],
-                &state,
-            );
-            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, depth_bounds, &name) {
+            let name = if use_blobs {
+                super::blobs::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state)
+            } else {
+                super::library::name("mesh triangles", &root_blob, &[ms_bytes, ps_bytes], &state)
+            };
+            let pso = match mesh_pipeline(&host.device, &root, ms, ps, g, sample_mask, depth_bounds, &name, use_blobs) {
                 Ok(pso) => pso,
+                Err(_) if use_blobs && super::blobs::passed_over() => {
+                    // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+                    return None;
+                }
                 Err(e) => {
                     let dxils: Vec<&[u8]> = stages.iter().filter_map(|(s, _)| s.translated()).map(|t| t.host.dxil.as_slice()).collect();
                     super::refused::failed("mesh", shaders, &e, &dxils);
@@ -848,6 +1091,8 @@ impl HostPipeline {
                 slots: 0,
                 inputs: Vec::new(),
                 rects: false,
+                writes_depth: g.writes_depth_plane(),
+                writes_stencil: g.writes_stencil_plane(),
                 state: String::new(),
             });
         }
@@ -877,7 +1122,7 @@ impl HostPipeline {
                 }
             }),
             BlendState: host_blend(&g.blend, &g.targets),
-            SampleMask: g.sample_mask,
+            SampleMask: sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
@@ -898,34 +1143,65 @@ impl HostPipeline {
             ..Default::default()
         };
         // A pipeline with the geometry stage has a name of its own in the
-        // library; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::library::name(
+        // library / blobs; the others keep theirs.
+        let name = |gs: Option<&Vec<u8>>| match (use_blobs, gs) {
+            (true, Some(gs)) => super::blobs::name(
                 "graphics rectangles",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
+                &[dxil(0), dxil(1), &gs[..]],
                 &state,
             ),
-            None => super::library::name(
+            (true, None) => super::blobs::name(
                 "graphics",
                 &root_blob,
-                &[&code_bytes(&code(0)), &code_bytes(&code(1))],
+                &[dxil(0), dxil(1)],
+                &state,
+            ),
+            (false, Some(gs)) => super::library::name(
+                "graphics rectangles",
+                &root_blob,
+                &[dxil(0), dxil(1), &gs[..]],
+                &state,
+            ),
+            (false, None) => super::library::name(
+                "graphics",
+                &root_blob,
+                &[dxil(0), dxil(1)],
                 &state,
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
-                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
+                return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name, use_blobs);
             }
-            super::library::pipeline(
-                name,
-                // SAFETY: the description points at live data.
-                |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
-                // SAFETY: as above.
-                || unsafe { host.device.CreateGraphicsPipelineState(desc) },
-            )
+            if use_blobs {
+                super::blobs::pipeline(
+                    name,
+                    "graphics",
+                    // SAFETY: the description points at live data; cached blob outlives the call.
+                    |cached| unsafe {
+                        host.device.CreateGraphicsPipelineState(&*with_cached(
+                            desc,
+                            cached,
+                            |d, c| d.CachedPSO = c,
+                        ))
+                    },
+                )
+            } else {
+                super::library::pipeline(
+                    name,
+                    // SAFETY: the description points at live data.
+                    |library, name| unsafe { library.LoadGraphicsPipeline(name, desc) },
+                    // SAFETY: as above.
+                    || unsafe { host.device.CreateGraphicsPipelineState(desc) },
+                )
+            }
         };
         let mut made = make(&desc, &name(rect_gs.as_ref()));
+        if made.is_err() && use_blobs && super::blobs::passed_over() {
+            // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
+            return None;
+        }
         if made.is_err() && rect_gs.is_some() && !crate::memguard::deferred() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -933,6 +1209,9 @@ impl HostPipeline {
             desc.GS = D3D12_SHADER_BYTECODE::default();
             rect_gs = None;
             made = make(&desc, &name(None));
+            if made.is_err() && use_blobs && super::blobs::passed_over() {
+                return None;
+            }
         }
         let pso = match made {
             Ok(pso) => pso,
@@ -968,6 +1247,8 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            writes_depth: g.writes_depth_plane(),
+            writes_stencil: g.writes_stencil_plane(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1000,6 +1281,31 @@ impl HostPipeline {
     }
 }
 
+/// The host's cached pipeline in `cached` (none: an empty one), as a
+/// description or a stream gives it at creation (`pipeline::blobs`).
+fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
+    cached.map_or(D3D12_CACHED_PIPELINE_STATE::default(), |bytes| {
+        D3D12_CACHED_PIPELINE_STATE {
+            pCachedBlob: bytes.as_ptr().cast(),
+            CachedBlobSizeInBytes: bytes.len(),
+        }
+    })
+}
+
+/// A copy of `desc` with `cached` set in it by `set` (`pipeline::blobs`).
+/// Bit for bit, and never dropped: the description's root signature is a
+/// borrowed pointer that neither copy releases.
+fn with_cached<D>(
+    desc: &D,
+    cached: Option<&[u8]>,
+    set: impl FnOnce(&mut D, D3D12_CACHED_PIPELINE_STATE),
+) -> std::mem::ManuallyDrop<D> {
+    // SAFETY: a plain description; the copy is never dropped (above).
+    let mut copy = std::mem::ManuallyDrop::new(unsafe { std::ptr::read(desc) });
+    set(&mut copy, cached_pso(cached));
+    copy
+}
+
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
@@ -1008,20 +1314,86 @@ fn stream_pipeline<S>(
     device: &ID3D12Device,
     stream: &mut S,
     name: &str,
+    kind: &str,
+    use_blobs: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    /// The stream with a cached pipeline after its subobjects (`pipeline::blobs`).
+    #[repr(C)]
+    struct Cached<S> {
+        stream: std::mem::ManuallyDrop<S>,
+        cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+    }
     let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
         SizeInBytes: size_of::<S>(),
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
-    let device = device.cast::<ID3D12Device2>()?;
-    super::library::pipeline(
-        name,
-        // SAFETY: the stream holds whole subobjects pointing at live data.
-        |library, name| unsafe { library.LoadPipeline(name, &desc) },
-        // SAFETY: as above.
-        || unsafe { device.CreatePipelineState(&desc) },
-    )
+    let cast;
+    let device = match device2(device) {
+        Some(device) => device,
+        None => {
+            cast = device.cast::<ID3D12Device2>()?;
+            &cast
+        }
+    };
+    if use_blobs {
+        super::blobs::pipeline(name, kind, |cached| match cached {
+            // SAFETY: the stream holds whole subobjects pointing at live data.
+            None => unsafe { device.CreatePipelineState(&desc) },
+            Some(_) => {
+                let mut with = Cached {
+                    // SAFETY: subobjects of plain data and borrowed pointers,
+                    // copied bit for bit and never dropped.
+                    stream: std::mem::ManuallyDrop::new(unsafe { std::ptr::read(&*stream) }),
+                    cached: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(cached)),
+                };
+                let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<Cached<S>>(),
+                    pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
+                };
+                // SAFETY: as above; the cached blob outlives the call.
+                unsafe { device.CreatePipelineState(&desc) }
+            }
+        })
+    } else {
+        super::library::pipeline(
+            name,
+            // SAFETY: the stream holds whole subobjects pointing at live data.
+            |library, name| unsafe { library.LoadPipeline(name, &desc) },
+            // SAFETY: as above.
+            || unsafe { device.CreatePipelineState(&desc) },
+        )
+    }
+}
+
+/// The host device's `ID3D12Device2`, asked of it once rather than at each
+/// stream pipeline (mesh pipelines and those with the depth bounds test).
+/// Shared between threads: D3D12 devices are free-threaded (as `make`'s
+/// `Pending` relies on), and the binding marks the interface `Send + Sync`.
+struct Device2(ID3D12Device2);
+
+/// The `ID3D12Device2` of `device` if it is the device the first stream
+/// pipeline was made on and has one; `None` for any other (a test's second
+/// device), whose caller asks it afresh. The kept interface holds a
+/// reference on that device, so its address is never reused by another.
+fn device2(device: &ID3D12Device) -> Option<&'static ID3D12Device2> {
+    static DEVICE2: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
+    device2_in(&DEVICE2, device)
+}
+
+fn device2_in<'a>(
+    cache: &'a OnceLock<(usize, Option<Device2>)>,
+    device: &ID3D12Device,
+) -> Option<&'a ID3D12Device2> {
+    use windows::core::Interface;
+    let raw = device.as_raw() as usize;
+    let (saved, device2) =
+        cache.get_or_init(|| (raw, device.cast::<ID3D12Device2>().ok().map(Device2)));
+    if *saved == raw {
+        device2.as_ref().map(|d| &d.0)
+    } else {
+        None
+    }
 }
 
 /// A graphics pipeline enabling the depth bounds test: `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
@@ -1033,6 +1405,7 @@ fn graphics_depth_bounds_pipeline(
     d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
     depth: D3D12_DEPTH_STENCIL_DESC1,
     name: &str,
+    use_blobs: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1077,13 +1450,13 @@ fn graphics_depth_bounds_pipeline(
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "graphics", use_blobs)
     } else {
         let mut stream = StreamGs {
             base,
             gs: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS, d.GS),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "graphics", use_blobs)
     }
 }
 
@@ -1104,8 +1477,10 @@ fn mesh_pipeline(
     ms: D3D12_SHADER_BYTECODE,
     ps: D3D12_SHADER_BYTECODE,
     g: &GraphicsState,
+    sample_mask: u32,
     depth_bounds: bool,
     name: &str,
+    use_blobs: bool,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
@@ -1128,7 +1503,7 @@ fn mesh_pipeline(
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
@@ -1139,7 +1514,7 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "mesh", use_blobs)
     };
     if depth_bounds {
         let mut stream = Stream {
@@ -1147,7 +1522,7 @@ fn mesh_pipeline(
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
             blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, host_blend(&g.blend, &g.targets)),
-            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
+            mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
@@ -1158,19 +1533,17 @@ fn mesh_pipeline(
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             ),
         };
-        stream_pipeline(device, &mut stream, name)
+        stream_pipeline(device, &mut stream, name, "mesh", use_blobs)
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
 }
 
-/// The bytes of shader code (none for an absent stage).
-fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
-    if code.pShaderBytecode.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: a translation's own bytes, alive while its shader is.
-    unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }.to_vec()
+/// The bytes of a stage's shader code, borrowed from its translation (none
+/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
+/// description at.
+fn code_slice(t: Option<&Translated>) -> &[u8] {
+    t.map_or(&[], |t| &t.host.dxil[..])
 }
 
 /// Whether host pipelines with identical root-signature descriptions on the
@@ -1420,6 +1793,36 @@ fn root_signature_in(
     Ok((root, blob))
 }
 
+fn quad_full_sample_mask_from(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether quad-mask PSO variants force `SampleMask = u32::MAX` instead of
+/// `g.sample_mask` (`VICTORY_QUAD_FULL_SAMPLE_MASK`, default `1`; `0` keeps the
+/// title's `g.sample_mask`).
+fn quad_full_sample_mask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = quad_full_sample_mask_from(
+            std::env::var("VICTORY_QUAD_FULL_SAMPLE_MASK").ok().as_deref(),
+        );
+        if !on {
+            tracing::info!(
+                "VICTORY_QUAD_FULL_SAMPLE_MASK=0: quad-mask PSO variants keep g.sample_mask instead of u32::MAX"
+            );
+        }
+        on
+    })
+}
+
+fn effective_pso_sample_mask(quad_masked: bool, title_sample_mask: u32, full_mask: bool) -> u32 {
+    if quad_masked && full_mask {
+        u32::MAX
+    } else {
+        title_sample_mask
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
@@ -1539,9 +1942,9 @@ mod tests {
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
         let name = super::super::library::name("mesh test", &root_blob, &[&ms, &ps], &g.describe());
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, g.sample_mask, false, &name, false).expect("made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, false, &name).expect("made again");
+        mesh_pipeline(&host.device, &root, code(&ms), code(&ps), &g, g.sample_mask, false, &name, false).expect("made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the mesh pipeline was compiled again instead of loaded from the library"
@@ -1678,10 +2081,10 @@ mod tests {
             &[&vs, &ps],
             &g.describe(),
         );
-        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        let pso = graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name, false)
             .expect("depth-bounds PSO made");
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
-        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
+        graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name, false)
             .expect("depth-bounds PSO made again");
         assert!(
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
@@ -1963,14 +2366,22 @@ mod tests {
                 root_uavs,
                 root_indexed_views: Vec::new(),
                 code_table: Vec::new(),
+                ray_queries: Default::default(),
+                half_views: Vec::new(),
+                half_accesses: 0,
+                slot_views: Vec::new(),
             },
             mesh_requires_link: false,
             threads: (hw == victory_shader::HwStage::Cs).then_some([1, 1, 1]),
             used: Vec::new(),
             tables: crate::draw::TablePlan::new(&[], &[]),
+            ls_plan: LsPlan::default(),
             stores,
             stores_by_address: false,
             writes: stores,
+            has_bvh: false,
+            bvh_skip_bit: u8::MAX,
+            wrapped_name: None,
             picks: Default::default(),
         }));
         Arc::new(Shader {
@@ -3104,5 +3515,103 @@ mod tests {
             LAYOUTS,
             "warm cache must hold exactly {LAYOUTS} unique layouts across {PSOS} PSOs"
         );
+    }
+
+    #[test]
+    fn borrowed_code_names_blobs_and_library_as_copied_code_did() {
+        let vs: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+        let ps: Vec<u8> = (0..777u32).map(|i| (i * 7 % 13) as u8).collect();
+        let copied = |code: Option<&[u8]>| -> Vec<u8> {
+            let desc = code.map_or(D3D12_SHADER_BYTECODE::default(), |c| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: c.as_ptr().cast(),
+                BytecodeLength: c.len(),
+            });
+            if desc.pShaderBytecode.is_null() {
+                return Vec::new();
+            }
+            // SAFETY: points at `code`, alive here.
+            unsafe { std::slice::from_raw_parts(desc.pShaderBytecode.cast::<u8>(), desc.BytecodeLength) }
+                .to_vec()
+        };
+        let root = [9u8, 8, 7];
+        let gs = [5u8; 33];
+        for (kind, code, state) in [
+            ("compute", vec![Some(&vs[..])], ""),
+            ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
+            ("graphics", vec![Some(&vs[..]), None], "state"),
+            ("mesh triangles", vec![Some(&ps[..]), Some(&vs[..])], "mesh state"),
+        ] {
+            let borrowed: Vec<&[u8]> = code.iter().map(|c| c.unwrap_or(&[])).collect();
+            let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
+            let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &borrowed, state),
+                super::super::blobs::name(kind, &root, &copies, state),
+                "blobs::name {kind}"
+            );
+            assert_eq!(
+                super::super::library::name(kind, &root, &borrowed, state),
+                super::super::library::name(kind, &root, &copies, state),
+                "library::name {kind}"
+            );
+            let mut with_gs = borrowed.clone();
+            with_gs.push(&gs);
+            let mut copies_gs = copies.clone();
+            copies_gs.push(&gs);
+            assert_eq!(
+                super::super::blobs::name(kind, &root, &with_gs, state),
+                super::super::blobs::name(kind, &root, &copies_gs, state),
+            );
+            assert_eq!(
+                super::super::library::name(kind, &root, &with_gs, state),
+                super::super::library::name(kind, &root, &copies_gs, state),
+            );
+        }
+        assert!(code_slice(None).is_empty());
+    }
+
+    #[test]
+    fn device2_is_cached_for_first_device_only() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4,
+        };
+        use windows::core::Interface;
+
+        let Some(host) = host() else {
+            return;
+        };
+        let cache: OnceLock<(usize, Option<Device2>)> = OnceLock::new();
+        let first = device2_in(&cache, &host.device).expect("ID3D12Device2");
+        let second = device2_in(&cache, &host.device).expect("cached ID3D12Device2");
+        assert!(std::ptr::eq(first, second));
+
+        if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+            && let Ok(adapter) = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }
+        {
+            let mut warp: Option<ID3D12Device> = None;
+            if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut warp) }.is_ok()
+                && let Some(warp) = warp
+                && warp.as_raw() != host.device.as_raw()
+            {
+                assert!(
+                    device2_in(&cache, &warp).is_none(),
+                    "another device must not receive the first device's cached ID3D12Device2"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn quad_full_sample_mask_flag_controls_masked_pso_sample_mask() {
+        assert!(quad_full_sample_mask_from(None));
+        assert!(quad_full_sample_mask_from(Some("1")));
+        assert!(!quad_full_sample_mask_from(Some("0")));
+        assert!(!quad_full_sample_mask_from(Some(" 0 ")));
+
+        assert_eq!(effective_pso_sample_mask(true, 0x3, true), u32::MAX);
+        assert_eq!(effective_pso_sample_mask(true, 0x3, false), 0x3);
+        assert_eq!(effective_pso_sample_mask(false, 0x3, true), 0x3);
+        assert_eq!(effective_pso_sample_mask(false, 0x3, false), 0x3);
     }
 }

@@ -497,13 +497,22 @@ fn dump_one(
     d: &D3D12_RESOURCE_DESC,
 ) {
     let Ok(list) = host.new_list() else { return };
+    let enh = crate::resource::enhanced_copy_of(texture);
     let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: an open list of ours and a live texture.
     let read = unsafe {
-        if state != copy {
-            crate::barstat::rb(&list.list, &[crate::host::transition(texture, state, copy)]);
-        }
+        let enh_back = if let Some(ref copy_ht) = enh {
+            let (there, back) =
+                crate::barriers::bracket(copy_ht, crate::barriers::ACCESS_COPY_SOURCE);
+            crate::barriers::record_textures(&list.list, &there);
+            back
+        } else {
+            if state != copy {
+                crate::barstat::rb(&list.list, &[crate::host::transition(texture, state, copy)]);
+            }
+            Vec::new()
+        };
         let read = read_back(&host.device, &list.list, texture);
         // The stencil plane of a depth-stencil target, which the title's
         // lighting reads (material class in the low bits; 0x08 "inside a
@@ -514,7 +523,9 @@ fn dump_one(
             && d.DepthOrArraySize == 1)
             .then(|| read_back_of(&host.device, &list.list, texture, 1))
             .flatten();
-        if state != copy {
+        if enh.is_some() {
+            crate::barriers::record_textures(&list.list, &enh_back);
+        } else if state != copy {
             crate::barstat::rb(&list.list, &[crate::host::transition(texture, copy, state)]);
         }
         (read, stencil)

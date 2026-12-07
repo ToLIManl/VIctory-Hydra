@@ -83,6 +83,7 @@ fn library_dir() -> Option<PathBuf> {
 /// library's file there, so that two runs sharing it do not write one
 /// temporary file at once. Tried for `wait`; `None` if another run still
 /// holds it.
+#[allow(clippy::incompatible_msrv)]
 fn writer(dir: &std::path::Path, wait: std::time::Duration) -> Option<std::fs::File> {
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join(LOCK_FILE)).ok()?;
     let began = std::time::Instant::now();
@@ -242,6 +243,12 @@ impl Blob {
     /// The library file in `dir`: a library a save left beside it
     /// ([`NEXT_FILE`]) takes its place first, unless another run is saving.
     fn of(dir: &std::path::Path) -> Blob {
+        let drop_stale = drop_stale_library();
+        let stamp = if drop_stale { current_translator_stamp() } else { String::new() };
+        Self::of_with(dir, drop_stale, &stamp)
+    }
+
+    fn of_with(dir: &std::path::Path, drop_stale: bool, current_stamp: &str) -> Blob {
         let path = dir.join(LIBRARY_FILE);
         let next = dir.join(NEXT_FILE);
         if next.exists()
@@ -249,6 +256,35 @@ impl Blob {
             && std::fs::rename(&next, &path).is_err()
         {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
+        }
+        if drop_stale && (path.exists() || next.exists()) {
+            let stamp_path = dir.join(TRANSLATOR_FILE);
+            let existing_len = std::fs::metadata(&path)
+                .map_or(0, |m| m.len())
+                .max(std::fs::metadata(&next).map_or(0, |m| m.len()));
+            let saved_stamp = std::fs::read_to_string(&stamp_path).ok();
+            let stale = match saved_stamp.as_deref() {
+                Some(saved) => saved.trim() != current_stamp.trim(),
+                None => existing_len > UNSTAMPED_KEEP_MAX,
+            };
+            if stale {
+                if let Some(_lock) = writer(dir, std::time::Duration::ZERO) {
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&next);
+                    let _ = write_atomically(&stamp_path, current_stamp.as_bytes());
+                }
+                tracing::info!(
+                    path = %path.display(),
+                    bytes = existing_len,
+                    "stale host pipeline library discarded; starting an empty one (VICTORY_DROP_STALE_LIBRARY=1)"
+                );
+                return Blob::None;
+            }
+            if saved_stamp.is_none()
+                && let Some(_lock) = writer(dir, std::time::Duration::ZERO)
+            {
+                let _ = write_atomically(&stamp_path, current_stamp.as_bytes());
+            }
         }
         if mapped()
             && let Some(file) = Mapped::open(&path)
@@ -359,6 +395,20 @@ fn static_samplers_kept() -> Option<bool> {
     *ON.get_or_init(|| {
         std::env::var("VICTORY_LIBRARY_STATIC_SAMPLERS").ok().map(|v| v.trim() == "1")
     })
+}
+
+/// Returns `true` when the current thread is building a pipeline with unprimed
+/// static samplers that MUST NOT be loaded from or stored in disk caches
+/// (`blobs` or `library`) because NVIDIA drivers embed process-local static
+/// sampler table indices into compiled PSOs.
+pub(super) fn skip_cache_for_static_samplers() -> bool {
+    STATIC_SAMPLERS.get()
+}
+
+/// Calls `f` with the current thread's primed static-sampler places tag
+/// (empty if none or unprimed), for mixing into `blobs::name`.
+pub(super) fn with_static_sampler_places<R>(f: impl FnOnce(&str) -> R) -> R {
+    PLACES.with(|p| f(&p.borrow()))
 }
 
 /// Names the pipeline this thread makes next.
@@ -595,7 +645,26 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 const NEXT_FILE: &str = "host-pipelines.next";
 /// Held locked by the run writing the library ([`writer`]).
 const LOCK_FILE: &str = "host-pipelines.lock";
+/// Sidecar storing the `shader_cache::translation()` hex digest of the build
+/// and settings that wrote [`LIBRARY_FILE`] (`VICTORY_DROP_STALE_LIBRARY=1`).
+const TRANSLATOR_FILE: &str = "host-pipelines.translator";
+/// Unstamped `host-pipelines.bin` files larger than 64 MiB are discarded when
+/// `VICTORY_DROP_STALE_LIBRARY=1` is enabled.
+const UNSTAMPED_KEEP_MAX: u64 = 64 << 20;
 const EARLY_FILE: &str = "early-pipelines.txt";
+
+/// `VICTORY_DROP_STALE_LIBRARY=1` (off by default): discards `host-pipelines.bin`
+/// when `host-pipelines.translator` mismatches the current shader translation
+/// hash (or is missing on a library already `> 64 MiB`), and writes the stamp
+/// alongside every library save.
+pub(super) fn drop_stale_library() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DROP_STALE_LIBRARY").is_some_and(|v| v == "1"))
+}
+
+pub(super) fn current_translator_stamp() -> String {
+    blake3::Hash::from_bytes(crate::shader_cache::translation()).to_hex().to_string()
+}
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -773,7 +842,7 @@ fn load_sharded(
     let copies = shards(library);
     let at = shard_of(text, copies.len() + 1);
     let done = SHARD_LOADS[at].fetch_add(1, Ordering::Relaxed) + 1;
-    if done % 500 == 0 {
+    if done.is_multiple_of(500) {
         let per: Vec<u64> = (0..=copies.len()).map(|i| SHARD_LOADS[i].load(Ordering::Relaxed)).collect();
         tracing::info!(?per, missed = SHARD_MISSES.load(Ordering::Relaxed), "host pipeline library shard loads");
     }
@@ -1337,7 +1406,23 @@ fn zeroed(n: usize) -> Option<Vec<u8>> {
 /// stay: the rest read as zeros). Where a system refuses, the new library
 /// is left beside it as [`NEXT_FILE`] for the next start.
 fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Result<()> {
-    std::fs::rename(tmp, dir.join(LIBRARY_FILE)).or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))
+    let write_stamp = drop_stale_library();
+    let stamp = if write_stamp { current_translator_stamp() } else { String::new() };
+    replace_library_with(dir, tmp, write_stamp, &stamp)
+}
+
+fn replace_library_with(
+    dir: &std::path::Path,
+    tmp: &std::path::Path,
+    write_stamp: bool,
+    stamp: &str,
+) -> std::io::Result<()> {
+    std::fs::rename(tmp, dir.join(LIBRARY_FILE))
+        .or_else(|_| std::fs::rename(tmp, dir.join(NEXT_FILE)))?;
+    if write_stamp {
+        let _ = write_atomically(&dir.join(TRANSLATOR_FILE), stamp.as_bytes());
+    }
+    Ok(())
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
@@ -1759,5 +1844,53 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn drop_stale_library_keeps_matching_stamp_drops_mismatch_or_huge_unstamped_and_is_noop_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let stamp_path = dir.path().join(TRANSLATOR_FILE);
+
+        // 1. Default `=0` (`drop_stale = false`) never drops even on mismatch or > 64 MiB unstamped.
+        std::fs::write(&path, b"legacy-pso-blob").unwrap();
+        std::fs::write(&stamp_path, b"old-translator-hash").unwrap();
+        assert_eq!(Blob::of_with(dir.path(), false, "new-translator-hash").bytes(), b"legacy-pso-blob");
+        assert!(path.exists());
+
+        // 2. Enabled (`drop_stale = true`) with matching stamp keeps the library.
+        std::fs::write(&stamp_path, b"stamp-v1\n").unwrap();
+        assert_eq!(Blob::of_with(dir.path(), true, "stamp-v1").bytes(), b"legacy-pso-blob");
+        assert!(path.exists());
+
+        // 3. Enabled (`drop_stale = true`) with mismatched stamp drops the file and updates the stamp.
+        assert!(matches!(Blob::of_with(dir.path(), true, "stamp-v2"), Blob::None));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "stamp-v2");
+
+        // 4. `replace_library_with(..., true, ...)` writes both `host-pipelines.bin` and `.translator`.
+        let tmp = dir.path().join("host-pipelines.tmp");
+        std::fs::write(&tmp, b"fresh-pso-blob").unwrap();
+        replace_library_with(dir.path(), &tmp, true, "stamp-v3").unwrap();
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "stamp-v3");
+        assert_eq!(Blob::of_with(dir.path(), true, "stamp-v3").bytes(), b"fresh-pso-blob");
+
+        // 5. Missing `.translator` on a small (`<= 64 MiB`) library keeps it and stamps `.translator`.
+        std::fs::remove_file(&stamp_path).unwrap();
+        assert_eq!(Blob::of_with(dir.path(), true, "stamp-v4").bytes(), b"fresh-pso-blob");
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "stamp-v4");
+
+        // 6. Missing `.translator` on a `> 64 MiB` library drops it when `=1`, but keeps it when `=0`.
+        std::fs::remove_file(&stamp_path).unwrap();
+        {
+            let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            f.set_len(UNSTAMPED_KEEP_MAX + 4096).unwrap();
+        }
+        let kept = Blob::of_with(dir.path(), false, "stamp-v5");
+        assert_eq!(kept.bytes().len() as u64, UNSTAMPED_KEEP_MAX + 4096);
+        drop(kept);
+        assert!(matches!(Blob::of_with(dir.path(), true, "stamp-v5"), Blob::None));
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(&stamp_path).unwrap(), "stamp-v5");
     }
 }

@@ -181,6 +181,19 @@ fn kept() -> u64 {
 /// in `host.rs`). The sweep calls this with the others.
 pub(super) fn trim() {
     let floor = if crate::residency::critical_commit() { 0 } else { 16 << 20 };
+    if crate::host::sweeper::b2_stall_fix() {
+        let mut freed = Vec::new();
+        {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
+                freed.push(spare.remove(0));
+            }
+        }
+        if !freed.is_empty() {
+            crate::host::release::dispatch_one(freed);
+        }
+        return;
+    }
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     while spare.iter().map(|m| m.size).sum::<u64>() > floor && !spare.is_empty() {
         spare.remove(0);
@@ -212,6 +225,234 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
+const LEAST: u64 = 8 << 20;
+const DOUBLE_UP_TO: u64 = 128 << 20;
+const STEP: u64 = 32 << 20;
+const BIG: u64 = 256 << 20;
+
+/// By doubles up to 128 MiB so steady submissions reuse spares; in 32 MiB steps
+/// up to 256 MiB; and in 64 KiB steps above 256 MiB (not kept in [`SPARE`]).
+fn made_for(size: u64) -> u64 {
+    let size = size.max(LEAST);
+    if size <= DOUBLE_UP_TO {
+        size.next_power_of_two()
+    } else if size <= BIG {
+        size.next_multiple_of(STEP)
+    } else {
+        size.next_multiple_of(64 << 10)
+    }
+}
+
+/// The most send memory one buffer of a submission's sends is made at
+/// (`VICTORY_SEND_MOST_MB`, in MiB, at least 8; unset or `0`: disabled /
+/// unchanged), as the bytes a piece may plan ([`budget`]).
+fn most() -> Option<u64> {
+    static MOST: OnceLock<Option<u64>> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = most_from(std::env::var("VICTORY_SEND_MOST_MB").ok().as_deref());
+        if let Some(budget) = most {
+            tracing::info!(
+                budget_mib = budget >> 20,
+                made_mib = made_for(budget) >> 20,
+                "a submission's sends go in pieces through one buffer of at most this (VICTORY_SEND_MOST_MB)"
+            );
+        }
+        most
+    })
+}
+
+/// [`most`] from the switch's value: the MiB count (at least [`LEAST`]'s),
+/// as a [`budget`]; `None` when unset, `0`, or unreadable.
+fn most_from(value: Option<&str>) -> Option<u64> {
+    let mib: u64 = value?.trim().parse().ok()?;
+    if mib == 0 {
+        return None;
+    }
+    Some(budget(mib.saturating_mul(1 << 20).max(LEAST)))
+}
+
+/// The bytes a piece may plan so that [`made_for`] allocates at most `most`
+/// bytes: a power of two below [`DOUBLE_UP_TO`], whole [`STEP`]s up to [`BIG`],
+/// and whole 64 KiB multiples past [`BIG`]. `most` is clamped to at least [`LEAST`].
+fn budget(most: u64) -> u64 {
+    let most = most.max(LEAST);
+    if most < DOUBLE_UP_TO {
+        1 << most.ilog2()
+    } else if most <= BIG {
+        most / STEP * STEP
+    } else {
+        most / (64 << 10) * (64 << 10)
+    }
+}
+
+/// Whether a submission's sends may go in pieces ([`most`]), ensuring [`Ahead`]
+/// is initialized first.
+fn may_cut(host: &Host) -> bool {
+    !upcheck::on()
+        && !split2::check()
+        && !(relay() && relay_copy() && host.relay_copying().is_none())
+        && ahead_ready(host)
+}
+
+/// A long run is split at a piece boundary only if both halves remain at least
+/// [`CUT_LEAST`] bytes so neither half turns into scatter crumbs; otherwise the
+/// run starts the next piece.
+const CUT_LEAST: usize = 64 << 10;
+
+/// One piece of a submission's sends ([`cut`]): for each copy in dirty-list
+/// order, the slice of ranges sent in this piece.
+#[derive(Debug, Default, PartialEq)]
+struct Piece {
+    ranges: Vec<(usize, usize)>,
+    /// Copy `i`'s ranges end at `ends[i]` in `ranges` (and start at `ends[i - 1]`).
+    ends: Vec<usize>,
+    /// Send memory planned by [`plan_dirty_ranges`] for this piece.
+    used: u64,
+}
+
+impl Piece {
+    fn of(&self, i: usize) -> &[(usize, usize)] {
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.ranges[start..self.ends[i]]
+    }
+
+    fn copies(&self) -> impl ExactSizeIterator<Item = &[(usize, usize)]> {
+        (0..self.ends.len()).map(|i| self.of(i))
+    }
+
+    fn reach(&mut self, i: usize) {
+        if self.ends.len() < i {
+            self.ends.resize(i, self.ranges.len());
+        }
+    }
+
+    fn close(mut self, copies: usize, used: u64) -> Self {
+        self.reach(copies);
+        self.used = used;
+        self
+    }
+}
+
+/// Cuts each copy's ordered dirty ranges into pieces whose plans use at most
+/// `budget` bytes of send memory each. Short word runs (scatter pairs) stay
+/// whole; every dirty byte appears in exactly one piece in order.
+fn cut<'a>(dirty: impl ExactSizeIterator<Item = &'a [(usize, usize)]>, budget: u64) -> Vec<Piece> {
+    let copies = dirty.len();
+    let mut pieces = Vec::new();
+    let mut piece = Piece::default();
+    let (mut done, mut runs, mut words) = (0u64, 0u64, 0u64);
+    let pairs = |words: u64| (words * 8).next_multiple_of(16);
+    for (i, ranges) in dirty.enumerate() {
+        for &(a, b) in ranges {
+            let mut a = a;
+            while a < b {
+                let len = b - a;
+                let used = done + runs + pairs(words);
+                let empty = piece.ranges.is_empty();
+                let take = if short(a, len) {
+                    let w = (len / 4) as u64;
+                    (done + runs + pairs(words + w) <= budget || empty).then(|| {
+                        words += w;
+                        len
+                    })
+                } else {
+                    let need = (len as u64).next_multiple_of(16);
+                    let room = budget.saturating_sub(used);
+                    if need <= room {
+                        runs += need;
+                        Some(len)
+                    } else if (room as usize >= CUT_LEAST && len - room as usize >= CUT_LEAST) || empty {
+                        let part = (room as usize).min(len);
+                        runs += (part as u64).next_multiple_of(16);
+                        Some(part)
+                    } else {
+                        None
+                    }
+                };
+                match take {
+                    Some(n) => {
+                        piece.reach(i);
+                        piece.ranges.push((a, a + n));
+                        a += n;
+                    }
+                    None => {
+                        pieces.push(std::mem::take(&mut piece).close(copies, used));
+                        (done, runs, words) = (0, 0, 0);
+                    }
+                }
+            }
+        }
+        done += runs + pairs(words);
+        (runs, words) = (0, 0);
+    }
+    if !piece.ranges.is_empty() || pieces.is_empty() {
+        pieces.push(piece.close(copies, done));
+    }
+    pieces
+}
+
+/// Telemetry since the last frame-rate line for submissions cut into pieces
+/// (`[submissions, pieces, bytes_planned, waited_us, largest_buffer_bytes]`).
+pub(super) static PIECES: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Command list and fence used to send non-final pieces ahead on the direct queue.
+struct Ahead {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+// SAFETY: free-threaded D3D12 objects accessed exclusively under [`AHEAD`]'s mutex.
+unsafe impl Send for Ahead {}
+
+static AHEAD: Mutex<Option<Option<Ahead>>> = Mutex::new(None);
+
+fn ahead_ready(host: &Host) -> bool {
+    let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    ahead
+        .get_or_insert_with(|| {
+            // SAFETY: plain D3D12 object creation on our live device.
+            let made = unsafe {
+                (|| -> windows::core::Result<Ahead> {
+                    let allocator: ID3D12CommandAllocator =
+                        host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None,
+                    )?;
+                    list.Close()?;
+                    let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    Ok(Ahead {
+                        allocator,
+                        list,
+                        fence,
+                        value: 0,
+                    })
+                })()
+            };
+            match made {
+                Ok(ahead) => {
+                    name(&ahead.list, || {
+                        "victory: pieces of a submission's sends (VICTORY_SEND_MOST_MB)".into()
+                    });
+                    Some(ahead)
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "no list for pieces of a submission's sends: they stay whole (VICTORY_SEND_MOST_MB)"
+                    );
+                    None
+                }
+            }
+        })
+        .is_some()
+}
+
 fn memory(host: &Host, size: u64) -> Option<Memory> {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
@@ -220,14 +461,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles up to 128 MiB so steady submissions reuse spares; above that
-    // round to 32 MiB instead of doubling (avoiding a 4 GiB allocation on a
-    // 2.1 GiB first-frame VRAM window burst).
-    let size = if size <= 128 << 20 {
-        size.max(8 << 20).next_power_of_two()
-    } else {
-        size.next_multiple_of(32 << 20)
-    };
+    let size = made_for(size);
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -282,7 +516,7 @@ pub(super) struct Own {
 /// recorded).
 fn beside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_BESIDE") && !super::split2::check())
 }
 
 pub(super) fn beside_on() -> bool {
@@ -348,20 +582,27 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
     (pieces, tasks)
 }
 
-/// Takes what `dirty` sends up out of the CPU sides.
-pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
-    let began = std::time::Instant::now();
-    pass(host)?;
-    // Runs of whole words of the copy: only those are pairs. (A byte beside
-    // them in a word may be the card's.)
-    let short = |&(a, b): &(usize, usize)| short(a, b - a);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlanSummary {
+    used: u64,
+    total_run_bytes: u64,
+    total_moves: usize,
+    total_pair_words: u64,
+}
+
+fn plan_dirty_ranges<'a>(
+    dirty_ranges: impl ExactSizeIterator<Item = &'a [(usize, usize)]>,
+    copies: &mut Vec<Copy>,
+    chunk_plans: &mut Vec<(usize, usize, usize, u64)>,
+) -> PlanSummary {
+    copies.clear();
+    chunk_plans.clear();
+    copies.reserve(dirty_ranges.len());
     let mut at = 0u64;
-    let mut copies = Vec::with_capacity(dirty.len());
-    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
     let mut total_run_bytes = 0u64;
     let mut total_moves = 0usize;
     let mut total_pair_words = 0u64;
-    for (dirty_idx, (_, ranges)) in dirty.iter().enumerate() {
+    for (dirty_idx, ranges) in dirty_ranges.enumerate() {
         let mut runs = Vec::new();
         let mut words = 0usize;
         let mut chunk_start = 0usize;
@@ -369,7 +610,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         let mut chunk_rel_words = 0usize;
         for (idx, &(a, b)) in ranges.iter().enumerate() {
             let len = b - a;
-            if short(&(a, b)) {
+            if short(a, len) {
                 let w = len / 4;
                 words += w;
                 chunk_words += w;
@@ -392,35 +633,50 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
         copies.push(Copy { runs, pairs: (at, words as u32) });
         at += (words as u64 * 8).next_multiple_of(16);
     }
-    if at == 0 {
-        return None;
+    PlanSummary {
+        used: at,
+        total_run_bytes,
+        total_moves,
+        total_pair_words,
     }
-    let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_moves);
-    for ((shadow, _), copy) in dirty.iter().zip(&copies) {
+}
+
+/// Fills upload memory at `into` according to `copies` and `chunk_plans`.
+///
+/// # Safety
+/// `into` has at least `summary.used` writable bytes, and `src_ptr(i)` points to
+/// the mapped CPU side covering every range returned by `ranges_of(i)`.
+unsafe fn fill<'r>(
+    copies: &[Copy],
+    summary: PlanSummary,
+    chunk_plans: &[(usize, usize, usize, u64)],
+    ranges_of: &(dyn Fn(usize) -> &'r [(usize, usize)] + Sync),
+    src_ptr: &(dyn Fn(usize) -> usize + Sync),
+    into: usize,
+    beside: bool,
+) -> Option<crate::shadow::Beside> {
+    let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(summary.total_moves);
+    for (i, copy) in copies.iter().enumerate() {
         if !copy.runs.is_empty() {
-            let from = shadow.card_data() as usize;
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            let from = src_ptr(i);
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, into + to as usize, n)));
         }
     }
-    let work: Vec<(usize, &[(usize, usize)], usize)> = chunk_plans
-        .into_iter()
-        .map(|(dirty_idx, start, end, rel_bytes)| {
-            let (shadow, ranges) = &dirty[dirty_idx];
-            let from = shadow.card_data() as usize;
-            let to = memory.data + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
+    let work: Vec<(usize, &'r [(usize, usize)], usize)> = chunk_plans
+        .iter()
+        .map(|&(dirty_idx, start, end, rel_bytes)| {
+            let from = src_ptr(dirty_idx);
+            let ranges = ranges_of(dirty_idx);
+            let to = into + copies[dirty_idx].pairs.0 as usize + rel_bytes as usize;
             (from, &ranges[start..end], to)
         })
         .collect();
     let run_scatter = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+        for &(a, b) in ranges.iter().filter(|&&(a, b)| short(a, b - a)) {
             for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
+                // SAFETY: inside the copy's CPU-side mapping and inside `into`'s pair slot.
                 unsafe {
                     let word = ((from + offset) as *const u32).read_unaligned();
                     to.write([offset as u32, word]);
@@ -429,10 +685,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             }
         }
     };
-    STATS[0].fetch_add(total_run_bytes, Ordering::Relaxed);
+    STATS[0].fetch_add(summary.total_run_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
-    let beside = beside();
-    let parallelize_copies = parallel_copy_work(beside, moves.len(), total_run_bytes, !work.is_empty());
+    let parallelize_copies = parallel_copy_work(beside, moves.len(), summary.total_run_bytes, !work.is_empty());
     let mut copying = None;
     if parallelize_copies {
         let (copy_pieces, copy_tasks) = pack_copy_tasks(&moves);
@@ -444,8 +699,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             } else {
                 let (lo, hi) = copy_tasks[i - n_scatter];
                 for &(from, to, len) in &copy_pieces[lo..hi] {
-                    // SAFETY: disjoint non-overlapping destination slices in
-                    // `memory.data` and read-only CPU-side source mappings.
+                    // SAFETY: disjoint non-overlapping destination slices in `into` and mapped CPU-side sources.
                     unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
                 }
             }
@@ -467,17 +721,146 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow:
             copying = Some(crate::shadow::copy_beside(moves));
         } else {
             for &(from, to, len) in &moves {
-                // SAFETY: inside the CPU-side mapping and `memory.data`.
+                // SAFETY: inside the CPU-side mapping and `into`.
                 unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
             }
         }
     }
-    STATS[2].fetch_add(total_pair_words, Ordering::Relaxed);
+    STATS[2].fetch_add(summary.total_pair_words, Ordering::Relaxed);
+    copying
+}
+
+/// Takes what `dirty` sends up out of the CPU sides.
+pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)]) -> Option<Own> {
+    let began = std::time::Instant::now();
+    pass(host)?;
+    let mut copies = Vec::with_capacity(dirty.len());
+    let mut chunk_plans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let summary = plan_dirty_ranges(
+        dirty.iter().map(|(_, ranges)| ranges.as_slice()),
+        &mut copies,
+        &mut chunk_plans,
+    );
+    if summary.used == 0 {
+        return None;
+    }
+    let pieces = match most() {
+        Some(budget) if summary.used > budget && may_cut(host) => {
+            cut(dirty.iter().map(|(_, ranges)| ranges.as_slice()), budget)
+        }
+        _ => Vec::new(),
+    };
+    if pieces.len() > 1 {
+        let size = pieces.iter().map(|p| p.used).max().unwrap_or(summary.used);
+        let memory = memory(host, size)?;
+        let mut own = Own {
+            memory,
+            copies,
+            used: 0,
+            copying: std::sync::Mutex::new(None),
+        };
+        let waited = own.in_pieces(host, dirty, &pieces, &mut chunk_plans);
+        STATS[3].fetch_add(
+            began.elapsed().saturating_sub(waited).as_micros() as u64,
+            Ordering::Relaxed,
+        );
+        return Some(own);
+    }
+    let memory = memory(host, summary.used)?;
+    // SAFETY: `memory.data` has room for `summary.used` bytes; `dirty` ranges lie inside `card_data()`.
+    let copying = unsafe {
+        fill(
+            &copies,
+            summary,
+            &chunk_plans,
+            &|i| dirty[i].1.as_slice(),
+            &|i| dirty[i].0.card_data() as usize,
+            memory.data,
+            beside(),
+        )
+    };
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies, used: at, copying: std::sync::Mutex::new(copying) })
+    Some(Own {
+        memory,
+        copies,
+        used: summary.used,
+        copying: std::sync::Mutex::new(copying),
+    })
 }
 
 impl Own {
+    /// Sends `pieces[..len - 1]` sequentially through `self.memory` on [`Ahead`]'s
+    /// command list, waiting on `ahead.fence` after each, and leaves the final
+    /// piece in `self` for `Host::card_record`.
+    fn in_pieces(
+        &mut self,
+        host: &Host,
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+        pieces: &[Piece],
+        chunk_plans: &mut Vec<(usize, usize, usize, u64)>,
+    ) -> std::time::Duration {
+        wait_sent();
+        let mut guard = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(ahead)) = guard.as_mut() else {
+            fail(format_args!(
+                "a submission's sends in pieces with no list to send them (VICTORY_SEND_MOST_MB)"
+            ));
+        };
+        let mut waited = std::time::Duration::ZERO;
+        for (n, piece) in pieces.iter().enumerate() {
+            let summary = plan_dirty_ranges(piece.copies(), &mut self.copies, chunk_plans);
+            // SAFETY: `self.memory` was allocated for the largest piece (`>= summary.used`),
+            // and `piece`'s ranges are sub-ranges of `dirty` inside each shadow's `card_data()`.
+            let left = unsafe {
+                fill(
+                    &self.copies,
+                    summary,
+                    chunk_plans,
+                    &|i| piece.of(i),
+                    &|i| dirty[i].0.card_data() as usize,
+                    self.memory.data,
+                    false,
+                )
+            };
+            if let Some(left) = left {
+                left.join();
+            }
+            self.used = summary.used;
+            if n + 1 == pieces.len() {
+                break;
+            }
+            // SAFETY: `ahead.list`'s prior run completed via `ahead.fence`; `self.memory`
+            // holds this piece's data until the fence wait completes below.
+            let sent = unsafe {
+                (|| -> windows::core::Result<()> {
+                    ahead.allocator.Reset()?;
+                    ahead.list.Reset(&ahead.allocator, None)?;
+                    self.record(host, &ahead.list, dirty, |_| false, None, |_| false);
+                    ahead.list.Close()?;
+                    before_send(&host.queue);
+                    host.queue.ExecuteCommandLists(&[Some(ahead.list.cast()?)]);
+                    ahead.value += 1;
+                    host.queue.Signal(&ahead.fence, ahead.value)?;
+                    let waiting = std::time::Instant::now();
+                    ahead.fence.SetEventOnCompletion(ahead.value, HANDLE::default())?;
+                    waited += waiting.elapsed();
+                    Ok(())
+                })()
+            };
+            if let Err(e) = sent {
+                fail(format_args!(
+                    "a piece of a submission's sends could not go to the card ({e}) (VICTORY_SEND_MOST_MB)"
+                ));
+            }
+        }
+        PIECES[0].fetch_add(1, Ordering::Relaxed);
+        PIECES[1].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        PIECES[2].fetch_add(pieces.iter().map(|p| p.used).sum(), Ordering::Relaxed);
+        PIECES[3].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        PIECES[4].fetch_max(self.memory.size, Ordering::Relaxed);
+        waited
+    }
+
     /// Used extent, including the packed scatter pairs, for the copy queue
     /// (the long runs copied first, [`Own::copied`]).
     pub(super) fn source(&self) -> (&ID3D12Resource, u64) {
@@ -509,6 +892,7 @@ impl Own {
         dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
         looked: impl Fn(&Shadow) -> bool,
         from: Option<&ID3D12Resource>,
+        hashed: impl Fn(&Shadow) -> bool,
     ) {
         let source = from.unwrap_or(&self.memory.buffer);
         let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -527,7 +911,7 @@ impl Own {
                 }
                 state = Some(write);
             }
-            let hashed = shadow.card_has_before();
+            let hashed = hashed(shadow);
             if let Some(was) = state
                 && hashed
                 && (!copy.runs.is_empty() || copy.pairs.1 > 0)
@@ -570,6 +954,46 @@ impl Own {
     pub(super) fn memory(self) -> Memory {
         self.copied();
         self.memory
+    }
+
+    /// `VICTORY_SPLIT_CHECK=1` ([`super::split2::check`]): the bytes this
+    /// submission sends, as they are now (when it is prepared), to be
+    /// compared with what the card is given ([`Own::changed_since`]). Up to
+    /// 64 MiB; a bigger send is not checked.
+    pub(super) fn seal(&self) -> Option<Vec<u8>> {
+        self.copied();
+        let used = usize::try_from(self.used).ok().filter(|&n| n <= 64 << 20)?;
+        // SAFETY: the memory's mapping, `used` bytes of it written by the take.
+        Some(unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, used) }.to_vec())
+    }
+
+    /// Of [`Own::seal`]'s bytes: the first that is no longer as it was, as
+    /// the copy of `dirty` it goes to (its index) and the offset in that copy
+    /// (for a pair: the word it stores); and how many bytes differ.
+    pub(super) fn changed_since(
+        &self,
+        sealed: &[u8],
+        dirty: &[(std::sync::Arc<Shadow>, crate::shadow::DirtyRanges)],
+    ) -> Option<(Option<(usize, usize)>, usize)> {
+        // SAFETY: as in `seal`; the memory is the submission's until it has run.
+        let now = unsafe { std::slice::from_raw_parts(self.memory.data as *const u8, sealed.len()) };
+        let differ = super::split2::differing(sealed, now)?;
+        let first = differ.0 as u64;
+        let mut at = None;
+        for (i, copy) in self.copies.iter().enumerate().take(dirty.len()) {
+            if let Some(&(a, from, _)) = copy.runs.iter().find(|&&(_, from, n)| (from..from + n as u64).contains(&first)) {
+                at = Some((i, a + (first - from) as usize));
+                break;
+            }
+            let (p, words) = copy.pairs;
+            if (p..p + u64::from(words) * 8).contains(&first) {
+                let pair = ((first - p) / 8 * 8 + p) as usize;
+                let word = sealed.get(pair..pair + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+                at = Some((i, word as usize));
+                break;
+            }
+        }
+        Some((at, differ.1))
     }
 }
 
@@ -655,6 +1079,225 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_most_is_read_in_mib_and_no_memory_is_made_past_it() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert_eq!(most_from(None), None);
+        assert_eq!(most_from(Some("")), None);
+        assert_eq!(most_from(Some("0")), None);
+        assert_eq!(most_from(Some("lots")), None);
+        assert_eq!(most_from(Some("-5")), None);
+        assert_eq!(most_from(Some("1")), Some(LEAST));
+        assert_eq!(most_from(Some("8")), Some(8 * MIB));
+        assert_eq!(most_from(Some("48")), Some(32 * MIB));
+        assert_eq!(most_from(Some("100")), Some(64 * MIB));
+        assert_eq!(most_from(Some("128")), Some(128 * MIB));
+        assert_eq!(most_from(Some("200")), Some(192 * MIB));
+        assert_eq!(most_from(Some("256")), Some(256 * MIB));
+        assert_eq!(most_from(Some(" 256 ")), Some(256 * MIB));
+        assert_eq!(most_from(Some("300")), Some(300 * MIB));
+        assert!(most_from(Some("18446744073709551615")).is_some());
+
+        let mut limit = LEAST;
+        while limit <= 4 * GIB {
+            let b = budget(limit);
+            assert!(made_for(b) <= limit, "limit {limit}: made {}", made_for(b));
+            assert!(b >= LEAST && b > limit / 2, "limit {limit}: budget {b}");
+            assert!(b.is_multiple_of(16));
+            limit += 3 * MIB + 4097;
+        }
+    }
+
+    struct Shapes(u64);
+
+    impl Shapes {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> usize {
+            (self.next() % n.max(1)) as usize
+        }
+
+        fn dirty(&mut self, copies: usize, size: usize, long: usize) -> Vec<Vec<(usize, usize)>> {
+            (0..copies)
+                .map(|_| {
+                    let mut ranges = Vec::new();
+                    if self.below(6) == 0 {
+                        return ranges;
+                    }
+                    let mut at = self.below(64) * 4;
+                    while at < size {
+                        let len = match self.below(10) {
+                            0..=3 => (1 + self.below(64)) * 4,
+                            4 => 1 + self.below(13),
+                            5..=7 => 257 + self.below(64 << 10),
+                            8 => self.below(long as u64 * 3),
+                            _ => (1 + self.below(4)) * long,
+                        }
+                        .max(1);
+                        let end = (at + len).min(size);
+                        ranges.push((at, end));
+                        at = end + 1 + self.below(4096);
+                    }
+                    ranges
+                })
+                .collect()
+        }
+    }
+
+    fn joined_again(pieces: &[Piece], copies: usize) -> Vec<Vec<(usize, usize)>> {
+        let mut all: Vec<Vec<(usize, usize)>> = vec![Vec::new(); copies];
+        for piece in pieces {
+            assert_eq!(piece.ends.len(), copies);
+            for (i, ranges) in piece.copies().enumerate() {
+                for &(a, b) in ranges {
+                    assert!(a < b, "an empty range in a piece");
+                    match all[i].last_mut() {
+                        Some(last) if last.1 == a => last.1 = b,
+                        Some(last) => {
+                            assert!(last.1 < a, "copy {i}: ranges out of order across pieces");
+                            all[i].push((a, b));
+                        }
+                        None => all[i].push((a, b)),
+                    }
+                }
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_cut_sends_every_byte_once_in_order_and_no_piece_past_its_budget() {
+        const MIB: u64 = 1 << 20;
+        let mut shapes = Shapes(0x9e37_79b9_7f4a_7c15);
+        let mut copies_buf = Vec::new();
+        let mut chunk_plans = Vec::new();
+        let mut cut_any = 0;
+        for round in 0..40 {
+            let budget = [LEAST, 16 * MIB, 64 * MIB, MIB, 256 << 10][round % 5];
+            let copies = 1 + shapes.below(24);
+            let size = 64 + shapes.below(16 << 20);
+            let dirty = shapes.dirty(copies, size, (budget as usize) / 3);
+            let whole = plan_dirty_ranges(dirty.iter().map(Vec::as_slice), &mut copies_buf, &mut chunk_plans);
+            let pieces = cut(dirty.iter().map(Vec::as_slice), budget);
+            assert!(!pieces.is_empty());
+            if whole.used <= budget {
+                assert_eq!(pieces.len(), 1);
+                assert_eq!(pieces[0].used, whole.used);
+            } else {
+                assert!(pieces.len() > 1);
+                cut_any += 1;
+            }
+            let mut sent_bytes = 0;
+            for piece in &pieces {
+                let planned = plan_dirty_ranges(piece.copies(), &mut copies_buf, &mut chunk_plans);
+                assert_eq!(planned.used, piece.used);
+                assert!(piece.used <= budget);
+                assert!(!piece.ranges.is_empty() || dirty.iter().all(Vec::is_empty));
+                sent_bytes += planned.total_run_bytes + planned.total_pair_words * 4;
+            }
+            assert_eq!(joined_again(&pieces, copies), dirty);
+            let dirty_bytes: u64 = dirty.iter().flatten().map(|&(a, b)| (b - a) as u64).sum();
+            assert_eq!(sent_bytes, dirty_bytes);
+        }
+        assert!(cut_any >= 8);
+    }
+
+    #[test]
+    fn a_run_longer_than_a_piece_is_cut_into_full_pieces() {
+        let budget = LEAST;
+        let len = 3 * LEAST as usize + 12_345;
+        let pieces = cut([&[(4096usize, 4096 + len)][..]].into_iter(), budget);
+        assert_eq!(pieces.len(), 4);
+        for piece in &pieces[..3] {
+            assert_eq!(piece.used, budget);
+            assert_eq!(piece.ranges.len(), 1);
+        }
+        assert_eq!(pieces[3].ranges, vec![(4096 + 3 * LEAST as usize, 4096 + len)]);
+        assert_eq!(pieces[3].used, 12_345u64.next_multiple_of(16));
+    }
+
+    fn land(copies: &[Copy], memory: &[u8], card: &mut [Vec<u8>]) {
+        for (i, copy) in copies.iter().enumerate() {
+            for &(a, at, n) in &copy.runs {
+                card[i][a..a + n].copy_from_slice(&memory[at as usize..at as usize + n]);
+            }
+            let (at, words) = copy.pairs;
+            for w in 0..words as usize {
+                let pair = &memory[at as usize + w * 8..at as usize + w * 8 + 8];
+                let offset = u32::from_le_bytes(pair[..4].try_into().unwrap()) as usize;
+                card[i][offset..offset + 4].copy_from_slice(&pair[4..]);
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_put_the_same_bytes_on_the_card_as_one_send() {
+        const MIB: u64 = 1 << 20;
+        let mut shapes = Shapes(0x2545_f491_4f6c_dd1d);
+        let mut cut_any = 0;
+        for round in 0..8 {
+            let budget = [256u64 << 10, MIB, 64 << 10][round % 3];
+            let copies = 1 + shapes.below(8);
+            let sizes: Vec<usize> = (0..copies).map(|_| 4096 + shapes.below(2 << 19)).collect();
+            let cpu: Vec<Vec<u8>> = sizes.iter().map(|&n| (0..n).map(|_| shapes.next() as u8).collect()).collect();
+            let before: Vec<Vec<u8>> = sizes.iter().map(|&n| vec![0x11u8; n]).collect();
+            let dirty: Vec<Vec<(usize, usize)>> = (0..copies)
+                .map(|i| shapes.dirty(1, sizes[i], (budget as usize) / 2).pop().unwrap())
+                .collect();
+
+            let mut one = before.clone();
+            let mut copies_buf = Vec::new();
+            let mut chunk_plans = Vec::new();
+            let whole = plan_dirty_ranges(dirty.iter().map(Vec::as_slice), &mut copies_buf, &mut chunk_plans);
+            let mut memory = vec![0xa5u8; whole.used as usize + 64];
+            let into = memory.as_mut_ptr() as usize;
+            // SAFETY: `memory` has room for `whole.used` bytes; `cpu` buffers hold `dirty` ranges.
+            let left = unsafe {
+                fill(&copies_buf, whole, &chunk_plans, &|i| dirty[i].as_slice(), &|i| cpu[i].as_ptr() as usize, into, false)
+            };
+            assert!(left.is_none());
+            assert!(memory[whole.used as usize..].iter().all(|&b| b == 0xa5));
+            land(&copies_buf, &memory[..whole.used as usize], &mut one);
+
+            let mut pieced = before.clone();
+            let pieces = cut(dirty.iter().map(Vec::as_slice), budget);
+            cut_any += usize::from(pieces.len() > 1);
+            let max_size = pieces.iter().map(|p| p.used).max().unwrap() as usize;
+            assert!(max_size as u64 <= budget);
+            let mut memory = vec![0xa5u8; max_size + 64];
+            for piece in &pieces {
+                let ranges: Vec<Vec<(usize, usize)>> = piece.copies().map(<[_]>::to_vec).collect();
+                let summary = plan_dirty_ranges(ranges.iter().map(Vec::as_slice), &mut copies_buf, &mut chunk_plans);
+                assert_eq!(summary.used, piece.used);
+                memory[..piece.used as usize + 64].fill(0xa5);
+                let into = memory.as_mut_ptr() as usize;
+                // SAFETY: `memory` has room for `summary.used` bytes; `cpu` buffers hold `ranges`.
+                let left = unsafe {
+                    fill(&copies_buf, summary, &chunk_plans, &|i| ranges[i].as_slice(), &|i| cpu[i].as_ptr() as usize, into, false)
+                };
+                assert!(left.is_none());
+                assert!(memory[summary.used as usize..summary.used as usize + 64].iter().all(|&b| b == 0xa5));
+                land(&copies_buf, &memory[..summary.used as usize], &mut pieced);
+            }
+
+            let mut expected = before;
+            for (i, ranges) in dirty.iter().enumerate() {
+                for &(a, b) in ranges {
+                    expected[i][a..b].copy_from_slice(&cpu[i][a..b]);
+                }
+            }
+            assert_eq!(one, expected);
+            assert_eq!(pieced, expected);
+        }
+        assert!(cut_any >= 4);
+    }
 
     /// A compiler that drops the embedded root signature must not silently
     /// turn submission-owned short uploads into missing writes.

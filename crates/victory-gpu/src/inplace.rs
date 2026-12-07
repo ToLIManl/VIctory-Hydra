@@ -122,10 +122,18 @@ impl Drop for MappedView {
     }
 }
 
-/// A buffer placed over title memory, and its heap.
+/// Where a placed buffer gets its bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PlacementBacking {
+    TitleMemory,
+    HeapTwin,
+}
+
+/// A buffer placed over title memory or in its GPU-upload twin, and its heap.
 pub(crate) struct Placed {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) heap: ID3D12Heap,
+    pub(crate) backing: PlacementBacking,
     /// The host GPU address of the title memory's first byte.
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
@@ -201,6 +209,7 @@ fn place_view(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Opt
     Ok(Placed {
         buffer,
         heap,
+        backing: PlacementBacking::TitleMemory,
         gpu,
         bias: start - at,
         _view: Some(mapped),
@@ -221,7 +230,7 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at, _view: None })
+    Ok(Placed { buffer, heap, backing: PlacementBacking::TitleMemory, gpu, bias: start - at, _view: None })
 }
 
 /// Title memory `[start, start + len)` in place, for a window outside
@@ -229,6 +238,11 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 /// be opened; `None` leaves the caller to make a copy, as before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
+        return None;
+    }
+    // S4: never open in-place heaps over the streaming pager arena (which
+    // calls VirtualFree(MEM_DECOMMIT) actively) or unbacked pieces VAs.
+    if crate::pager::in_arena(start as usize, len as usize) || crate::pieces::holds(start, len) {
         return None;
     }
     if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
@@ -486,6 +500,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
             v.pages_twice += usize::from(twice);
         }
     }
+    crate::titleviews::record_view(at, len, section, offset);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -498,6 +513,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 pub(crate) fn views_gone(at: usize, len: usize) {
     // The hooked view heap's way to our view there goes too.
     crate::heap_hooks::views_gone(at, len);
+    crate::titleviews::views_gone(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -558,6 +574,36 @@ pub(crate) fn shown_elsewhere_in(spans: impl IntoIterator<Item = (usize, usize)>
         }
     }
     out
+}
+
+/// Whether views the runtime mapped (`title_memory_view`) show every byte of
+/// `[at, at + len)` right now (S3 `heapfeed::feeding` and `constcheck`).
+/// Holds while the caller excludes mapping changes over the range
+/// (`crate::watch::title_memory_reading_now`).
+pub(crate) fn shown(at: usize, len: usize) -> bool {
+    let v = views();
+    let Some(end) = at.checked_add(len.max(1)) else {
+        return false;
+    };
+    let Some((&base, &(bytes, ..))) = v
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, view)| **base + view.0 > at)
+    else {
+        return false;
+    };
+    let mut reached = base + bytes;
+    while reached < end {
+        let Some(&(bytes, ..)) = v.views.get(&reached) else {
+            return false;
+        };
+        if bytes == 0 {
+            return false;
+        }
+        reached += bytes;
+    }
+    true
 }
 
 /// If `[start, start + len)` (rounded up to 64 KiB pages) is completely mapped

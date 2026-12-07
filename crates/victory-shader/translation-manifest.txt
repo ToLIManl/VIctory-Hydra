@@ -1,0 +1,2 @@
+# The shader cache's translation manifest (victory-shader emit::key). Written by the check tool
+# never by hand: an edit makes the cache key on the sources again.

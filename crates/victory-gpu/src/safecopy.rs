@@ -445,6 +445,22 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len, small_copy()) != 0 }
 }
 
+/// S3 (`heapfeed`): copies `len` bytes of title memory at `src` into our
+/// mapped writable memory `dst` in place without asking view/guard locks
+/// first. Used for the fed graphics heap (shown whole by `inplace::shown`
+/// when its card buffer was made and reserved for the run). Returns `false`
+/// if `safecopy` is disabled or if a source page faults (in which case the
+/// caller falls back to `host::read_title`).
+pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    if !on() {
+        return false;
+    }
+    // SAFETY: `on()` installed the VEH handler; `dst` is caller's mapped
+    // writable memory of `len` bytes and faults on `src` branch cleanly to
+    // `victory_safe_copy_failed`.
+    unsafe { copy(dst, src, len) }
+}
+
 /// Copies under this many bytes go by SSE2 moves, the rest by `rep movsb`
 /// (`VICTORY_SMALL_COPY=<bytes>`, 1024; `0`: all by `rep movsb`, as before).
 /// On a Ryzen 7 3700X `rep movsb` copied 256-byte pieces at 3.9-6.0 GB/s

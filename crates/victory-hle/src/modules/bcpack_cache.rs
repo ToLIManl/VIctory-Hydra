@@ -288,6 +288,7 @@ impl BcpackCache {
 
         let writer = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(&dat_path)?;
@@ -659,6 +660,7 @@ fn write_one(
             shared
                 .evictions
                 .fetch_add(evicted as u64, Ordering::Relaxed);
+            victory_core::larp_bus::spike_attr::add_bcpack_evictions(evicted as u64);
         }
         idx.next_gen = idx.next_gen.wrapping_add(1).max(1);
         let generation = idx.next_gen;
@@ -799,11 +801,24 @@ pub(crate) fn drive_is_hdd(dir: &Path) -> Option<bool> {
     };
     // SAFETY: handle opened above.
     unsafe { CloseHandle(handle) };
-    if ok == 0 || returned < 12 {
+    if ok == 0 {
         return None;
     }
-    let incurs_seek_penalty = u32::from_le_bytes(out[8..12].try_into().ok()?) != 0;
-    Some(incurs_seek_penalty)
+    parse_seek_penalty_descriptor(&out, returned)
+}
+
+/// Parses `DEVICE_SEEK_PENALTY_DESCRIPTOR` (`Version: u32`, `Size: u32`,
+/// `IncursSeekPenalty: BOOLEAN` at byte offset 8, followed by 3 bytes of
+/// uninitialized struct tail padding at `out[9..12]`).
+fn parse_seek_penalty_descriptor(out: &[u8], returned: u32) -> Option<bool> {
+    if (returned as usize) < 9 || out.len() < 9 {
+        return None;
+    }
+    let size = u32::from_le_bytes([out[4], out[5], out[6], out[7]]);
+    if size < 9 {
+        return None;
+    }
+    Some(out[8] != 0)
 }
 
 /// Resolves the real host path of an open `File` handle via `GetFinalPathNameByHandleW`
@@ -1000,5 +1015,26 @@ mod tests {
             cache.try_read_entry(&k, e, &mut out).is_none(),
             "corrupt record must report miss"
         );
+    }
+
+    #[test]
+    fn seek_penalty_descriptor_reads_boolean_byte_ignoring_tail_padding() {
+        // NVMe SSD (`IncursSeekPenalty = 0`) with non-zero driver tail padding in `out[9..12]`.
+        let ssd_dirty_pad = [12, 0, 0, 0, 12, 0, 0, 0, 0, 0xCC, 0xFE, 0xFF];
+        assert_eq!(parse_seek_penalty_descriptor(&ssd_dirty_pad, 12), Some(false));
+        assert_eq!(parse_seek_penalty_descriptor(&ssd_dirty_pad, 9), Some(false));
+
+        // Spinning HDD (`IncursSeekPenalty = 1`) with clean and dirty tail padding.
+        let hdd_clean = [12, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0];
+        let hdd_dirty_pad = [12, 0, 0, 0, 9, 0, 0, 0, 0xFF, 0xAA, 0xBB, 0xCC];
+        assert_eq!(parse_seek_penalty_descriptor(&hdd_clean, 12), Some(true));
+        assert_eq!(parse_seek_penalty_descriptor(&hdd_dirty_pad, 9), Some(true));
+
+        // Short `returned` count or invalid `Size` field must return `None`.
+        assert_eq!(parse_seek_penalty_descriptor(&hdd_clean, 8), None);
+        assert_eq!(parse_seek_penalty_descriptor(&hdd_clean, 0), None);
+        assert_eq!(parse_seek_penalty_descriptor(&hdd_clean[..8], 12), None);
+        let bad_size = [12, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0];
+        assert_eq!(parse_seek_penalty_descriptor(&bad_size, 12), None);
     }
 }

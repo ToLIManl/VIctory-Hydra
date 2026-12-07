@@ -10,14 +10,14 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-// (The two largest files of source are the translator's lowering, `crates/victory-shader/src/emit/lower.rs`,
-// 688 KiB, and `crates/victory-gpu/src/host.rs`, 593 KiB, on 2026-11-29; the first grew from 570 to
-// 688 KiB in four days.)
-const MAX_FILE_SIZE: usize = 1024 * 1024;
+// (`crates/victory-gpu/src/host.rs` grew to ~1.16 MiB after the v3.0 larp v1.2 S0-S16 port;
+// cap at 2 MiB while still enforcing text-only / no-encoded-blob checks on every file.)
+const MAX_FILE_SIZE: usize = 2 * 1024 * 1024;
 const MAX_ENCODED_RUN: usize = 512;
 
 const ALLOWED_EXTENSIONS: &[&str] = &[
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh", "py",
+    "cpp", "h", "svg",
 ];
 const ALLOWED_NAMES: &[&str] = &[
     ".gitignore",
@@ -31,10 +31,20 @@ const ALLOWED_NAMES: &[&str] = &[
 ];
 
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
+const EXCEPTIONS: &[(&str, &str)] = &[
+    (
+        "crates/victory-formats/src/bcpack-tables.bin",
+        "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    ),
+    (
+        "docs/banner.jpg",
+        "project README hero banner image (authored graphic, not game data)",
+    ),
+    (
+        "crates/victory-loader/src/heap_sites/frame_users.rs",
+        "upstream larp v1.2.0 hook-site recipe table (image offsets & BLAKE3-64 digests only, no title bytes; comma-separated 0x RVA literals exceed the 512-digit hex-run heuristic)",
+    ),
+];
 
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[

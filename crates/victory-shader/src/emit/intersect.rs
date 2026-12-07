@@ -48,6 +48,45 @@ thread_local! {
         const { std::cell::Cell::new(false) };
 }
 
+thread_local! {
+    /// Whether the program being translated traces shadow rays
+    /// ([`occlusion_program`]); set by [`crate::emit::translate`] for each
+    /// container, as `lower::pair::PROGRAM_KEY` is.
+    pub(in crate::emit) static OCCLUSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Notes whether `container` is a program of the title's shadow rays
+/// ([`OCCLUSION`]), before it is translated.
+pub(in crate::emit) fn note_program(container: &[u8]) {
+    OCCLUSION.set(occlusion_program(container));
+}
+
+/// Whether a program's rays are shadow rays: `CS_RaytraceShadows_*` (the
+/// `_Mixed` variant, `0873f80dd84a3c5c`, among them) with
+/// `VICTORY_WD1_SHADOW_RAYS_OCCLUDE=1` (ported from upstream Darner /
+/// foxhound). Such a program marks a ray occluded only when its walk ends on a
+/// triangle (it writes the ray's entry, with bit 15 set, on a hit and leaves it
+/// as it was otherwise), so with [`bvh_miss`] or [`no_hit`] every ray it traces
+/// counts as unshadowed, producing a regular 16x16 grid of white dots on walls,
+/// skin and clothes in shade after filtering.
+pub(in crate::emit) fn occlusion_program(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RaytraceShadows";
+    crate::emit::wd1_shadow_rays_occlude()
+        && container.windows(NAME.len()).any(|w| w == NAME)
+}
+
+/// The pointer a box of a shadow program gives as its one child while the
+/// structures are not built ([`OCCLUSION`]): a triangle (kind 0) one node
+/// past the structure's start, so in memory the structure holds (the
+/// program reads the triangle's flags itself) and not 0, which the title's
+/// walk takes for "no hit".
+const OCCLUDER: u32 = 8;
+
+/// Where along the ray the stand-in triangle is hit: just short of the ray's
+/// end, so past its start (which the walk takes as the least distance), and
+/// never at infinity.
+const OCCLUDER_AT: f32 = 0.996;
+
 /// Whether a node test answers "no hit" and reads nothing
 /// (opt-in via `VICTORY_BVH_NO_HIT=1`; off by default; never active with
 /// `VICTORY_BVH_BUILDER=1`).
@@ -73,7 +112,7 @@ fn no_hit() -> bool {
 #[derive(Clone, Copy)]
 enum NodeAt {
     /// At this byte of a raw buffer of the host.
-    Buffer { handle: V, byte: V },
+    Buffer { handle: V, byte: V, bounds: Option<(V, V)> },
     /// In title memory: the raw view of the host copy holding the node's
     /// first 64 bytes and the node's byte in it ([`Lower::bvh_memory`]),
     /// the node's address, for the second half of a 128-byte node, and
@@ -100,6 +139,9 @@ struct Ray {
 pub(in crate::emit) fn bvh_miss() -> bool {
     #[cfg(test)]
     if TEST_MISS.get() {
+        return true;
+    }
+    if crate::emit::hw_rt() {
         return true;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -194,11 +236,36 @@ impl<'a> Lower<'a> {
             // node no branch reads cost a directory load per test, and a
             // page without a copy was noted, so that the host made and sent
             // up 64 KiB of the card's memory for it (`take_faults`).
-            let _ = &ray;
             let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
             let pair = self.s.m.bin(c, Bin::And, pointer, k6);
             let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
             let none = self.s.m.i32(bvh::NONE);
+            if OCCLUSION.get() {
+                // Shadow rays: occluded, as the title's own structures would
+                // have them in shade. A box enters one child, a triangle that
+                // every triangle test hits just short of the ray's end;
+                // instances and procedural nodes are missed. Nothing is read.
+                let k7 = self.s.m.i32(7);
+                let kind = self.s.m.bin(c, Bin::And, pointer, k7);
+                let is_triangle = self.s.m.cmp(c, pred::IULT, kind, k4);
+                let at = self.s.m.f32(OCCLUDER_AT.to_bits());
+                let t = self.s.m.bin(c, Bin::Mul, ray.extent, at);
+                let far = self.s.m.f32(1e38f32.to_bits());
+                let near = self.s.m.cmp(c, pred::OLT, t, far);
+                let t = self.s.m.select(c, near, t, far);
+                let t = self.as_int(t);
+                let hit = [1.0f32, 0.25, 0.25].map(|f| self.s.m.i32(f.to_bits()));
+                let child = self.s.m.i32(OCCLUDER);
+                let boxes = [child, none, none, none];
+                let triangle = [t, hit[0], hit[1], hit[2]];
+                for k in 0..4 {
+                    let miss = self.s.m.i32(bvh::MISS[k].to_bits());
+                    let leaf = self.s.m.select(c, is_triangle, triangle[k], miss);
+                    let r = self.s.m.select(c, is_box, boxes[k], leaf);
+                    self.write(inst, Reg::V(dst + k as u16), r, guard);
+                }
+                return Ok(());
+            }
             for (k, miss) in bvh::MISS.into_iter().enumerate() {
                 let miss = self.s.m.i32(miss.to_bits());
                 let r = self.s.m.select(c, is_box, none, miss);
@@ -218,7 +285,13 @@ impl<'a> Lower<'a> {
                 let (kind_bits, k3) = (self.s.m.i32(!7), self.s.m.i32(3));
                 let byte = self.s.m.bin(c, Bin::And, pointer, kind_bits);
                 let byte = self.s.m.bin(c, Bin::Shl, byte, k3);
-                NodeAt::Buffer { handle, byte }
+                // S8 (`VICTORY_LS_STAGE=1`): add raw view prefix / fed-heap offset (`SLOT_SHIFTS`).
+                let byte = match self.view_shift(src)? {
+                    Some(shift) => self.shifted(byte, shift),
+                    None => byte,
+                };
+                let bounds = self.view_bounds(handle, src);
+                NodeAt::Buffer { handle, byte, bounds }
             }
             BvhNodes::Memory { .. } => {
                 let Operand::Scalar { code, .. } = *rsrc else {
@@ -345,10 +418,10 @@ impl<'a> Lower<'a> {
     /// test and a second view picked by index, with every step of every ray.
     fn bvh_second_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
-            NodeAt::Buffer { handle, byte } => {
+            NodeAt::Buffer { handle, byte, bounds } => {
                 let size = self.s.m.i32(64);
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
+                (self.bvh_node_words(NodeAt::Buffer { handle, byte, bounds }, None, 0, 12), None)
             }
             NodeAt::Memory { low, high, .. } if !crate::emit::memory_near() => {
                 // (As it was: `VICTORY_MEMORY_NEAR=0`.)
@@ -412,8 +485,9 @@ impl<'a> Lower<'a> {
     /// (`base` computed, `offset` fixed), read four at a time.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
-        let (handle, start_byte) = match at {
-            NodeAt::Buffer { handle, byte } | NodeAt::Memory { handle, byte, .. } => (handle, byte),
+        let (handle, start_byte, bounds) = match at {
+            NodeAt::Buffer { handle, byte, bounds } => (handle, byte, bounds),
+            NodeAt::Memory { handle, byte, .. } => (handle, byte, None),
         };
         let mut out = Vec::with_capacity(count as usize);
         for start in (0..count).step_by(4) {
@@ -424,8 +498,7 @@ impl<'a> Lower<'a> {
             if let Some(b) = base {
                 byte = self.s.m.bin(c, Bin::Add, byte, b);
             }
-            let k = self.s.m.i32(node_byte);
-            let byte = self.s.m.bin(c, Bin::Add, byte, k);
+            let byte = self.view_byte(bounds, byte, node_byte, n * 4);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
                 c,

@@ -205,8 +205,14 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool) -> Result<(
     // `0x56A2AFD`). The UI targets stay 2560x1440 at every output size: sized
     // for a wider output (3440x1440: 12.25 MiB more), more than 0x1FFFFF was
     // left over and every start stopped at that assert (`int3` at `0x247AF2D`).
+    // For 1920x1080 (`VICTORY_NATIVE_SIZE=1920x1080`), sizing the UI targets to
+    // `width().min(DEFAULT.0) x height().min(DEFAULT.1)` yields `0x5200000`
+    // (82 MiB — matching Series S's exact 1080p pool so the `0x247AF25` leftover
+    // assert passes while keeping full Series X 6236 MiB streaming & visuals!).
+    let ui_w = width().min(DEFAULT.0);
+    let ui_h = height().min(DEFAULT.1);
     let pool_size = u32::try_from(
-        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(DEFAULT.0, DEFAULT.1)? * 2)
+        (ui_surface_bytes(LEGACY_UI_WIDTH, LEGACY_UI_HEIGHT)? * 2 + ui_surface_bytes(ui_w, ui_h)? * 2)
             .next_multiple_of(2 << 20),
     )?;
     let pool = field::<5>(image, UI_POOL)?;

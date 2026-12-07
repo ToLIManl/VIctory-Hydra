@@ -21,13 +21,14 @@ fn main() {
         Ok("msvc") => {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
+            println!("cargo:rustc-link-arg-bin=victory=/EXPORT:victory_hydra_register_game");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
         }
         _ => {
             let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");
             let def = std::path::Path::new(&out).join("victory-exports.def");
-            std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\n")
+            std::fs::write(&def, "EXPORTS\nD3D12SDKVersion DATA\nD3D12SDKPath DATA\nvictory_hydra_register_game\n")
                 .expect("the .def is written into OUT_DIR");
             println!("cargo:rustc-link-arg-bins={}", def.display());
         }

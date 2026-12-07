@@ -156,7 +156,14 @@ impl Recording {
     }
 }
 
-pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2]) {
+pub(crate) fn record_for_ml_or_diag(
+    list: &HostList,
+    address: u64,
+    size: u32,
+    viewport: [f32; 2],
+    ml: bool,
+    diag: bool,
+) {
     if size != BUFFER_SIZE {
         return;
     }
@@ -169,9 +176,15 @@ pub(crate) fn record(list: &HostList, address: u64, size: u32, viewport: [f32; 2
     let Some(sample) = Sample::decode(&words, viewport) else {
         return;
     };
-    static FIRST_SAMPLE: std::sync::Once = std::sync::Once::new();
-    FIRST_SAMPLE.call_once(|| tracing::info!(?viewport, "FSR 4: decoded first velocity-pass camera"));
-    list.record_framegen_camera(|recording| add_sample(&mut recording.after, sample));
+    victory_core::larp_bus::camera_pose::store(sample.pose.position, sample.pose.forward);
+    if diag {
+        crate::host::diag_log::note_camera_pose(sample.pose.position, sample.pose.forward);
+    }
+    if ml {
+        static FIRST_SAMPLE: std::sync::Once = std::sync::Once::new();
+        FIRST_SAMPLE.call_once(|| tracing::info!(?viewport, "FSR 4: decoded first velocity-pass camera"));
+        list.record_framegen_camera(|recording| add_sample(&mut recording.after, sample));
+    }
 }
 
 pub(crate) fn clear() {

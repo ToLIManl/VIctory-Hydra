@@ -173,6 +173,29 @@ impl<'a> Lower<'a> {
         Ok((address[0], address[1]))
     }
 
+    /// For a program of `by_hash::COUNTED_VIEWS`: the used-resource entry of the buffer view
+    /// whose four dwords the scalar load at `site` reads from the start of a table entry, a
+    /// shader resource view with a stride; none for anything else and for every other program.
+    fn counted_view(&self, site: Site, count: u32) -> Option<&'a UsedResource> {
+        if !crate::emit::by_hash::current_lowering().counted || count != 4 {
+            return None;
+        }
+        let a = self.scalar.get(&site)?;
+        if a.dynamic.is_some() || a.offset % 4 != 0 {
+            return None;
+        }
+        let src = Source::Loaded {
+            load: site,
+            first: 0,
+        };
+        self.used_kind(&src).filter(|u| {
+            u.kind == ResourceType::Srv
+                && u.dwords == 4
+                && u.stride > 0
+                && u.table_offset_dwords == a.offset / 4
+        })
+    }
+
     /// A descriptor load (`s_load_dword*` from a table or heap) whose dwords
     /// the code also reads as numbers: the console compiler computes sizes
     /// from descriptor bits (an image's width, height, depth, levels; a
@@ -256,8 +279,15 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
+        let counted_used = if use_at.is_none() && sized.is_none() && unused.is_none() {
+            self.counted_view(site, count)
+        } else {
+            None
+        };
         let (first, props, image, uav, used) = if let Some(kind) = unused {
             kind
+        } else if let Some(used) = counted_used {
+            (0, (11, 0), None, false, Some(used))
         } else {
         let Some((at, first)) = use_at.or(sized.map(|_| (site, 0))) else {
             // A descriptor kept per lane in VGPRs (`Resources::lane_copied`): the code only
@@ -355,7 +385,8 @@ impl<'a> Lower<'a> {
                 let props = if un.starts_with("buffer_load_format")
                     || un.starts_with("buffer_store_format")
                 {
-                    (10 | u, 0x409)
+                    let halves = crate::emit::ls_stage() && self.half_place(&src, ui).is_some();
+                    (10 | u, if halves { 0x405 } else { 0x409 })
                 } else if !counted
                     && *idxen
                     && format.is_none()
@@ -390,6 +421,21 @@ impl<'a> Lower<'a> {
         (first, props, image, uav, used)
         };
         let src = Source::Loaded { load: site, first };
+        // Every descriptor load comes through here, and most only hand the
+        // descriptor to instructions that read through it. Skip `getDimensions`
+        // and `note_slot` unless the shader actually reads its dwords as numbers
+        // (Larp v1.2.0 `lower.rs:8431-8439`; avoids exhausting `SINGLES` with
+        // unnecessary `ByteViews` allocations).
+        if crate::emit::ls_stage() && !self.read_as_numbers(site, inst) {
+            for w in &inst.writes {
+                self.vals.insert(w.1, Val::Missing(OTHER));
+                self.stale.insert(w.1);
+            }
+            return Ok(());
+        }
+        if crate::emit::ls_stage() {
+            self.note_slot(&src);
+        }
         let h = self.size_view_handle(site, first, &src, props, image.is_none())?; // amd.rs (DexNom PR 62)
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -443,6 +489,18 @@ impl<'a> Lower<'a> {
             None => {
                 // A raw view counts bytes; the descriptor's record count is in elements.
                 let n = field(self, 0);
+                let n = self.view_size_without_prefix(h, &src, n);
+                let n = if crate::emit::ls_stage()
+                    && props.0 & 0xFF == 11
+                    && let Some(shift) = self.view_shift(&src)?
+                {
+                    // S8: a raw view's size includes the prefix before the console's view
+                    // (`view_shift`; a null view counts none).
+                    let most = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, shift]);
+                    self.s.m.bin(c, Bin::Sub, most, shift)
+                } else {
+                    n
+                };
                 let stride = used.map_or(0, |u| u.stride);
                 let counted = inst
                     .write(Reg::S(code + first + 2))

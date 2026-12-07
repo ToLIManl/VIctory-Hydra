@@ -59,11 +59,46 @@ use std::sync::atomic::{
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
+static PRIVATE_HEAP: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+
+/// Records that `xmem` allocated `[at, at + len)` as plain private memory
+/// (`VICTORY_HEAP_TWIN=1`), where `inplace::beside_page` never exists.
+pub(crate) fn heap_private(at: usize, len: usize) {
+    PRIVATE_HEAP[0].store(at, Relaxed);
+    PRIVATE_HEAP[1].store(at.saturating_add(len), Relaxed);
+}
+
+fn in_private_heap(at: usize) -> bool {
+    let end = PRIVATE_HEAP[1].load(Relaxed);
+    end != 0 && at >= PRIVATE_HEAP[0].load(Relaxed) && at < end
+}
+
 /// Whether the hooks are asked for.
 pub fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // Read once, here: the switch of the heap hooks.
-    *ON.get_or_init(|| std::env::var("VICTORY_HEAP_HOOKS").is_ok_and(|v| v.trim() == "1"))
+    // When `VICTORY_HEAP_TWIN=1` reserves the graphics heap as plain private
+    // write-watched memory, `beside_page` is always `None` so store hooks only
+    // add trampoline + `reguard` overhead unless forced via `VICTORY_HEAP_HOOKS=force`.
+    *ON.get_or_init(|| {
+        let raw = std::env::var("VICTORY_HEAP_HOOKS").ok();
+        let v = raw.as_deref().map(str::trim);
+        if v == Some("force") || v == Some("2") {
+            return true;
+        }
+        if v != Some("1") {
+            return false;
+        }
+        if std::env::var_os("VICTORY_HEAP_HOOKS_SKIP_TWIN").is_some_and(|v| v == "1")
+            && (crate::heap_twin::will_use() || crate::fed_heap::enabled())
+        {
+            tracing::info!(
+                "heap hooks: skipped because VICTORY_HEAP_HOOKS_SKIP_TWIN=1 and VICTORY_HEAP_TWIN=1 uses private write-watched memory"
+            );
+            return false;
+        }
+        true
+    })
 }
 
 /// What the journal says of a slot: a record written (or bytes that may be
@@ -333,6 +368,13 @@ fn way(block: usize) -> u64 {
     // under way, ends first).
     let _reading = crate::watch::title_memory_reading();
     let Some((ours, _)) = crate::inplace::beside_page(page) else {
+        if in_private_heap(page) {
+            // Plain private memory (`VICTORY_HEAP_TWIN=1`): no section view
+            // will ever appear, so record `1` ("write to title address") once.
+            // SAFETY: `block` was bounds-checked against `len.div_ceil(BLOCK)`.
+            unsafe { (*CELLS.deltas.load(Acquire).add(block)).store(1, Release) };
+            return 1;
+        }
         // (Not noted: the page may be shown in a moment.)
         COUNTS[NO_WAY].fetch_add(1, Relaxed);
         return 1;
@@ -717,11 +759,15 @@ static WRITERS: std::sync::Mutex<std::collections::BTreeMap<(u8, usize, usize), 
 /// Where the trace of the writers goes (`heap-writers.tsv` beside the crash
 /// log, told by the launcher).
 static TRACE: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+/// Lock-free mirror of `TRACE.is_some()` so the VEH path does not take `TRACE`
+/// while holding `WRITERS`.
+static TRACE_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Told by the launcher: the trace of the writers no hook took goes to `path`
 /// (every ten seconds and at the end, [`write_trace`]).
 pub fn trace_to(path: std::path::PathBuf) {
     *TRACE.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+    TRACE_ENABLED.store(true, Release);
 }
 
 /// A write of `writer` (called from `caller`; the stack of the fault in
@@ -765,8 +811,9 @@ pub(crate) fn traced(
             at,
             region: region(),
         });
-    // (The stack of its first few faults: walking it costs.)
-    if w.count < 4 && w.stack.len() < 2 {
+    // Only walk the 16-frame stack when `heap-writers.tsv` tracing is enabled,
+    // since `w.stack` is only read by `write_trace_of`.
+    if TRACE_ENABLED.load(Acquire) && w.count < 4 && w.stack.len() < 2 {
         w.stack = stack(context, 16);
     }
     w.count += 1;
@@ -775,6 +822,89 @@ pub(crate) fn traced(
     if w.blocks.len() < 4096 {
         w.blocks.insert(at / BLOCK);
     }
+}
+
+/// A `CONTEXT` at the 16-byte alignment `RtlVirtualUnwind` needs for aligned
+/// XMM stores (`movaps`); `windows-sys` declares `CONTEXT` with only 8-byte
+/// alignment, so a plain local copy can land 8 mod 16 and raise `#GP(0)`.
+#[repr(C, align(16))]
+struct AlignedContext(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
+/// The current thread's stack bounds `[low, high)` from the TEB (lock-free,
+/// safe to call inside a VEH).
+fn current_stack_bounds() -> (usize, usize) {
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: writes the current thread's stack bounds.
+    unsafe {
+        windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high);
+    }
+    (low, high)
+}
+
+/// Whether `addr` is a plausible canonical user-mode virtual address.
+fn is_canonical_user_va(addr: u64) -> bool {
+    (0x10000..0x0000_8000_0000_0000).contains(&addr)
+}
+
+/// Checks that `RtlVirtualUnwind` can step `copy` using `entry` in `image_base`
+/// without faulting on a bad RIP, an out-of-bounds RSP, or a corrupt frame
+/// register referenced by `UNWIND_INFO`.
+fn can_unwind_safely(
+    copy: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+    entry: *const windows_sys::Win32::System::Diagnostics::Debug::IMAGE_RUNTIME_FUNCTION_ENTRY,
+    image_base: u64,
+    low: usize,
+    high: usize,
+) -> bool {
+    if !is_canonical_user_va(copy.Rip) {
+        return false;
+    }
+    let rsp = copy.Rsp as usize;
+    if low >= high || rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+        return false;
+    }
+    if entry.is_null() {
+        return false;
+    }
+    // SAFETY: `entry` is non-null and came from `RtlLookupFunctionEntry` for
+    // `image_base`; its `UNWIND_INFO` sits at `image_base + UnwindInfoAddress`
+    // with the frame register in the low four bits of byte +3.
+    let unwind_rva = unsafe { (*entry).Anonymous.UnwindInfoAddress as usize };
+    if unwind_rva & 1 != 0 {
+        return false;
+    }
+    let Some(info_addr) = (image_base as usize).checked_add(unwind_rva) else {
+        return false;
+    };
+    if !is_canonical_user_va(info_addr as u64) {
+        return false;
+    }
+    // SAFETY: `info_addr` is the `UNWIND_INFO` header inside `image_base`.
+    let frame_register = unsafe { (info_addr as *const u8).add(3).read() & 0x0F };
+    if frame_register != 0 {
+        let value = match frame_register {
+            1 => copy.Rcx,
+            2 => copy.Rdx,
+            3 => copy.Rbx,
+            4 => copy.Rsp,
+            5 => copy.Rbp,
+            6 => copy.Rsi,
+            7 => copy.Rdi,
+            8 => copy.R8,
+            9 => copy.R9,
+            10 => copy.R10,
+            11 => copy.R11,
+            12 => copy.R12,
+            13 => copy.R13,
+            14 => copy.R14,
+            15 => copy.R15,
+            _ => copy.Rax,
+        } as usize;
+        if value < low || value >= high {
+            return false;
+        }
+    }
+    true
 }
 
 /// The return addresses of the stack of the fault in `context`, from the
@@ -792,9 +922,19 @@ fn stack(
         return out;
     }
     // SAFETY: the context the system passed for the faulting thread.
-    let mut copy = unsafe { *context };
-    while out.len() < most && copy.Rip != 0 {
+    let mut aligned = AlignedContext(unsafe { *context });
+    let copy = &mut aligned.0;
+    let (low, high) = current_stack_bounds();
+    while out.len() < most && is_canonical_user_va(copy.Rip) {
         out.push(copy.Rip as usize);
+        if out.len() >= most {
+            break;
+        }
+        let prev_rsp = copy.Rsp;
+        let rsp = prev_rsp as usize;
+        if low >= high || rsp < low || rsp.checked_add(8).is_none_or(|end| end > high) {
+            break;
+        }
         let mut base = 0u64;
         // SAFETY: a lookup in the loaded images' tables.
         let entry = unsafe { RtlLookupFunctionEntry(copy.Rip, &mut base, std::ptr::null_mut()) };
@@ -807,24 +947,35 @@ fn stack(
             if !read {
                 break;
             }
+            let Some(next_rsp) = copy.Rsp.checked_add(8) else {
+                break;
+            };
             copy.Rip = back as u64;
-            copy.Rsp += 8;
+            copy.Rsp = next_rsp;
             continue;
         }
+        if !can_unwind_safely(copy, entry, base, low, high) {
+            break;
+        }
         let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-        // SAFETY: the function's own unwind data, over a copy of its context.
+        // SAFETY: `copy` is 16-byte aligned (`AlignedContext`), `entry` belongs
+        // to `base`, and `can_unwind_safely` verified RIP, RSP and frame register.
         unsafe {
             RtlVirtualUnwind(
                 UNW_FLAG_NHANDLER,
                 base,
                 copy.Rip,
                 entry,
-                &mut copy,
+                copy,
                 &mut data,
                 &mut frame,
                 std::ptr::null_mut(),
             )
         };
+        let next_rsp = copy.Rsp as usize;
+        if copy.Rsp <= prev_rsp || next_rsp < low || next_rsp > high {
+            break;
+        }
     }
     out
 }
@@ -1019,7 +1170,17 @@ pub(crate) fn caller(
         return 0;
     }
     // SAFETY: the context the system passed for the faulting thread.
-    let mut copy = unsafe { *context };
+    let mut aligned = AlignedContext(unsafe { *context });
+    let copy = &mut aligned.0;
+    let (low, high) = current_stack_bounds();
+    let rsp = copy.Rsp as usize;
+    if !is_canonical_user_va(copy.Rip)
+        || low >= high
+        || rsp < low
+        || rsp.checked_add(8).is_none_or(|end| end > high)
+    {
+        return 0;
+    }
     let mut base = 0u64;
     // SAFETY: a lookup in the loaded images' tables.
     let entry = unsafe { RtlLookupFunctionEntry(copy.Rip, &mut base, std::ptr::null_mut()) };
@@ -1031,15 +1192,19 @@ pub(crate) fn caller(
         });
         return if read { back } else { 0 };
     }
+    if !can_unwind_safely(copy, entry, base, low, high) {
+        return 0;
+    }
     let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-    // SAFETY: the function's own unwind data, over a copy of its context.
+    // SAFETY: `copy` is 16-byte aligned (`AlignedContext`), `entry` belongs to
+    // `base`, and `can_unwind_safely` verified RIP, RSP and frame register.
     unsafe {
         RtlVirtualUnwind(
             UNW_FLAG_NHANDLER,
             base,
             copy.Rip,
             entry,
-            &mut copy,
+            copy,
             &mut data,
             &mut frame,
             std::ptr::null_mut(),
@@ -1266,5 +1431,112 @@ mod tests {
             assert_eq!(take(start as u64).unwrap(), []);
         }
         drop(memory);
+    }
+
+    #[test]
+    fn aligned_context_is_16_byte_aligned() {
+        use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
+        assert!(std::mem::align_of::<AlignedContext>() >= 16);
+        let _pad1: u8 = std::hint::black_box(1);
+        // SAFETY: zeroed is a valid `CONTEXT` bit pattern.
+        let ctx1 = AlignedContext(unsafe { std::mem::zeroed::<CONTEXT>() });
+        let _pad2: u64 = std::hint::black_box(2);
+        // SAFETY: zeroed is a valid `CONTEXT` bit pattern.
+        let ctx2 = AlignedContext(unsafe { std::mem::zeroed::<CONTEXT>() });
+        let p1 = std::hint::black_box(&raw const ctx1 as usize);
+        let p1_inner = std::hint::black_box(&raw const ctx1.0 as usize);
+        let p2 = std::hint::black_box(&raw const ctx2 as usize);
+        assert_eq!(p1 % 16, 0, "AlignedContext local must be 16-byte aligned");
+        assert_eq!(
+            p1_inner % 16,
+            0,
+            "inner CONTEXT pointer must be 16-byte aligned"
+        );
+        assert_eq!(p2 % 16, 0, "second AlignedContext local must be 16-byte aligned");
+    }
+
+    #[test]
+    fn stack_bounds_contains_local_var() {
+        let (low, high) = current_stack_bounds();
+        let local = std::hint::black_box(0x1234_5678u64);
+        let addr = (&raw const local) as usize;
+        assert!(low > 0 && low < high, "stack bounds invalid: {low:#x}..{high:#x}");
+        assert!(
+            addr >= low && addr + size_of::<u64>() <= high,
+            "local {addr:#x} not inside stack {low:#x}..{high:#x}"
+        );
+    }
+
+    #[test]
+    fn unwind_safety_rejects_bad_rip_and_out_of_stack_rsp() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            CONTEXT, IMAGE_RUNTIME_FUNCTION_ENTRY, IMAGE_RUNTIME_FUNCTION_ENTRY_0,
+        };
+        let (low, high) = current_stack_bounds();
+        let local_slot = 0u64;
+        let valid_rsp = (&raw const local_slot) as u64;
+
+        // Synthetic UNWIND_INFO with version=1, frame_register=0 (none).
+        let info_no_frame = [0x01u8, 0, 0, 0];
+        let entry = IMAGE_RUNTIME_FUNCTION_ENTRY {
+            BeginAddress: 0,
+            EndAddress: 0x100,
+            Anonymous: IMAGE_RUNTIME_FUNCTION_ENTRY_0 {
+                UnwindInfoAddress: 0,
+            },
+        };
+        let base_no_frame = info_no_frame.as_ptr() as u64;
+
+        // SAFETY: zeroed is a valid `CONTEXT`.
+        let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+        ctx.Rip = 0x1_4000_1000;
+        ctx.Rsp = valid_rsp;
+        assert!(can_unwind_safely(&ctx, &entry, base_no_frame, low, high));
+
+        // Reject bad / non-canonical RIPs.
+        for bad_rip in [0u64, 0xFFFF, 0x0000_8000_0000_0000, u64::MAX] {
+            ctx.Rip = bad_rip;
+            ctx.Rsp = valid_rsp;
+            assert!(
+                !can_unwind_safely(&ctx, &entry, base_no_frame, low, high),
+                "should reject bad Rip {bad_rip:#x}"
+            );
+        }
+
+        // Reject out-of-stack RSPs (including fewer than 8 bytes remaining).
+        ctx.Rip = 0x1_4000_1000;
+        for bad_rsp in [
+            0u64,
+            (low.saturating_sub(8)) as u64,
+            (high.saturating_sub(4)) as u64,
+            high as u64,
+            u64::MAX,
+        ] {
+            ctx.Rsp = bad_rsp;
+            assert!(
+                !can_unwind_safely(&ctx, &entry, base_no_frame, low, high),
+                "should reject out-of-stack Rsp {bad_rsp:#x}"
+            );
+        }
+
+        // Reject null RUNTIME_FUNCTION entry.
+        ctx.Rsp = valid_rsp;
+        assert!(!can_unwind_safely(
+            &ctx,
+            std::ptr::null(),
+            base_no_frame,
+            low,
+            high
+        ));
+
+        // Frame register validation (RBP = 5).
+        let info_rbp_frame = [0x01u8, 0, 0, 5];
+        let base_rbp_frame = info_rbp_frame.as_ptr() as u64;
+        ctx.Rbp = 0x10067; // outside stack bounds
+        assert!(!can_unwind_safely(&ctx, &entry, base_rbp_frame, low, high));
+        ctx.Rbp = high as u64; // exclusive upper bound
+        assert!(!can_unwind_safely(&ctx, &entry, base_rbp_frame, low, high));
+        ctx.Rbp = valid_rsp; // inside [low, high)
+        assert!(can_unwind_safely(&ctx, &entry, base_rbp_frame, low, high));
     }
 }

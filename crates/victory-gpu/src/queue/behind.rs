@@ -279,6 +279,41 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Wakes waiters parked on `moved` (e.g. when a presented GPU flight retires).
+    pub(super) fn notify_moved(&self) {
+        self.moved.notify_all();
+    }
+
+    /// Backpressure gate (`VICTORY_SUBMIT_BACKPRESSURE=N`): before returning to the title
+    /// to begin the next frame, waits until the internal submit queue (`state.presents`)
+    /// has sent the presented frame (`state.presents == 0`) AND total un-retired frames
+    /// across `(LANE + GPU)` are at most `max_in_flight` (bounded by a 250 ms safety ceiling).
+    pub(super) fn wait_backpressure(
+        &self,
+        max_in_flight: usize,
+        gpu_in_flight: impl Fn() -> usize,
+    ) {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut state = self.lock();
+        loop {
+            let lane_p = state.presents;
+            let gpu_p = if lane_p == 0 { gpu_in_flight() } else { 0 };
+            if lane_p == 0 && lane_p.saturating_add(gpu_p) <= max_in_flight {
+                break;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(2));
+            let (next_state, _) = self
+                .moved
+                .wait_timeout(state, step)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next_state;
+        }
+    }
+
     /// Waits until at most `most` submissions are in the line, or what is
     /// left of it stands at something.
     pub(super) fn wait_runs(&self, most: usize) {
@@ -563,6 +598,13 @@ impl Work for Job {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
+        if crate::heap_twin::active() {
+            for (r, &l) in recordings.iter().zip(&lists) {
+                if let Some(host) = crate::list::host_list_held(l) {
+                    host.twin_seq.store(r.twin_seq.load(std::sync::atomic::Ordering::SeqCst), std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
         let jobs = jobs_of(queue as This, &lists);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
@@ -828,6 +870,29 @@ fn frames_most() -> usize {
     *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
 }
 
+fn parse_submit_backpressure(raw: Option<&str>) -> Option<usize> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    let n: usize = s.parse().ok()?;
+    (n > 0).then(|| n.min(16))
+}
+
+/// Optional frame-level backpressure cap (`VICTORY_SUBMIT_BACKPRESSURE=N`, `0` = off):
+/// drains the internal submit queue (`state.presents == 0`) and caps total un-retired
+/// frames across `(LANE + GPU)` to `N` before starting the next title frame.
+fn submit_backpressure() -> Option<usize> {
+    static BP: OnceLock<Option<usize>> = OnceLock::new();
+    *BP.get_or_init(|| {
+        parse_submit_backpressure(std::env::var("VICTORY_SUBMIT_BACKPRESSURE").ok().as_deref())
+    })
+}
+
+pub(super) fn notify_moved() {
+    LANE.notify_moved();
+}
+
 fn number(name: &str) -> Option<usize> {
     std::env::var(name).ok()?.trim().parse().ok()
 }
@@ -848,7 +913,20 @@ pub(super) fn on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
+        let explicit = std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1")
+            || crate::list::thin::wanted();
+        let auto_fg = !explicit
+            && match crate::streamline::auto_async_submit_decision() {
+                crate::streamline::FgAsyncDecision::AutoEnable { reason } => {
+                    tracing::info!(
+                        trigger = reason,
+                        "Frame Generation enabled with VICTORY_THIN=0: auto-enabling submission line (VICTORY_ASYNC_SUBMIT=1; set VICTORY_FG_AUTO_ASYNC=0 to opt out)"
+                    );
+                    true
+                }
+                _ => false,
+            };
+        (explicit || auto_fg) && started()
     })
 }
 
@@ -886,6 +964,7 @@ fn started() -> bool {
                 tracing::info!(
                     frames = frames_most(),
                     runs = runs_most(),
+                    submit_backpressure = submit_backpressure().unwrap_or(0),
                     "submissions are prepared and sent by a thread of ours, not by the thread that submits (VICTORY_ASYNC_SUBMIT=1)"
                 );
                 true
@@ -1019,14 +1098,21 @@ pub(super) fn present(
     this: This,
     texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
     overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-    shown: super::Shown,
+    mut shown: super::Shown,
 ) {
+    if shown.qpc_title <= 0 {
+        shown.qpc_title = crate::host::qpc_ticks();
+    }
     QUEUED.fetch_add(1, Relaxed);
     STATS[PRESENTS].fetch_add(1, Relaxed);
     LANE.push(this as usize, [Job::Present(texture, overlay, shown)]);
     let began = Instant::now();
     let _waiting = crate::timeline::span("a present waits for the one before it to be sent");
-    LANE.wait_presents(frames_most());
+    if let Some(bp) = submit_backpressure() {
+        LANE.wait_backpressure(bp, crate::host::in_flight_presents);
+    } else {
+        LANE.wait_presents(frames_most());
+    }
     STATS[AT_PRESENT].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
 }
 
@@ -1401,5 +1487,43 @@ mod tests {
         while log.lock().unwrap().len() < 6 {
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn submit_backpressure_drains_lane_and_caps_gpu_flights() {
+        assert_eq!(parse_submit_backpressure(None), None);
+        assert_eq!(parse_submit_backpressure(Some("")), None);
+        assert_eq!(parse_submit_backpressure(Some("0")), None);
+        assert_eq!(parse_submit_backpressure(Some("off")), None);
+        assert_eq!(parse_submit_backpressure(Some("1")), Some(1));
+        assert_eq!(parse_submit_backpressure(Some("2")), Some(2));
+        assert_eq!(parse_submit_backpressure(Some("99")), Some(16));
+
+        let lane: Arc<Lane<T>> = Arc::new(Lane::new());
+        {
+            let worker_lane = lane.clone();
+            std::thread::spawn(move || worker_lane.serve());
+        }
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let gpu_flights = Arc::new(std::sync::atomic::AtomicUsize::new(2));
+
+        // With 2 GPU flights active, N=2 returns as soon as LANE drains its present:
+        lane.push(1, [T::Run("r1", log.clone()), T::Present("p1", log.clone())]);
+        lane.wait_backpressure(2, || gpu_flights.load(Relaxed));
+        assert_eq!(*log.lock().unwrap(), ["r1", "p1"]);
+
+        // With 2 GPU flights still active, N=1 waits until one GPU flight retires (2 -> 1):
+        lane.push(1, [T::Present("p2", log.clone())]);
+        let ret_flights = gpu_flights.clone();
+        let ret_lane = lane.clone();
+        let retirer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            ret_flights.store(1, Relaxed);
+            ret_lane.notify_moved();
+        });
+        lane.wait_backpressure(1, || gpu_flights.load(Relaxed));
+        assert_eq!(gpu_flights.load(Relaxed), 1);
+        assert_eq!(*log.lock().unwrap(), ["r1", "p1", "p2"]);
+        retirer.join().unwrap();
     }
 }

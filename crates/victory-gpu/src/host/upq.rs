@@ -14,13 +14,21 @@ fn threshold() -> Option<u64> {
     static THRESHOLD: OnceLock<Option<u64>> = OnceLock::new();
     *THRESHOLD.get_or_init(|| {
         let asked = std::env::var("VICTORY_UPLOAD_QUEUE").ok()?;
-        match asked.trim().parse::<u64>().ok()? {
+        let parsed = match asked.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(0),
             // A MiB count too large to represent is a mistake in the setting, not a threshold: it
             // takes the same path as an unreadable one rather than wrapping into a small gate.
             mebibytes => mebibytes.checked_mul(1 << 20),
+        };
+        if parsed.is_some() && victory_core::larp_bus::ls_queues_on() {
+            tracing::error!(
+                asked = %asked,
+                "VICTORY_LS_QUEUES=1 conflicts with legacy VICTORY_UPLOAD_QUEUE: disabling legacy upq.rs in favor of larp copy queue"
+            );
+            return None;
         }
+        parsed
     })
 }
 

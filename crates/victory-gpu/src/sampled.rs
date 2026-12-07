@@ -115,7 +115,12 @@ const PARTS: usize = 8;
 
 /// The dwords [`consume_readback`] scans: those of the slots a view heap has.
 fn used_words() -> usize {
-    used_words_for(victory_shader::emit::view_heap_limit())
+    let limit = if victory_shader::emit::view_remap() {
+        0
+    } else {
+        victory_shader::emit::view_heap_limit()
+    };
+    used_words_for(limit)
 }
 
 /// [`used_words`] for a heap whose null slot is `null` (0: no limit).

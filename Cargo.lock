@@ -657,6 +657,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -684,8 +685,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "blake3",
+ "cc",
  "tempfile",
  "tracing",
+ "victory-core",
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
@@ -750,6 +753,9 @@ name = "victory-shader"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
  "thiserror",
  "windows",
  "windows-sys",

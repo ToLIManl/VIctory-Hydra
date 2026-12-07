@@ -410,15 +410,46 @@ impl Bars {
         }
         self.frame += 1;
         let slot = &mut self.slots[index];
+        let depth_enh = crate::resource::enhanced_copy_of(depth.0);
+        let motion_enh = crate::resource::enhanced_copy_of(motion.0);
         let barriers = |a: &ID3D12Resource, s: u32, before: bool| {
             let (from, to) = (D3D12_RESOURCE_STATES(s as i32), D3D12_RESOURCE_STATE_COPY_SOURCE);
             let (from, to) = if before { (from, to) } else { (to, from) };
             (from != to).then(|| crate::host::transition(a, from, to))
         };
-        let pre: Vec<_> = [barriers(depth.0, depth.1, true), barriers(motion.0, motion.1, true)].into_iter().flatten().collect();
-        let post: Vec<_> = [barriers(depth.0, depth.1, false), barriers(motion.0, motion.1, false)].into_iter().flatten().collect();
+        let mut enh_pre = Vec::new();
+        let mut enh_post = Vec::new();
+        let mut pre = Vec::new();
+        let mut post = Vec::new();
+        if let Some(ref copy) = depth_enh {
+            let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+            enh_pre.extend(there);
+            enh_post.extend(back);
+        } else {
+            if let Some(b) = barriers(depth.0, depth.1, true) {
+                pre.push(b);
+            }
+            if let Some(b) = barriers(depth.0, depth.1, false) {
+                post.push(b);
+            }
+        }
+        if let Some(ref copy) = motion_enh {
+            let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+            enh_pre.extend(there);
+            enh_post.extend(back);
+        } else {
+            if let Some(b) = barriers(motion.0, motion.1, true) {
+                pre.push(b);
+            }
+            if let Some(b) = barriers(motion.0, motion.1, false) {
+                post.push(b);
+            }
+        }
         // SAFETY: an open list, live resources borrowed for the copies.
         unsafe {
+            if !enh_pre.is_empty() {
+                crate::barriers::record_textures(list, &enh_pre);
+            }
             if !pre.is_empty() {
                 list.ResourceBarrier(&pre);
             }
@@ -434,6 +465,9 @@ impl Bars {
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            }
+            if !enh_post.is_empty() {
+                crate::barriers::record_textures(list, &enh_post);
             }
             if !post.is_empty() {
                 list.ResourceBarrier(&post);
@@ -497,9 +531,16 @@ impl Bars {
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
+                let motion_enh = crate::resource::enhanced_copy_of(motion.0);
                 let wanted = D3D12_RESOURCE_STATE_COPY_DEST;
                 let mut pre = Vec::new();
-                if state(motion.1) != wanted {
+                let mut enh_post = Vec::new();
+                if let Some(ref copy) = motion_enh {
+                    let (there, back) =
+                        crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_DEST);
+                    crate::barriers::record_textures(list, &there);
+                    enh_post = back;
+                } else if state(motion.1) != wanted {
                     pre.push(crate::host::transition(motion.0, state(motion.1), wanted));
                 }
                 // SAFETY: an open list; locations of live resources.
@@ -513,6 +554,9 @@ impl Bars {
                             let area = D3D12_BOX { left: 0, top: 0, front: 0, right: w, bottom: n, back: 1 };
                             list.CopyTextureRegion(&dst, 0, y, 0, &from, Some(&area));
                         }
+                    }
+                    if !enh_post.is_empty() {
+                        crate::barriers::record_textures(list, &enh_post);
                     }
                     if !pre.is_empty() {
                         list.ResourceBarrier(&[crate::host::transition(motion.0, wanted, state(motion.1))]);
@@ -544,16 +588,31 @@ impl Bars {
                     Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 } },
                 };
                 let handle = host.dsv(depth.0, Some(&desc));
+                let depth_enh = crate::resource::enhanced_copy_of(depth.0);
                 let wanted = D3D12_RESOURCE_STATE_DEPTH_WRITE;
                 // SAFETY: an open list; a live depth texture and a view just made.
                 unsafe {
-                    if state(depth.1) != wanted {
-                        list.ResourceBarrier(&[crate::host::transition(depth.0, state(depth.1), wanted)]);
-                    }
+                    let enh_post = if let Some(ref copy) = depth_enh {
+                        let (there, back) = crate::barriers::bracket_layout(
+                            copy,
+                            crate::barriers::LAYOUT_DEPTH_STENCIL_WRITE,
+                            crate::barriers::SYNC_DEPTH_STENCIL,
+                            crate::barriers::ACCESS_DEPTH_STENCIL_WRITE,
+                        );
+                        crate::barriers::record_textures(list, &there);
+                        back
+                    } else {
+                        if state(depth.1) != wanted {
+                            list.ResourceBarrier(&[crate::host::transition(depth.0, state(depth.1), wanted)]);
+                        }
+                        Vec::new()
+                    };
                     if !rects.is_empty() {
                         list.ClearDepthStencilView(handle, D3D12_CLEAR_FLAG_DEPTH, if inverted { 0.0 } else { 1.0 }, 0, Some(&rects));
                     }
-                    if state(depth.1) != wanted {
+                    if depth_enh.is_some() {
+                        crate::barriers::record_textures(list, &enh_post);
+                    } else if state(depth.1) != wanted {
                         list.ResourceBarrier(&[crate::host::transition(depth.0, wanted, state(depth.1))]);
                     }
                 }

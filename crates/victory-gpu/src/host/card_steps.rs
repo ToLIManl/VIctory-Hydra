@@ -501,7 +501,7 @@ fn copied_reads(copies: &[Writer], runs: &[&HostList], mut forwards: Option<&mut
     for list in runs {
         for step in list.deferred().copies.iter() {
             match step {
-                Step::Refresh(shadow, at, len) => {
+                Step::Refresh(shadow, at, len) | Step::Exact(shadow, at, len) => {
                     for w in copies.iter().filter(|w| meet((w.from, w.to), (*at, *at + *len))) {
                         if w.shadow.as_ref().is_some_and(|s| Arc::ptr_eq(s, shadow)) {
                             continue;
@@ -631,11 +631,18 @@ fn plan_with(
     let mut taken = vec![false; does.len()];
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_copies = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copies = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
             _ => {}
         }
     }
@@ -660,6 +667,11 @@ fn plan_with(
         }
         if taken.iter().filter(|t| **t).count() > MOST {
             return Err("too many steps depend on it");
+        }
+        // Fast path: when no step writes title memory (`written.is_empty()`) and no
+        // `Does::Copy` exists in `does`, no untaken fill can depend on `read` or `written`.
+        if written.is_empty() && !has_copies {
+            break;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -701,28 +713,39 @@ fn plan_with(
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i] && !given[i]).collect();
     // What stays on the CPU and reads what an earlier taken copy writes
-    // would read it too early.
-    let mut behind: Vec<(usize, usize)> = Vec::new();
-    for (i, d) in does.iter().enumerate() {
-        if taken[i] {
-            if let Some((_, w)) = reads_writes(d)
-                && w.0 < w.1
-            {
-                join_ranges(&mut behind, [w]);
+    // would read it too early. Only possible when at least one taken step writes.
+    if !written.is_empty() {
+        let mut behind: Vec<(usize, usize)> = Vec::new();
+        for (i, d) in does.iter().enumerate() {
+            if taken[i] {
+                if let Some((_, w)) = reads_writes(d)
+                    && w.0 < w.1
+                {
+                    join_ranges(&mut behind, [w]);
+                }
+                continue;
             }
-            continue;
-        }
-        match *d {
-            Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
-                return Err("a texture or expanded vertices read what it writes");
+            match *d {
+                Does::Read { from, to, .. } if touched(&behind, (from, to)) => {
+                    return Err("a texture or expanded vertices read what it writes");
+                }
+                Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
+                    return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
+                }
+                _ => {}
             }
-            Does::Fill { src, len, .. } if touched(&behind, (src, src + len)) => {
-                return Err("a fill of memory the card cannot be given the bytes of reads what it writes");
-            }
-            _ => {}
         }
     }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
+    if written.is_empty() {
+        // Pure-fill fast path: zero taken copies means every fill is level 0 with zero heap allocations.
+        for &i in &order {
+            if reads_writes(&does[i]).is_some() {
+                out.push((i, 0));
+            }
+        }
+        return Ok(out);
+    }
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
     let mut copies: Vec<usize> = Vec::new();
@@ -734,19 +757,27 @@ fn plan_with(
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
-            }
-        }
         if writes {
+            for k in 0..out.len() {
+                let (j, at) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
             copies.push(out.len());
+        } else {
+            for &k in &copies {
+                let (j, at) = out[k];
+                let Some((jr, jw)) = reads_writes(&does[j]) else {
+                    continue;
+                };
+                if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
+                    level = at + 1;
+                }
+            }
         }
         out.push((i, level));
     }
@@ -839,28 +870,35 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 struct Lists {
     does: Vec<Does>,
     steps: Vec<(usize, usize)>,
+    run_indices: Vec<usize>,
 }
 
 thread_local! {
-    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, usize)>)> =
-        const { std::cell::Cell::new((Vec::new(), Vec::new())) };
+    static KEPT_LISTS: std::cell::Cell<(Vec<Does>, Vec<(usize, usize)>, Vec<usize>)> =
+        const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 impl Drop for Lists {
     fn drop(&mut self) {
-        let (mut does, mut steps) = (std::mem::take(&mut self.does), std::mem::take(&mut self.steps));
+        let (mut does, mut steps, mut run_indices) = (
+            std::mem::take(&mut self.does),
+            std::mem::take(&mut self.steps),
+            std::mem::take(&mut self.run_indices),
+        );
         does.clear();
         steps.clear();
-        KEPT_LISTS.set((does, steps));
+        run_indices.clear();
+        KEPT_LISTS.set((does, steps, run_indices));
     }
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
 /// its place in it). `written`: what flights may write.
 fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
-    let (mut does, mut steps) = KEPT_LISTS.take();
+    let (mut does, mut steps, mut run_indices) = KEPT_LISTS.take();
     does.clear();
     steps.clear();
+    run_indices.clear();
     // Fills that take a copy's bytes are not stopped by flights.
     let forwards = place::forwards(written, runs);
     for (n, list) in runs.iter().enumerate() {
@@ -893,7 +931,7 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
                     asked: touches(written, at, at.saturating_add(len)),
                 },
                 &Step::Host(_, (from, to)) if from < to => Does::Read { from, to, asked: false },
-                Step::Refresh(shadow, at, len) => Does::Refresh {
+                Step::Refresh(shadow, at, len) | Step::Exact(shadow, at, len) => Does::Refresh {
                     shadow: Arc::as_ptr(shadow) as usize,
                     from: *at,
                     to: *at + *len,
@@ -903,9 +941,10 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> Lists {
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            run_indices.push(n);
         }
     }
-    Lists { does, steps }
+    Lists { does, steps, run_indices }
 }
 
 /// With flights in the air: before which of `runs` the submission is cut so
@@ -926,7 +965,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let lists = does_of(&written, runs);
     let (does, steps) = (&lists.does, &lists.steps);
     let mut behind = None;
-    if plan_with(&does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
+    if plan_with(does, stage(), true, placed_fills(), &mut behind, &mut Vec::new()) != Err(BEHIND_PLACED) {
         return None;
     }
     let (placed, reader) = behind?;
@@ -954,6 +993,16 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
+
+/// O(1) variant of [`fill_to`] using the pre-recorded index into `runs`.
+#[inline]
+fn fill_to_idx(runs: &[&HostList], run_idx: usize, step_idx: usize) -> Option<FillTo> {
+    let list = runs.get(run_idx)?;
+    match list.deferred().copies.get(step_idx)? {
+        Step::Fill(_, _, _, to) => to.clone(),
+        _ => None,
+    }
+}
 
 /// Where the bytes of the fill that is `step` (its list by address, its place
 /// in it) go.
@@ -1064,8 +1113,14 @@ fn record(
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
     let mut dests: Vec<&ID3D12Resource> = Vec::new();
     for (all, list) in [(reads, &mut sources), (writes, &mut dests)] {
+        let mut last_raw = std::ptr::null_mut();
         for &(buffer, ..) in all {
-            if !list.iter().any(|b| b.as_raw() == buffer.as_raw()) {
+            let raw = buffer.as_raw();
+            if raw == last_raw {
+                continue;
+            }
+            last_raw = raw;
+            if !list.iter().any(|b| b.as_raw() == raw) {
                 list.push(buffer);
             }
         }
@@ -1545,11 +1600,11 @@ impl Host {
         let (does, steps) = (&mut lists.does, &lists.steps);
         let serve = placed_fills();
         let by_source = !serve && placed_reads() && read_behind_placed(does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
+        if by_source && placed_read_on_cpu(does, written) {
             return Err(PLACED_READER);
         }
         let mut served = Vec::new();
-        let chosen = plan_with(&does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?;
+        let chosen = plan_with(does, stage(), placed_order() || by_source || serve, serve, &mut None, &mut served)?;
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]).
         let mut learned = Vec::new();
@@ -1575,7 +1630,7 @@ impl Host {
         // The fills given a copy at its place's bytes: the slot, and where in
         // that copy's host copy on the card they are. Checked before anything
         // is recorded or written.
-        let shown = show_placed(written, runs, &does, &steps, &served)?;
+        let shown = show_placed(written, runs, does, steps, &served)?;
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
             let line = line();
@@ -1620,7 +1675,7 @@ impl Host {
             let to = match does[i] {
                 Does::Copy { .. } => {
                     let to = holder(&writers, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    if elsewhere(does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
@@ -1637,7 +1692,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fill_to_idx(runs, lists.run_indices[i], steps[i].1) {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer, offset)) => To::Buffer(buffer, offset),
                     None => continue,
@@ -2141,7 +2196,9 @@ mod tests {
         assert!(late::written(changed, changed + 240));
         // The whole page: another constant buffer in it waits too.
         assert!(late::written(page + 4096, page + 4096 + 16));
-        drop(memory);
+        // Keep `memory` leaked for the test process lifetime so the allocator
+        // cannot hand this learned page to a parallel test (`late::WRITTEN` is global).
+        std::mem::forget(memory);
     }
 
     /// A fill the CPU did into upload memory, whose place the title wrote
@@ -2160,7 +2217,8 @@ mod tests {
         late::landed_cpu(&cpu);
         assert!(!late::written(kept, kept + 32));
         assert!(late::written(changed, changed + 0x220));
-        drop((memory, upload));
+        std::mem::forget(memory);
+        drop(upload);
     }
 
     /// Only what is asked for is taken, all of it, and a step that stands
@@ -2452,6 +2510,7 @@ mod tests {
 
         let items = [Late::Run(Flight {
             number: 1,
+            engine: crate::host::two_queues::Engine::Direct,
             fence: 1,
             lists: Vec::new(),
             order: Vec::new(),
@@ -2728,7 +2787,7 @@ void main() {
         let lists = does_of(&written, &[&list]);
         let (does, steps) = (&lists.does, &lists.steps);
         assert_eq!(does.len(), 3);
-        assert_eq!(plan(&does, 1, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
+        assert_eq!(plan(does, 1, true, &mut None), Ok(vec![(0, 0), (2, 0)]));
         // A buffer fill (`slot: false`) behind a `Placed` copy must report `BEHIND_PLACED`
         // under `VICTORY_PLACED_FILLS` so `cut_for` can split multi-list submissions.
         assert_eq!(

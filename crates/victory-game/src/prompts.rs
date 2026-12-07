@@ -2,17 +2,22 @@
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
-//! redraws that movie: each icon becomes the key that the keyboard's stand-in
-//! gamepad binds to the icon's control. [`hook`] hands the redrawn movie to
-//! the title. The movie is recognised by its structure, and nothing of it is
-//! kept here. Prompts do not follow rebinding or a device change, and the
-//! title's animated prompts keep their own pictures.
+//! redraws that movie using the live active bindings from
+//! [`victory_core::input_prompts`] (`VICTORY_KBM_GTA=1`, stock `VICTORY_KBM_GTA=0`,
+//! or custom F1 Controls rebinds). [`hook`] hands the redrawn movie to the title
+//! when keyboard/mouse is active and keeps the title's original Xbox controller
+//! movie untouched when a gamepad is active. The movie is recognised by its
+//! structure, and nothing of it is kept here; the title's animated prompts keep
+//! their own pictures.
 
 use std::collections::{HashMap, HashSet};
 
+use victory_core::input_prompts::{
+    self, InputDevice, PromptBindings, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MBUTTON,
+    VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SPACE, VK_XBUTTON1, VK_XBUTTON2,
+};
 use victory_core::pad::{
     PadControl, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
-    fallback_key,
 };
 use victory_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
@@ -136,17 +141,74 @@ pub(crate) struct Glyph {
 }
 
 /// What a key cap shows for a virtual key; `None` for a key without one.
+/// Covers mouse buttons, modifiers, Space, navigation/function/punctuation keys,
+/// digits, arrows, and A-Z so every binding in `victory-gpu::controls` and the
+/// stand-in pad renders accurately. `VK_F1` (`0x70`) stays unlabelled (reserved
+/// for the settings menu).
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const DIGITS: &str = "0123456789";
     Some(match virtual_key {
+        VK_LBUTTON => "LMB",
+        VK_RBUTTON => "RMB",
+        VK_MBUTTON => "MMB",
+        VK_XBUTTON1 => "M4",
+        VK_XBUTTON2 => "M5",
         VK_BACK => "\u{232B}",
         VK_TAB => "Tab",
         VK_RETURN => "\u{21B5}",
+        0x10 | VK_LSHIFT | VK_RSHIFT => "Shift",
+        0x11 | VK_LCONTROL | VK_RCONTROL => "Ctrl",
+        0x12 | VK_LMENU | VK_RMENU => "Alt",
+        0x14 => "Caps",
         VK_ESCAPE => "Esc",
+        VK_SPACE => "Space",
+        0x21 => "PgUp",
+        0x22 => "PgDn",
+        0x23 => "End",
+        0x24 => "Home",
         VK_LEFT => "\u{2190}",
         VK_UP => "\u{2191}",
         VK_RIGHT => "\u{2192}",
         VK_DOWN => "\u{2193}",
+        0x2D => "Ins",
+        0x2E => "Del",
+        0x60 => "N0",
+        0x61 => "N1",
+        0x62 => "N2",
+        0x63 => "N3",
+        0x64 => "N4",
+        0x65 => "N5",
+        0x66 => "N6",
+        0x67 => "N7",
+        0x68 => "N8",
+        0x69 => "N9",
+        0x71 => "F2",
+        0x72 => "F3",
+        0x73 => "F4",
+        0x74 => "F5",
+        0x75 => "F6",
+        0x76 => "F7",
+        0x77 => "F8",
+        0x78 => "F9",
+        0x79 => "F10",
+        0x7A => "F11",
+        0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "~",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
+        b'0'..=b'9' => {
+            let at = usize::from(virtual_key - b'0');
+            DIGITS.get(at..=at)?
+        }
         b'A'..=b'Z' => {
             let at = usize::from(virtual_key - b'A');
             LETTERS.get(at..=at)?
@@ -155,8 +217,22 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
     })
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    controls.iter().map(|&control| key_label(fallback_key(control))).collect()
+/// Key cap labels for `controls` using an explicit [`PromptBindings`] snapshot.
+pub(crate) fn labels_for_bindings(
+    bindings: &PromptBindings,
+    controls: &[PadControl],
+) -> Option<Vec<&'static str>> {
+    controls
+        .iter()
+        .map(|&control| key_label(bindings.key_for(control)))
+        .collect()
+}
+
+/// Key cap labels for `controls` using the currently active KBM bindings.
+#[must_use]
+pub fn active_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    let bindings = input_prompts::active_prompt_bindings();
+    labels_for_bindings(&bindings, controls)
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -326,16 +402,23 @@ pub(crate) enum Refusal {
     NothingDrawn,
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
-#[cfg_attr(
-    not(any(windows, test)),
-    expect(dead_code, reason = "only the Windows hook draws key caps")
-)]
-pub(crate) fn key_caps(
-    movie: &[u8],
-    glyph: &dyn Fn(char) -> Option<Glyph>,
-) -> Result<Vec<u8>, Refusal> {
+/// Outcome of resolving an icon movie for a live input device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum PromptMovie {
+    /// Keep the title's original unmodified Xbox controller icon movie.
+    OriginalXbox,
+    /// Serve a redrawn icon movie carrying the active keyboard/mouse key caps.
+    KeyCaps(Vec<u8>),
+}
+
+struct ParsedIconMovie<'a> {
+    movie: Movie<'a>,
+    uses: HashMap<u16, u32>,
+    icons: Vec<(&'static [PadControl], Vec<u16>)>,
+}
+
+fn parse_icon_movie(movie: &[u8]) -> Result<ParsedIconMovie<'_>, Refusal> {
     let movie = Movie::parse(movie).ok_or(Refusal::NotIconMovie)?;
     // The class table first: it alone tells most movies apart. The first
     // class of each known number names that icon's sprite.
@@ -364,20 +447,39 @@ pub(crate) fn key_caps(
     let sprites = movie.sprites().ok_or(Refusal::Unreadable)?;
     let timeline = movie.timeline().ok_or(Refusal::Unreadable)?;
     let uses = uses(&sprites, &timeline).ok_or(Refusal::Unreadable)?;
-    let icons: Vec<(&[PadControl], Vec<u16>)> = sprites
+    let icons: Vec<(&'static [PadControl], Vec<u16>)> = sprites
         .iter()
         .filter_map(|sprite| Some((wanted.remove(&sprite.id)?, still_shapes(sprite)?)))
         .collect();
     if icons.iter().filter(|(_, shapes)| shapes.len() >= 2).count() < FEWEST_ICONS {
         return Err(Refusal::NotIconMovie);
     }
+    Ok(ParsedIconMovie { movie, uses, icons })
+}
+
+/// Validates that `movie` is a structurally readable icon movie without drawing
+/// key caps yet (allows keeping the original Xbox movie while on Gamepad).
+#[allow(dead_code)]
+pub(crate) fn validate_icon_movie(movie: &[u8]) -> Result<(), Refusal> {
+    parse_icon_movie(movie).map(|_| ())
+}
+
+/// `movie` with each known icon drawn as a key cap for `bindings`, labelled
+/// with `glyph`'s outlines.
+#[allow(dead_code)]
+pub(crate) fn key_caps_for_bindings(
+    movie: &[u8],
+    bindings: &PromptBindings,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let ParsedIconMovie { movie, uses, icons } = parse_icon_movie(movie)?;
     let definitions = movie.shape_counts();
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
     for character in icons
         .iter()
-        .filter_map(|(controls, _)| input_labels(controls))
+        .filter_map(|(controls, _)| labels_for_bindings(bindings, controls))
         .flatten()
         .flat_map(str::chars)
     {
@@ -401,7 +503,7 @@ pub(crate) fn key_caps(
         {
             continue;
         }
-        let Some(keys) = input_labels(controls) else {
+        let Some(keys) = labels_for_bindings(bindings, controls) else {
             continue;
         };
         let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
@@ -420,6 +522,50 @@ pub(crate) fn key_caps(
         return Err(Refusal::NothingDrawn);
     }
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
+/// `movie` with each known icon drawn as a key cap using the currently active
+/// bindings from [`victory_core::input_prompts`].
+#[allow(dead_code)]
+pub(crate) fn key_caps(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let bindings = input_prompts::active_prompt_bindings();
+    key_caps_for_bindings(movie, &bindings, glyph)
+}
+
+/// Resolves an icon movie for an explicit [`InputDevice`] and [`PromptBindings`]:
+/// returns [`PromptMovie::OriginalXbox`] on [`InputDevice::Gamepad`] without
+/// mutating `original`, and [`PromptMovie::KeyCaps`] on [`InputDevice::KeyboardMouse`].
+#[allow(dead_code)]
+pub(crate) fn resolve_movie_for_device(
+    original: &[u8],
+    device: InputDevice,
+    bindings: &PromptBindings,
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<PromptMovie, Refusal> {
+    match device {
+        InputDevice::Gamepad => {
+            validate_icon_movie(original)?;
+            Ok(PromptMovie::OriginalXbox)
+        }
+        InputDevice::KeyboardMouse => {
+            key_caps_for_bindings(original, bindings, glyph).map(PromptMovie::KeyCaps)
+        }
+    }
+}
+
+/// Resolves an icon movie using the live [`input_prompts::last_input_device`]
+/// and [`input_prompts::active_prompt_bindings`] state.
+#[allow(dead_code)]
+pub(crate) fn resolve_live_movie(
+    original: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<PromptMovie, Refusal> {
+    let device = input_prompts::last_input_device();
+    let bindings = input_prompts::active_prompt_bindings();
+    resolve_movie_for_device(original, device, &bindings, glyph)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -554,6 +700,10 @@ pub(crate) mod fixtures {
     pub(crate) fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
         parts(icons).movie()
     }
+
+    /// Serialises tests in `prompts` and `prompts::hook` that mutate the
+    /// process-wide `victory_core::input_prompts` device/bindings bus.
+    pub(crate) static LIVE_BUS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 }
 
 #[cfg(test)]
@@ -562,21 +712,29 @@ mod tests {
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
+    use victory_core::input_prompts::{
+        self, InputDevice, PromptBindings, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+        VK_MBUTTON, VK_RBUTTON, VK_SPACE, VK_XBUTTON1, VK_XBUTTON2,
+    };
     use victory_core::pad::{PadControl, VK_BACK, VK_RETURN, fallback_key};
     use victory_formats::gfx::{Contour, Edge, Point};
 
     use super::fixtures::{
-        DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
-        place, tag,
+        DEFINE_SHAPE_3, LIVE_BUS_TEST_LOCK, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons,
+        mask, parts, picture, place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{
+        Glyph, ICONS, PromptMovie, Refusal, controls, icon_number, key_caps, key_caps_for_bindings,
+        key_label, label, labels_for_bindings, resolve_live_movie, resolve_movie_for_device,
+    };
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
+        let stock = PromptBindings::stock();
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(labels_for_bindings(&stock, &move_right_stick), Some(vec!["I", "J"]));
+        assert_eq!(labels_for_bindings(&stock, &[C::RightStick]), Some(vec!["H"]));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -872,9 +1030,11 @@ mod tests {
             }
         };
 
-        let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
+        let redrawn =
+            key_caps_for_bindings(&icon_movie(&known_icons()), &PromptBindings::stock(), &no_arrows)
+                .unwrap();
 
-        // Icons 4 to 11 are the direction pad's, on the arrow keys.
+        // Icons 4 to 11 are the direction pad's, on the arrow keys in stock bindings.
         redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
     }
 
@@ -890,8 +1050,11 @@ mod tests {
             }
         };
 
-        let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+        let stock = PromptBindings::stock();
+        let enter =
+            key_caps_for_bindings(&icon_movie(&known_icons()), &stock, &only('\u{21B5}')).unwrap();
+        let backspace =
+            key_caps_for_bindings(&icon_movie(&known_icons()), &stock, &only('\u{232B}')).unwrap();
 
         redrawn_only(&enter, |id| id / 100 == 30);
         redrawn_only(&backspace, |id| id / 100 == 31);
@@ -909,7 +1072,8 @@ mod tests {
             square(character)
         };
 
-        key_caps(&icon_movie(&known_icons()), &counting).unwrap();
+        key_caps_for_bindings(&icon_movie(&known_icons()), &PromptBindings::stock(), &counting)
+            .unwrap();
 
         // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
         assert_eq!(asked.get(), 27);
@@ -919,9 +1083,23 @@ mod tests {
     fn every_key_of_the_stand_in_pad_has_a_label() {
         for control in ICONS.iter().flat_map(|(_, controls)| controls.iter()) {
             assert!(key_label(fallback_key(*control)).is_some(), "{control:?}");
+            assert!(
+                key_label(PromptBindings::gta_default().key_for(*control)).is_some(),
+                "gta {control:?}"
+            );
         }
         assert_eq!(key_label(0x1B), Some("Esc"));
         assert_eq!(key_label(b'Q'), Some("Q"));
+        assert_eq!(key_label(VK_LBUTTON), Some("LMB"));
+        assert_eq!(key_label(VK_RBUTTON), Some("RMB"));
+        assert_eq!(key_label(VK_MBUTTON), Some("MMB"));
+        assert_eq!(key_label(VK_XBUTTON1), Some("M4"));
+        assert_eq!(key_label(VK_XBUTTON2), Some("M5"));
+        assert_eq!(key_label(VK_SPACE), Some("Space"));
+        assert_eq!(key_label(VK_LSHIFT), Some("Shift"));
+        assert_eq!(key_label(VK_LCONTROL), Some("Ctrl"));
+        assert_eq!(key_label(VK_LMENU), Some("Alt"));
+        assert_eq!(key_label(0x00), None);
         assert_eq!(key_label(0x70), None);
     }
 
@@ -1000,5 +1178,207 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+
+    #[test]
+    fn every_icon_under_gta_and_stock_presets_matches_expected_labels() {
+        let gta = PromptBindings::gta_default();
+        let stock = PromptBindings::stock();
+
+        // Verify all 24 PadControls under VICTORY_KBM_GTA=1 match `gameinput::hydra_kbm_pad`.
+        let expected_gta: &[(PadControl, &str)] = &[
+            (PadControl::Menu, "Esc"),
+            (PadControl::View, "V"),
+            (PadControl::A, "Space"),
+            (PadControl::B, "Ctrl"),
+            (PadControl::X, "R"),
+            (PadControl::Y, "F"),
+            (PadControl::Up, "T"),
+            (PadControl::Down, "Z"),
+            (PadControl::Left, "G"),
+            (PadControl::Right, "E"),
+            (PadControl::LeftShoulder, "Tab"),
+            (PadControl::RightShoulder, "Q"),
+            (PadControl::LeftStick, "Shift"),
+            (PadControl::RightStick, "C"),
+            (PadControl::LeftTrigger, "RMB"),
+            (PadControl::RightTrigger, "LMB"),
+            (PadControl::LeftStickUp, "W"),
+            (PadControl::LeftStickDown, "S"),
+            (PadControl::LeftStickLeft, "A"),
+            (PadControl::LeftStickRight, "D"),
+            (PadControl::RightStickUp, "I"),
+            (PadControl::RightStickDown, "K"),
+            (PadControl::RightStickLeft, "J"),
+            (PadControl::RightStickRight, "L"),
+        ];
+        assert_eq!(expected_gta.len(), PadControl::ALL.len());
+        for &(control, expected) in expected_gta {
+            assert_eq!(
+                labels_for_bindings(&gta, &[control]),
+                Some(vec![expected]),
+                "GTA label mismatch for {control:?}"
+            );
+        }
+
+        // Verify all 24 PadControls under stock KBM (VICTORY_KBM_GTA=0).
+        let expected_stock: &[(PadControl, &str)] = &[
+            (PadControl::Menu, "Esc"),
+            (PadControl::View, "Tab"),
+            (PadControl::A, "\u{21B5}"),
+            (PadControl::B, "\u{232B}"),
+            (PadControl::X, "X"),
+            (PadControl::Y, "Y"),
+            (PadControl::Up, "\u{2191}"),
+            (PadControl::Down, "\u{2193}"),
+            (PadControl::Left, "\u{2190}"),
+            (PadControl::Right, "\u{2192}"),
+            (PadControl::LeftShoulder, "Q"),
+            (PadControl::RightShoulder, "E"),
+            (PadControl::LeftStick, "F"),
+            (PadControl::RightStick, "H"),
+            (PadControl::LeftTrigger, "Z"),
+            (PadControl::RightTrigger, "C"),
+            (PadControl::LeftStickUp, "W"),
+            (PadControl::LeftStickDown, "S"),
+            (PadControl::LeftStickLeft, "A"),
+            (PadControl::LeftStickRight, "D"),
+            (PadControl::RightStickUp, "I"),
+            (PadControl::RightStickDown, "K"),
+            (PadControl::RightStickLeft, "J"),
+            (PadControl::RightStickRight, "L"),
+        ];
+        assert_eq!(expected_stock.len(), PadControl::ALL.len());
+        for &(control, expected) in expected_stock {
+            assert_eq!(
+                labels_for_bindings(&stock, &[control]),
+                Some(vec![expected]),
+                "Stock label mismatch for {control:?}"
+            );
+        }
+
+        // Both presets must redraw every single icon cleanly in the movie.
+        let movie = icon_movie(&known_icons());
+        for bindings in [&gta, &stock] {
+            let redrawn = key_caps_for_bindings(&movie, bindings, &square).unwrap();
+            redrawn_only(&redrawn, |_| true);
+        }
+    }
+
+    #[test]
+    fn gta_pedestal_left_trigger_icon_draws_rmb_and_not_z() {
+        let gta = PromptBindings::gta_default();
+        let movie = icon_movie(&known_icons());
+
+        let only_chars = |chars: &'static str| {
+            move |ch: char| {
+                if chars.contains(ch) {
+                    square(ch)
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Only 'Z' available -> ONLY icon 5 (D-Pad Down) redraws, NEVER icon 35 (LT)!
+        let only_z = key_caps_for_bindings(&movie, &gta, &only_chars("Z")).unwrap();
+        redrawn_only(&only_z, |id| id / 100 == 5);
+
+        // Only 'R', 'M', 'B' available -> icon 32 (X="R") and icon 35 (LT="RMB") redraw!
+        let only_rmb = key_caps_for_bindings(&movie, &gta, &only_chars("RMB")).unwrap();
+        redrawn_only(&only_rmb, |id| matches!(id / 100, 32 | 35));
+
+        // Only 'E' available -> ONLY icon 7 (D-Pad Right / Interact="E"), NEVER icon 36 (RB)!
+        let only_e = key_caps_for_bindings(&movie, &gta, &only_chars("E")).unwrap();
+        redrawn_only(&only_e, |id| id / 100 == 7);
+
+        // Only 'F' available -> ONLY icon 33 (Y / EnterVehicle="F"), NEVER icon 16 (LS)!
+        let only_f = key_caps_for_bindings(&movie, &gta, &only_chars("F")).unwrap();
+        redrawn_only(&only_f, |id| id / 100 == 33);
+
+        // Only 'V' available -> ONLY icon 39 (View / CameraView="V")!
+        let only_v = key_caps_for_bindings(&movie, &gta, &only_chars("V")).unwrap();
+        redrawn_only(&only_v, |id| id / 100 == 39);
+    }
+
+    #[test]
+    fn custom_rebinds_redraw_updated_key_caps() {
+        let mut custom = PromptBindings::gta_default();
+        custom.set_key(PadControl::Right, b'H');
+        custom.set_key(PadControl::LeftTrigger, VK_XBUTTON1); // "M4"
+        assert_eq!(labels_for_bindings(&custom, &[PadControl::Right]), Some(vec!["H"]));
+        assert_eq!(labels_for_bindings(&custom, &[PadControl::LeftTrigger]), Some(vec!["M4"]));
+
+        let movie = icon_movie(&known_icons());
+        let only_h = |ch: char| (ch == 'H').then(|| square(ch)).flatten();
+        let redrawn = key_caps_for_bindings(&movie, &custom, &only_h).unwrap();
+        redrawn_only(&redrawn, |id| id / 100 == 7);
+    }
+
+    #[test]
+    fn resolve_movie_for_device_toggles_cleanly_without_clobbering_original() {
+        let original = icon_movie(&known_icons());
+        let snapshot = original.clone();
+        let gta = PromptBindings::gta_default();
+
+        // KB/M produces redrawn key caps while leaving `original` untouched.
+        let kbm = resolve_movie_for_device(&original, InputDevice::KeyboardMouse, &gta, &square)
+            .unwrap();
+        let PromptMovie::KeyCaps(ref kbm_bytes) = kbm else {
+            panic!("expected KeyCaps on KeyboardMouse");
+        };
+        assert_ne!(kbm_bytes.as_slice(), original.as_slice());
+        assert_eq!(original, snapshot);
+
+        // Switching to Gamepad restores original Xbox glyphs without mutating anything.
+        assert_eq!(
+            resolve_movie_for_device(&original, InputDevice::Gamepad, &gta, &square),
+            Ok(PromptMovie::OriginalXbox)
+        );
+        assert_eq!(original, snapshot);
+
+        // Switching back to KB/M returns identical key-cap bytes.
+        assert_eq!(
+            resolve_movie_for_device(&original, InputDevice::KeyboardMouse, &gta, &square),
+            Ok(kbm)
+        );
+
+        // Non-icon movies are still refused regardless of active device.
+        assert_eq!(
+            resolve_movie_for_device(b"GFX", InputDevice::Gamepad, &gta, &square),
+            Err(Refusal::NotIconMovie)
+        );
+    }
+
+    #[test]
+    fn resolve_live_movie_follows_victory_core_device_and_bindings_bus() {
+        let _guard = LIVE_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let original = icon_movie(&known_icons());
+
+        input_prompts::publish_prompt_bindings(PromptBindings::gta_default());
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        let gta_movie = match resolve_live_movie(&original, &square).unwrap() {
+            PromptMovie::KeyCaps(bytes) => bytes,
+            PromptMovie::OriginalXbox => panic!("expected GTA KeyCaps"),
+        };
+
+        // Switch live to Gamepad -> OriginalXbox.
+        input_prompts::set_last_input_device(InputDevice::Gamepad);
+        assert_eq!(
+            resolve_live_movie(&original, &square),
+            Ok(PromptMovie::OriginalXbox)
+        );
+
+        // Switch live back to KeyboardMouse with Stock bindings -> distinct redrawn movie.
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        input_prompts::publish_prompt_bindings(PromptBindings::stock());
+        let stock_movie = match resolve_live_movie(&original, &square).unwrap() {
+            PromptMovie::KeyCaps(bytes) => bytes,
+            PromptMovie::OriginalXbox => panic!("expected Stock KeyCaps"),
+        };
+        assert_ne!(gta_movie, stock_movie);
+
+        input_prompts::reset_last_input_device();
+        input_prompts::reset_prompt_bindings();
     }
 }

@@ -166,9 +166,15 @@ pub(crate) fn place_process() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
+        if allow_priority_boost() {
+            enable_process_priority_boost();
+        }
         let Some((big, rest)) = halves() else {
             tracing::info!("no larger cache on a part of 16 logical processors or more: the process is not placed");
             carve_submit_core_alone();
+            if w4_sched_relief() {
+                reconcile_w4_sched_relief(true);
+            }
             return;
         };
         let sets = cpu_sets();
@@ -186,6 +192,10 @@ pub(crate) fn place_process() {
         let on = format!("{lps:#x}");
         if std::env::var_os("VICTORY_CACHE_CORES").is_none_or(|v| v != "1") {
             tracing::info!(on, "the process is not put on the logical processors under the larger cache (VICTORY_CACHE_CORES=1: it is)");
+            carve_submit_core_alone();
+            if w4_sched_relief() {
+                reconcile_w4_sched_relief(true);
+            }
             return;
         }
         let (mut ours, mut all) = (0usize, 0usize);
@@ -234,27 +244,43 @@ pub(crate) fn place_process() {
 /// (and never with `VICTORY_SUBMIT_CORE=0`): on that laptop, median fps 19.0 with it against 19.6
 /// without (one run each, inside the run-to-run noise of about 1.5 fps), 20.2-20.5 with it and
 /// `VICTORY_WAIT_SPIN=500`; not shown to help yet.
+/// On a single-class SMT processor with six physical cores or more, selects the
+/// highest-numbered physical core (away from core 0's interrupt load) for
+/// `victory-submit` alone: returns `(core_index, primary_set_id, non_submit_set_ids)`.
+fn plan_submit_core_alone(sets: &[(u32, u8, u8, u8)]) -> Option<(u8, u32, Vec<u32>)> {
+    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+    // Two kinds of cores: the submitting thread is kept on the fast ones already.
+    if !fast_of(&classes).is_empty() {
+        return None;
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 6 || sets.len() < cores.len() * 2 {
+        return None;
+    }
+    let core = *cores.last()?;
+    let &(id, ..) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2)?;
+    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    (!others.is_empty()).then_some((core, id, others))
+}
+
 fn carve_submit_core_alone() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask, SetProcessDefaultCpuSets};
     if submit_core_mode() == SubmitCore::Off || std::env::var_os("VICTORY_SUBMIT_CORE_ALONE").is_none_or(|v| v != "1") {
         return;
     }
     let sets = cpu_sets();
-    let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
-    // Two kinds of cores: the submitting thread is kept on the fast ones already.
-    if !fast_of(&classes).is_empty() {
+    let Some((core, id, others)) = plan_submit_core_alone(&sets) else {
+        let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+        if fast_of(&classes).is_empty() {
+            let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
+            cores.sort_unstable();
+            cores.dedup();
+            tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
+        }
         return;
-    }
-    let mut cores: Vec<u8> = sets.iter().map(|s| s.3).collect();
-    cores.sort_unstable();
-    cores.dedup();
-    if cores.len() < 6 || sets.len() < cores.len() * 2 {
-        tracing::info!(cores = cores.len(), logical = sets.len(), "no core kept for the submitting thread: fewer than six cores, or no SMT");
-        return;
-    }
-    let core = *cores.last().expect("six cores or more");
-    let Some(&(id, ..)) = sets.iter().filter(|s| s.3 == core).min_by_key(|s| s.2) else { return };
-    let others: Vec<u32> = sets.iter().filter(|s| s.3 != core).map(|s| s.0).collect();
+    };
     let every = sets.iter().fold(0usize, |m, s| m | 1 << s.2);
     let (mut ours, mut all) = (0usize, 0usize);
     // SAFETY: this process's own masks.
@@ -275,6 +301,304 @@ fn carve_submit_core_alone() {
 
 /// Whether [`carve_submit_core_alone`] kept a core for the submitting thread.
 static SUBMIT_ALONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether `VICTORY_W4_SCHED_RELIEF` currently owns the carved submit core.
+static W4_CARVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Serializes live `0 -> 1 -> 0` updates of process CPU sets and host worker priorities.
+static W4_SCHED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Duplicated Win32 handle of `victory-submit`, for live `VICTORY_AB` reconciliation.
+static SUBMIT_THREAD: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+/// Duplicated Win32 handles of `victory-list-*` (`THIN`), for live `VICTORY_AB` reconciliation.
+static LIST_THREADS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static W4_TEST_TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn w4_sched_can_activate_from(env_val: Option<&std::ffi::OsStr>, in_ab: bool) -> bool {
+    in_ab || env_val.is_some_and(|v| v == "1")
+}
+
+/// Whether `VICTORY_W4_SCHED_RELIEF` is enabled statically (`=1`) or registered
+/// in `VICTORY_AB`. When `false` (default), `keep_submit_core` and `keep_list_worker`
+/// skip all handle duplication and mutex locks.
+fn w4_sched_can_activate() -> bool {
+    #[cfg(test)]
+    if W4_TEST_TRACK.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    static CAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN.get_or_init(|| {
+        #[cfg(any(feature = "diagnostics", feature = "ab"))]
+        let in_ab = crate::ab::bit("VICTORY_W4_SCHED_RELIEF").is_some();
+        #[cfg(not(any(feature = "diagnostics", feature = "ab")))]
+        let in_ab = false;
+        w4_sched_can_activate_from(std::env::var_os("VICTORY_W4_SCHED_RELIEF").as_deref(), in_ab)
+    })
+}
+
+/// `VICTORY_W4_SCHED_RELIEF=1` (`0` / off by default; live-toggleable via `VICTORY_AB`):
+/// isolates `victory-submit` onto its own physical core on 6C+/SMT homogeneous CPUs
+/// and drops `victory-list-*` (`THIN`) from `ABOVE_NORMAL` (`+1`) to `NORMAL` (`0`) so
+/// 5 command-recording workers do not preempt `victory-submit` or `+1` submit helpers.
+fn w4_sched_relief() -> bool {
+    crate::asked_for!("VICTORY_W4_SCHED_RELIEF")
+}
+
+// SAFETY: standard Win32 `kernel32.dll` priority-boost APIs with exact ABI signatures.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetProcessPriorityBoost(process: *mut std::ffi::c_void, disable_priority_boost: i32) -> i32;
+    fn SetThreadPriorityBoost(thread: *mut std::ffi::c_void, disable_priority_boost: i32) -> i32;
+    #[cfg(test)]
+    fn GetThreadPriorityBoost(
+        thread: *mut std::ffi::c_void,
+        disable_priority_boost: *mut i32,
+    ) -> i32;
+}
+
+fn allow_priority_boost_from(env_val: Option<&std::ffi::OsStr>) -> bool {
+    env_val
+        .and_then(|v| v.to_str())
+        .is_some_and(|s| s.trim() == "1")
+}
+
+/// `VICTORY_ALLOW_PRIORITY_BOOST=1` (`0` / unset = off by default): keeps
+/// Windows dynamic wakeup priority boosts enabled for the process,
+/// `victory-submit`, and `victory-list-*`, and raises `victory-submit` to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (`+1`) (unless `VICTORY_SUBMIT_PRIORITY`
+/// overrides it) without carving CPU cores or demoting `victory-list-*`
+/// (`THIN` workers keep their `+1` `VICTORY_HELPER_PRIORITY=1` priority).
+fn allow_priority_boost() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        allow_priority_boost_from(std::env::var_os("VICTORY_ALLOW_PRIORITY_BOOST").as_deref())
+    })
+}
+
+fn enable_process_priority_boost() {
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    // SAFETY: enables dynamic wakeup priority boost (`bDisablePriorityBoost = 0`) on our process.
+    let ok = unsafe { SetProcessPriorityBoost(GetCurrentProcess(), 0) } != 0;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            ok,
+            "process dynamic wakeup priority boost kept enabled (VICTORY_ALLOW_PRIORITY_BOOST=1)"
+        );
+    });
+}
+
+fn enable_submit_priority_boost(what: &str, priority: i32) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    // SAFETY: enables dynamic wakeup priority boost (`bDisablePriorityBoost = 0`) on our process and submitting thread.
+    let (proc_ok, thread_ok) = unsafe {
+        let p = SetProcessPriorityBoost(GetCurrentProcess(), 0) != 0;
+        let t = SetThreadPriorityBoost(GetCurrentThread(), 0) != 0;
+        (p, t)
+    };
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            what,
+            priority,
+            proc_ok,
+            thread_ok,
+            "submitting thread raised with OS dynamic priority boost enabled, THIN workers preserved (VICTORY_ALLOW_PRIORITY_BOOST=1)"
+        );
+    });
+}
+
+fn enable_thread_priority_boost() {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    // SAFETY: enables dynamic wakeup priority boost (`bDisablePriorityBoost = 0`) on the calling worker thread.
+    unsafe {
+        let _ = SetThreadPriorityBoost(GetCurrentThread(), 0);
+    }
+}
+
+fn duplicate_current_thread() -> Option<usize> {
+    use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+    let mut out = std::ptr::null_mut();
+    // SAFETY: duplicates the current thread's pseudo-handle into a real handle in this process.
+    let ok = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            GetCurrentThread(),
+            GetCurrentProcess(),
+            &mut out,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    (ok != 0 && !out.is_null()).then_some(out as usize)
+}
+
+fn thread_alive(handle: usize) -> bool {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+    // SAFETY: zero-timeout query on a thread handle duplicated by this process.
+    unsafe { WaitForSingleObject(handle as _, 0) != WAIT_OBJECT_0 }
+}
+
+fn w4_carve_candidate() -> Option<&'static (u8, u32, Vec<u32>)> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    static CANDIDATE: std::sync::OnceLock<Option<(u8, u32, Vec<u32>)>> = std::sync::OnceLock::new();
+    CANDIDATE
+        .get_or_init(|| {
+            if submit_core_mode() == SubmitCore::Off {
+                return None;
+            }
+            let sets = cpu_sets();
+            let (core, id, others) = plan_submit_core_alone(&sets)?;
+            let every = sets
+                .iter()
+                .fold(0usize, |m, s| m | 1usize.checked_shl(u32::from(s.2)).unwrap_or(0));
+            let (mut ours, mut all) = (0usize, 0usize);
+            // SAFETY: queries this process's own affinity masks.
+            if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut all) } != 0
+                && ours & every != every
+            {
+                return None;
+            }
+            Some((core, id, others))
+        })
+        .as_ref()
+}
+
+fn submit_priority_for(isolated: bool, override_val: Option<&str>) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    match override_val.and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(p) => p.clamp(-2, 2),
+        None if isolated => THREAD_PRIORITY_HIGHEST,
+        None => THREAD_PRIORITY_ABOVE_NORMAL,
+    }
+}
+
+/// Updates process default CPU sets for `on` while holding [`W4_SCHED_LOCK`].
+/// Returns `Some(Some((core, id, others_len)))` when newly carved, `Some(None)` when
+/// restored to stock, or `None` when unchanged.
+fn reconcile_w4_carve_locked(on: bool) -> Option<Option<(u8, u32, usize)>> {
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessDefaultCpuSets};
+    if PLACED.load(Acquire) || SUBMIT_ALONE.load(Acquire) {
+        return None;
+    }
+    if on
+        && !W4_CARVED.load(Acquire)
+        && let Some(&(core, id, ref others)) = w4_carve_candidate()
+    {
+        // SAFETY: our own process and system CPU set ids from `GetSystemCpuSetInformation`.
+        let set_ok = unsafe {
+            SetProcessDefaultCpuSets(
+                GetCurrentProcess(),
+                others.as_ptr(),
+                others.len() as u32,
+            )
+        } != 0;
+        if set_ok {
+            SUBMIT_SET.store(id, Release);
+            W4_CARVED.store(true, Release);
+            return Some(Some((core, id, others.len())));
+        }
+    } else if !on && W4_CARVED.load(Acquire) {
+        // SAFETY: `(null, 0)` clears process default CPU sets back to unrestricted.
+        let _ = unsafe { SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0) };
+        SUBMIT_SET.store(0, Release);
+        W4_CARVED.store(false, Release);
+        return Some(None);
+    }
+    None
+}
+
+/// Applies or restores `VICTORY_W4_SCHED_RELIEF` across process default CPU sets,
+/// `victory-submit`, and `victory-list-*` (`0 -> 1 -> 0` live A/B safe).
+pub(crate) fn reconcile_w4_sched_relief(on: bool) {
+    use std::sync::atomic::Ordering::Acquire;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_NORMAL,
+    };
+    let submit_env = std::env::var("VICTORY_SUBMIT_PRIORITY").ok();
+    let list_env = std::env::var("VICTORY_LIST_PRIORITY").ok();
+    let helper_prio = helper_priority();
+    let _ = w4_carve_candidate();
+
+    let carved_change = {
+        let _guard = W4_SCHED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let change = reconcile_w4_carve_locked(on);
+
+        let isolated = PLACED.load(Acquire) || SUBMIT_ALONE.load(Acquire) || W4_CARVED.load(Acquire);
+        let submit_prio = submit_priority_for(isolated, submit_env.as_deref());
+        let submit_id = SUBMIT_SET.load(Acquire);
+        {
+            let mut slot = SUBMIT_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = *slot {
+                if !thread_alive(h) {
+                    // SAFETY: closing an exited thread handle we duplicated.
+                    unsafe { CloseHandle(h as _) };
+                    *slot = None;
+                } else {
+                    // SAFETY: duplicated handle to `victory-submit`.
+                    unsafe { SetThreadPriority(h as _, submit_prio) };
+                    if submit_id != 0 {
+                        let ids = [submit_id];
+                        // SAFETY: duplicated handle and valid system CPU set id.
+                        unsafe { SetThreadSelectedCpuSets(h as _, ids.as_ptr(), 1) };
+                    } else {
+                        let fast = if stage() >= 1 {
+                            let sets = cpu_sets();
+                            let classes: Vec<(u32, u8)> = sets.iter().map(|s| (s.0, s.1)).collect();
+                            fast_of(&classes)
+                        } else {
+                            Vec::new()
+                        };
+                        let (ptr, len) = if fast.is_empty() {
+                            (std::ptr::null(), 0)
+                        } else {
+                            (fast.as_ptr(), fast.len() as u32)
+                        };
+                        // SAFETY: duplicated handle and system CPU set ids (or empty to clear).
+                        unsafe { SetThreadSelectedCpuSets(h as _, ptr, len) };
+                    }
+                }
+            }
+        }
+
+        let placed_now = PLACED.load(Acquire);
+        let target_list_prio =
+            list_priority_for_w4(placed_now, on, list_env.as_deref(), helper_prio)
+                .unwrap_or(THREAD_PRIORITY_NORMAL);
+        {
+            let mut list = LIST_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|&h| {
+                if !thread_alive(h) {
+                    // SAFETY: closing an exited thread handle we duplicated.
+                    unsafe { CloseHandle(h as _) };
+                    return false;
+                }
+                // SAFETY: duplicated handle to a live `victory-list-*` thread.
+                unsafe { SetThreadPriority(h as _, target_list_prio) };
+                true
+            });
+        }
+        change
+    };
+
+    match carved_change {
+        Some(Some((core, set, others))) => tracing::info!(
+            core,
+            set,
+            others,
+            "dedicated physical core isolated for victory-submit (VICTORY_W4_SCHED_RELIEF=1)"
+        ),
+        Some(None) => tracing::info!(
+            "dedicated victory-submit core restored to stock (VICTORY_W4_SCHED_RELIEF=0)"
+        ),
+        None => {}
+    }
+}
 
 /// The runtime's "D3D Background Thread"s (shaders compiled again, for minutes after pipelines are
 /// made or loaded) on the other half too: as threads of the process they take its default sets.
@@ -410,32 +734,89 @@ fn stage() -> u32 {
 /// physical core (no SMT sibling contention) and `THREAD_PRIORITY_HIGHEST` (unless
 /// `VICTORY_SUBMIT_PRIORITY` overrides it).
 pub(crate) fn keep_submit_core(what: &str) {
+    use std::sync::atomic::Ordering::Acquire;
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets, THREAD_PRIORITY_ABOVE_NORMAL,
-        THREAD_PRIORITY_HIGHEST,
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
     };
     keep_on_fast_cores(what);
-    let prio = match std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-        Some(p) => p.clamp(-2, 2),
-        None => {
-            if PLACED.load(std::sync::atomic::Ordering::Acquire) || SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
-                THREAD_PRIORITY_HIGHEST
+    let env = std::env::var("VICTORY_SUBMIT_PRIORITY").ok();
+    if !w4_sched_can_activate() {
+        let isolated = PLACED.load(Acquire) || SUBMIT_ALONE.load(Acquire);
+        let prio = submit_priority_for(isolated, env.as_deref());
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+        if allow_priority_boost() {
+            enable_submit_priority_boost(what, prio);
+        }
+        let id = SUBMIT_SET.load(Acquire);
+        if id != 0 {
+            let ids = [id];
+            // SAFETY: our own thread and a valid system CPU set id.
+            if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+                tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
             } else {
-                THREAD_PRIORITY_ABOVE_NORMAL
+                tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
             }
         }
-    };
-    // SAFETY: our own thread.
-    unsafe { SetThreadPriority(GetCurrentThread(), prio) };
-    let id = SUBMIT_SET.load(std::sync::atomic::Ordering::Acquire);
-    if id != 0 {
-        let ids = [id];
-        // SAFETY: our own thread and a valid system CPU set id.
-        if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
-            tracing::info!(what, set = id, priority = prio, "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)");
-        } else {
-            tracing::warn!(what, error = %std::io::Error::last_os_error(), "could not pin submitting thread to dedicated core");
+        return;
+    }
+
+    let _ = w4_carve_candidate();
+    let (carved_change, id, prio, pin_res) = {
+        let _guard = W4_SCHED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let relief_now = w4_sched_relief();
+        let change = reconcile_w4_carve_locked(relief_now);
+        if let Some(dup) = duplicate_current_thread() {
+            let mut slot = SUBMIT_THREAD.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = slot.replace(dup) {
+                // SAFETY: closing a previously duplicated thread handle we own.
+                unsafe { CloseHandle(old as _) };
+            }
         }
+        let isolated = PLACED.load(Acquire) || SUBMIT_ALONE.load(Acquire) || W4_CARVED.load(Acquire);
+        let prio = submit_priority_for(isolated, env.as_deref());
+        // SAFETY: our own thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), prio) };
+        if allow_priority_boost() {
+            enable_submit_priority_boost(what, prio);
+        }
+        let id = SUBMIT_SET.load(Acquire);
+        let pin_res = if id != 0 {
+            let ids = [id];
+            // SAFETY: our own thread and a valid system CPU set id.
+            if unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), ids.as_ptr(), 1) } != 0 {
+                Some(Ok(()))
+            } else {
+                Some(Err(std::io::Error::last_os_error()))
+            }
+        } else {
+            None
+        };
+        (change, id, prio, pin_res)
+    };
+
+    if let Some(Some((core, set, others))) = carved_change {
+        tracing::info!(
+            core,
+            set,
+            others,
+            "dedicated physical core isolated for victory-submit (VICTORY_W4_SCHED_RELIEF=1)"
+        );
+    }
+    match pin_res {
+        Some(Ok(())) => tracing::info!(
+            what,
+            set = id,
+            priority = prio,
+            "submitting thread placed on dedicated core (VICTORY_SUBMIT_CORE)"
+        ),
+        Some(Err(error)) => tracing::warn!(
+            what,
+            %error,
+            "could not pin submitting thread to dedicated core"
+        ),
+        None => {}
     }
 }
 
@@ -472,16 +853,62 @@ fn list_priority_for(is_placed: bool, override_val: Option<&str>, helper_prio: O
     }
 }
 
+fn list_priority_for_w4(
+    is_placed: bool,
+    w4_relief: bool,
+    override_val: Option<&str>,
+    helper_prio: Option<i32>,
+) -> Option<i32> {
+    if w4_relief && !is_placed && override_val.and_then(|v| v.trim().parse::<i32>().ok()).is_none() {
+        return Some(windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL);
+    }
+    list_priority_for(is_placed, override_val, helper_prio)
+}
+
 /// Priority and core selection for command-list translators (`victory-list-*`).
 /// When placed on one V-Cache CCD, inherits its CPU sets and yields via `BELOW_NORMAL`.
 pub(crate) fn keep_list_worker(what: &str) {
+    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
     select_fast_cores(what, 3);
+    if allow_priority_boost() {
+        enable_thread_priority_boost();
+    }
     let env = std::env::var("VICTORY_LIST_PRIORITY").ok();
-    let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_priority()) {
-        // SAFETY: this thread's own priority.
-        let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+    let helper_prio = helper_priority();
+    if !w4_sched_can_activate() {
+        let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(priority) = list_priority_for(placed_now, env.as_deref(), helper_prio) {
+            // SAFETY: this thread's own priority.
+            let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+            tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
+        }
+        return;
+    }
+
+    let applied = {
+        let _guard = W4_SCHED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dup) = duplicate_current_thread() {
+            let mut list = LIST_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            list.retain(|&h| {
+                let alive = thread_alive(h);
+                if !alive {
+                    // SAFETY: closing an exited thread handle we duplicated.
+                    unsafe { CloseHandle(h as _) };
+                }
+                alive
+            });
+            list.push(dup);
+        }
+        let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
+        let relief_now = w4_sched_relief();
+        list_priority_for_w4(placed_now, relief_now, env.as_deref(), helper_prio).map(|priority| {
+            // SAFETY: this thread's own priority, applied under `W4_SCHED_LOCK`.
+            let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+            (priority, set)
+        })
+    };
+    if let Some((priority, set)) = applied {
         tracing::debug!(what, priority, set, "list translator priority (VICTORY_LIST_PRIORITY)");
     }
 }
@@ -763,6 +1190,169 @@ mod tests {
         assert_eq!(list_priority_for(true, Some("9"), Some(1)), Some(2));
         assert_eq!(list_priority_for(true, Some("-9"), Some(1)), Some(-2));
         assert_eq!(list_priority_for(true, Some("bad"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+    }
+
+    #[test]
+    fn six_core_twelve_thread_submit_core_and_w4_list_priorities() {
+        use windows_sys::Win32::System::Threading::{
+            THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST,
+            THREAD_PRIORITY_NORMAL,
+        };
+        // Synthetic 6C/12T homogeneous SMT processor (e.g. Ryzen 5 5600X): Core 5 (LP 10..11) carved.
+        let zen3_6c12t: Vec<(u32, u8, u8, u8)> =
+            (0..12u8).map(|lp| (256 + u32::from(lp), 0, lp, lp / 2)).collect();
+        let (core, submit_id, others) = plan_submit_core_alone(&zen3_6c12t).unwrap();
+        assert_eq!(core, 5);
+        assert_eq!(submit_id, 266); // LP 10 (primary SMT thread of Core 5)
+        assert_eq!(others, (256..266).collect::<Vec<u32>>()); // Cores 0..4 (10 LPs), neither 266 nor 267
+
+        // Fewer than 6 physical cores (4C/8T), no SMT (6C/6T), or hybrid P+E: no core carved.
+        let zen_4c8t: Vec<(u32, u8, u8, u8)> =
+            (0..8u8).map(|lp| (256 + u32::from(lp), 0, lp, lp / 2)).collect();
+        assert_eq!(plan_submit_core_alone(&zen_4c8t), None);
+        let no_smt_6c: Vec<(u32, u8, u8, u8)> =
+            (0..6u8).map(|lp| (256 + u32::from(lp), 0, lp, lp)).collect();
+        assert_eq!(plan_submit_core_alone(&no_smt_6c), None);
+        let mut hybrid = zen3_6c12t.clone();
+        hybrid[0].1 = 1;
+        assert_eq!(plan_submit_core_alone(&hybrid), None);
+
+        // Submit priority: ABOVE_NORMAL when shared, HIGHEST when isolated, clamped on override.
+        assert_eq!(submit_priority_for(false, None), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(submit_priority_for(true, None), THREAD_PRIORITY_HIGHEST);
+        assert_eq!(submit_priority_for(true, Some("0")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(submit_priority_for(false, Some("9")), THREAD_PRIORITY_HIGHEST);
+
+        // W4 list priority (`0 -> 1 -> 0`): drops THIN from +1 to NORMAL (0) on non-placed 6C/12T,
+        // restores helper_prio when off, and preserves Dual-CCD V-Cache BELOW_NORMAL and explicit overrides.
+        assert_eq!(list_priority_for_w4(false, false, None, Some(1)), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(list_priority_for_w4(false, true, None, Some(1)), Some(THREAD_PRIORITY_NORMAL));
+        assert_eq!(list_priority_for_w4(false, false, None, Some(1)), Some(THREAD_PRIORITY_ABOVE_NORMAL));
+        assert_eq!(list_priority_for_w4(true, true, None, Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+        assert_eq!(list_priority_for_w4(false, true, Some("-1"), Some(1)), Some(THREAD_PRIORITY_BELOW_NORMAL));
+
+        // Default-OFF gate: only `VICTORY_W4_SCHED_RELIEF=1` or `VICTORY_AB` activates handle tracking.
+        assert!(!w4_sched_can_activate_from(None, false));
+        assert!(!w4_sched_can_activate_from(Some(std::ffi::OsStr::new("0")), false));
+        assert!(w4_sched_can_activate_from(Some(std::ffi::OsStr::new("1")), false));
+        assert!(w4_sched_can_activate_from(None, true));
+    }
+
+    #[test]
+    fn w4_sched_relief_reconciles_and_restores_zero_to_one_to_zero() {
+        use std::sync::atomic::Ordering::Release;
+        use std::sync::{Arc, Barrier, mpsc};
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentProcess, GetCurrentThread, GetProcessDefaultCpuSets, GetThreadPriority,
+            SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+        };
+        struct TrackGuard;
+        impl Drop for TrackGuard {
+            fn drop(&mut self) {
+                W4_TEST_TRACK.store(false, Release);
+            }
+        }
+        W4_TEST_TRACK.store(true, Release);
+        let _track_guard = TrackGuard;
+
+        let (tx, rx) = mpsc::channel();
+        let done = Arc::new(Barrier::new(2));
+        let d2 = done.clone();
+        let worker = std::thread::spawn(move || {
+            keep_list_worker("test-w4-list");
+            // Stand in for `VICTORY_HELPER_PRIORITY=1` baseline before `0 -> 1`.
+            // SAFETY: sets this test thread's priority.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            tx.send(duplicate_current_thread().unwrap()).unwrap();
+            d2.wait();
+        });
+        let dup = rx.recv().unwrap();
+
+        let placed_now = PLACED.load(std::sync::atomic::Ordering::Acquire);
+        let list_env = std::env::var("VICTORY_LIST_PRIORITY").ok();
+        let expected_on =
+            list_priority_for_w4(placed_now, true, list_env.as_deref(), helper_priority())
+                .unwrap_or(THREAD_PRIORITY_NORMAL);
+        let expected_off =
+            list_priority_for_w4(placed_now, false, list_env.as_deref(), helper_priority())
+                .unwrap_or(THREAD_PRIORITY_NORMAL);
+
+        // Phase 0 -> 1: list worker drops to NORMAL (unless `VICTORY_LIST_PRIORITY` overrides).
+        reconcile_w4_sched_relief(true);
+        // SAFETY: queries priority on our duplicated live thread handle.
+        assert_eq!(unsafe { GetThreadPriority(dup as _) }, expected_on);
+
+        // Phase 1 -> 0: restores stock state cleanly.
+        reconcile_w4_sched_relief(false);
+        // SAFETY: queries priority on our duplicated live thread handle.
+        assert_eq!(unsafe { GetThreadPriority(dup as _) }, expected_off);
+        if !placed_now && !SUBMIT_ALONE.load(std::sync::atomic::Ordering::Acquire) {
+            let (mut ids, mut count) = ([0u32; 256], 0u32);
+            // SAFETY: queries process default CPU sets into stack array.
+            assert_ne!(
+                unsafe { GetProcessDefaultCpuSets(GetCurrentProcess(), ids.as_mut_ptr(), ids.len() as u32, &mut count) },
+                0
+            );
+            assert_eq!(count, 0, "process default CPU sets cleared on 1 -> 0");
+        }
+
+        done.wait();
+        worker.join().unwrap();
+        // SAFETY: closes the test's own duplicate handle, then prunes exited worker from `LIST_THREADS`.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(dup as _) };
+        reconcile_w4_sched_relief(false);
+    }
+
+    #[test]
+    fn allow_priority_boost_raises_submit_and_preserves_thin_list_workers() {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+        };
+
+        // Default-OFF gate (`0` or unset = off; `1` = on).
+        assert!(!allow_priority_boost_from(None));
+        assert!(!allow_priority_boost_from(Some(std::ffi::OsStr::new("0"))));
+        assert!(!allow_priority_boost_from(Some(std::ffi::OsStr::new("false"))));
+        assert!(allow_priority_boost_from(Some(std::ffi::OsStr::new("1"))));
+        assert!(allow_priority_boost_from(Some(std::ffi::OsStr::new(" 1 "))));
+
+        // When `VICTORY_ALLOW_PRIORITY_BOOST=1` and `VICTORY_SUBMIT_PRIORITY` is unset:
+        // `victory-submit` gets `THREAD_PRIORITY_ABOVE_NORMAL` (`+1`), while explicit overrides still win.
+        assert_eq!(submit_priority_for(false, None), THREAD_PRIORITY_ABOVE_NORMAL);
+        assert_eq!(submit_priority_for(false, Some("0")), THREAD_PRIORITY_NORMAL);
+        assert_eq!(submit_priority_for(false, Some("2")), THREAD_PRIORITY_HIGHEST);
+
+        // `victory-list-*` (`THIN`) MUST preserve `VICTORY_HELPER_PRIORITY=1` (`+1`), never demoted to `0`.
+        assert_eq!(
+            list_priority_for(false, None, Some(THREAD_PRIORITY_ABOVE_NORMAL)),
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            list_priority_for_w4(false, false, None, Some(THREAD_PRIORITY_ABOVE_NORMAL)),
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+
+        // Verify thread dynamic priority boost re-enables cleanly on a spawned worker thread.
+        let handle = std::thread::spawn(|| {
+            // SAFETY: operates only on this dedicated test thread's own handle.
+            unsafe {
+                let me = GetCurrentThread();
+                assert_ne!(SetThreadPriorityBoost(me, 1), 0);
+                let mut disabled = 0i32;
+                assert_ne!(GetThreadPriorityBoost(me, &mut disabled), 0);
+                assert_eq!(disabled, 1);
+
+                let prio = submit_priority_for(false, None);
+                assert_ne!(SetThreadPriority(me, prio), 0);
+                enable_thread_priority_boost();
+
+                assert_ne!(GetThreadPriorityBoost(me, &mut disabled), 0);
+                assert_eq!(disabled, 0, "thread priority boost re-enabled");
+                assert_eq!(GetThreadPriority(me), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+        });
+        assert!(handle.join().is_ok());
     }
 
     /// Stand-ins for the title's threads beside the cost tests after this one: `VICTORY_TEST_LOAD=<n>` (none

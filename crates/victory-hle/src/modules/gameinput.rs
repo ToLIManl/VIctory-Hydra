@@ -22,6 +22,7 @@ use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
+use victory_core::input_prompts::{self, InputDevice, PromptBindings};
 use victory_core::pad::{PadControl, fallback_key};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -186,7 +187,11 @@ fn letter_position(vk: u8) -> Option<u32> {
 fn pad_key(key: &KeyState) -> u8 {
     match LETTER_POSITIONS.iter().find(|(scan, _)| *scan == key.scan_code) {
         Some(&(_, letter)) => letter,
-        None if key.virtual_key.is_ascii_uppercase() => 0,
+        // Positional stand-in letters only fire at their US scan-code positions so
+        // non-QWERTY layouts (e.g. Dvorak S at scan 0x27) cannot alias them; other
+        // letters (T, G, V, M, P, B, N, O, U) pass through by virtual key so GTA
+        // bindings and custom F1 rebinds work.
+        None if letter_position(key.virtual_key).is_some() => 0,
         None => key.virtual_key,
     }
 }
@@ -202,6 +207,23 @@ struct PadState {
     left_y: f32,
     right_x: f32,
     right_y: f32,
+}
+
+/// Opt-in benchmark gamepad override (`pad.set` over `VICTORY_HYDRA_PIPE`).
+static BENCH_PAD: std::sync::Mutex<Option<PadState>> = std::sync::Mutex::new(None);
+
+/// Sets or clears the opt-in slot-0 gamepad override for closed-loop camera alignment.
+pub fn set_bench_pad(state: Option<(u32, [f32; 6])>) {
+    let mut slot = BENCH_PAD.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = state.map(|(buttons, axes)| PadState {
+        buttons,
+        left_trigger: axes[0],
+        right_trigger: axes[1],
+        left_x: axes[2],
+        left_y: axes[3],
+        right_x: axes[4],
+        right_y: axes[5],
+    });
 }
 
 /// The pads' readings written to a file, and played back from one, for test
@@ -299,6 +321,9 @@ mod padtape {
                 r.at += 1;
             }
             *pads = r.now;
+            if let Some(override_pad) = *super::BENCH_PAD.lock().unwrap_or_else(|e| e.into_inner()) {
+                pads[0] = Some(override_pad);
+            }
             return;
         }
         let record = RECORD.get_or_init(|| {
@@ -419,57 +444,191 @@ trait Source: Send {
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
 }
 
-#[cfg(windows)]
-fn hydra_kbm_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
-    use victory_gpu::controls::{Action, snapshot_bindings};
-    let bindings = snapshot_bindings();
+/// Single source of truth connecting each `victory_gpu::controls::Action` to the
+/// Xbox gamepad bit and [`PadControl`] it drives in [`hydra_kbm_pad_with_bindings`].
+/// Order defines prompt priority when two actions share one button (`A`, `Menu`).
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(dead_code, reason = "used by hydra_kbm_pad on Windows and unit tests")
+)]
+const HYDRA_BUTTON_PAIRS: [(victory_gpu::controls::Action, u32, PadControl); 16] = {
+    use victory_gpu::controls::Action;
+    [
+        (Action::Jump, A, PadControl::A),
+        (Action::MenuConfirm, A, PadControl::A),
+        (Action::Sprint, LEFT_STICK, PadControl::LeftStick),
+        (Action::Crouch, B, PadControl::B),
+        (Action::ReloadMelee, X, PadControl::X),
+        (Action::EnterVehicle, Y, PadControl::Y),
+        (Action::WeaponWheel, LEFT_SHOULDER, PadControl::LeftShoulder),
+        (Action::CoverHandbrake, RIGHT_SHOULDER, PadControl::RightShoulder),
+        (Action::Interact, RIGHT, PadControl::Right),
+        (Action::PhoneUp, UP, PadControl::Up),
+        (Action::ThrowLeft, LEFT, PadControl::Left),
+        (Action::RadarDown, DOWN, PadControl::Down),
+        (Action::CameraView, VIEW, PadControl::View),
+        (Action::LookBehind, RIGHT_STICK, PadControl::RightStick),
+        (Action::PauseMenu, MENU, PadControl::Menu),
+        (Action::WorldMap, MENU, PadControl::Menu),
+    ]
+};
+
+/// Derives the 24-control [`PromptBindings`] from a GTA KBM `BindingsTable` using
+/// the exact same mapping as [`hydra_kbm_pad_with_bindings`], keeping on-screen
+/// prompts in strict 1-to-1 sync with live input and F1 Controls rebinds.
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(dead_code, reason = "live sync runs on Windows and unit tests")
+)]
+fn prompt_bindings_from_gta_table(table: &victory_gpu::controls::BindingsTable) -> PromptBindings {
+    use victory_gpu::controls::Action;
+    let first_vk = |action: Action| -> u8 {
+        let (a, b) = table[action as usize];
+        if a != 0 { a } else { b }
+    };
+    let mut out = PromptBindings::gta_default();
+    for &(_, _, control) in &HYDRA_BUTTON_PAIRS {
+        out.set_key(control, 0);
+    }
+    for &(action, _, control) in &HYDRA_BUTTON_PAIRS {
+        if out.key_for(control) == 0 {
+            let vk = first_vk(action);
+            if vk != 0 {
+                out.set_key(control, vk);
+            }
+        }
+    }
+    out.set_key(PadControl::LeftTrigger, first_vk(Action::AimBrake));
+    out.set_key(PadControl::RightTrigger, first_vk(Action::ShootGas));
+    out.set_key(PadControl::LeftStickUp, first_vk(Action::MoveForward));
+    out.set_key(PadControl::LeftStickDown, first_vk(Action::MoveBack));
+    out.set_key(PadControl::LeftStickLeft, first_vk(Action::MoveLeft));
+    out.set_key(PadControl::LeftStickRight, first_vk(Action::MoveRight));
+    // Right stick via fixed IJKL in `hydra_kbm_pad_with_bindings` (alongside mouse look).
+    out.set_key(PadControl::RightStickUp, b'I');
+    out.set_key(PadControl::RightStickDown, b'K');
+    out.set_key(PadControl::RightStickLeft, b'J');
+    out.set_key(PadControl::RightStickRight, b'L');
+    out
+}
+
+#[cfg_attr(
+    not(any(windows, test)),
+    allow(dead_code, reason = "used by hydra_kbm_pad on Windows and unit tests")
+)]
+fn hydra_kbm_pad_with_bindings(
+    keys: &[KeyState],
+    seat: VehicleSeat,
+    bindings: &victory_gpu::controls::BindingsTable,
+) -> PadState {
+    use victory_gpu::controls::Action;
     let active = |action: Action| -> bool {
         let (a, b) = bindings[action as usize];
         [a, b].iter().any(|&vk| vk != 0 && keys.iter().any(|k| pad_key(k) == vk))
     };
     let driving = seat == VehicleSeat::Driver;
     let mut buttons = 0u32;
-    let pairs: [(Action, u32); 15] = [
-        (Action::Jump, A),
-        (Action::MenuConfirm, A),
-        (Action::Sprint, LEFT_STICK),
-        (Action::Crouch, B),
-        (Action::ReloadMelee, X),
-        (Action::EnterVehicle, Y),
-        (Action::WeaponWheel, LEFT_SHOULDER),
-        (Action::CoverHandbrake, RIGHT_SHOULDER),
-        (Action::Interact, RIGHT),
-        (Action::PhoneUp, UP),
-        (Action::ThrowLeft, LEFT),
-        (Action::RadarDown, DOWN),
-        (Action::CameraView, VIEW),
-        (Action::LookBehind, RIGHT_STICK),
-        (Action::PauseMenu, MENU),
-    ];
-    for (act, bit) in pairs {
+    for &(act, bit, _) in &HYDRA_BUTTON_PAIRS {
         if active(act) {
             buttons |= bit;
         }
     }
-    if active(Action::WorldMap) {
-        buttons |= MENU;
-    }
     let f = |act: Action| if active(act) { 1.0f32 } else { 0.0 };
+    let key_f = |vk: u8| -> f32 {
+        if keys.iter().any(|k| pad_key(k) == vk) { 1.0 } else { 0.0 }
+    };
     let fwd = f(Action::MoveForward);
     let back = f(Action::MoveBack);
     let (left_trigger, right_trigger, left_y) = if driving {
-        (f(Action::AimBrake).max(back), f(Action::ShootGas).max(fwd), 0.0)
+        // Keep left_y active on WASD alongside gas/brake so dual-stick vehicle
+        // mini-games (e.g. hotwiring with WASD + IJKL) receive full 360-deg stick input.
+        (f(Action::AimBrake).max(back), f(Action::ShootGas).max(fwd), fwd - back)
     } else {
         (f(Action::AimBrake), f(Action::ShootGas), fwd - back)
     };
+    // Right stick via IJKL (needed for dual-stick vehicle hotwiring mini-game);
+    // merges cleanly with native mouse look via `merged()`.
+    let right_x = key_f(b'L') - key_f(b'J');
+    let right_y = key_f(b'I') - key_f(b'K');
     PadState {
         buttons,
         left_trigger,
         right_trigger,
         left_x: f(Action::MoveRight) - f(Action::MoveLeft),
         left_y,
-        right_x: 0.0,
-        right_y: 0.0,
+        right_x,
+        right_y,
+    }
+}
+
+#[cfg(windows)]
+fn hydra_kbm_pad(keys: &[KeyState], seat: VehicleSeat) -> PadState {
+    let bindings = victory_gpu::controls::snapshot_bindings();
+    hydra_kbm_pad_with_bindings(keys, seat, &bindings)
+}
+
+/// Normalized XInput thresholds separating real gamepad input from idle stick drift
+/// (`XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE = 7849`, `RIGHT = 8689`, `TRIGGER_THRESHOLD = 30`).
+const PAD_LEFT_DEADZONE: f32 = 7849.0 / 32767.0;
+const PAD_RIGHT_DEADZONE: f32 = 8689.0 / 32767.0;
+const PAD_TRIGGER_DEADZONE: f32 = 30.0 / 255.0;
+
+/// Returns `true` when `pad` carries a real user input (any button press, trigger above
+/// XInput trigger threshold, or thumbstick outside its circular deadzone). Zero/idle
+/// readings and stick drift inside deadzone return `false`.
+fn pad_has_real_input(pad: PadState) -> bool {
+    let outside = |x: f32, y: f32, radius: f32| {
+        x.is_finite() && y.is_finite() && (x * x + y * y) > radius * radius
+    };
+    pad.buttons != 0
+        || (pad.left_trigger.is_finite() && pad.left_trigger > PAD_TRIGGER_DEADZONE)
+        || (pad.right_trigger.is_finite() && pad.right_trigger > PAD_TRIGGER_DEADZONE)
+        || outside(pad.left_x, pad.left_y, PAD_LEFT_DEADZONE)
+        || outside(pad.right_x, pad.right_y, PAD_RIGHT_DEADZONE)
+}
+
+/// Detects whether this poll observed real non-idle input from a physical gamepad or
+/// from keyboard/mouse. Returns `None` on idle/zero polls or simultaneous inputs so
+/// the active prompt device does not flicker.
+fn observe_input_device(
+    pads_only: bool,
+    pads: &[Option<PadState>; PADS],
+    keys: &[KeyState],
+    mouse: Option<MouseState>,
+    overlay: &PadOverlay,
+    mnk_fallback: PadState,
+    last_mouse_pos: &mut Option<(i64, i64)>,
+) -> Option<InputDevice> {
+    let gamepad_active = pads.iter().flatten().copied().any(pad_has_real_input);
+    let mouse_active = match mouse {
+        Some(m) => {
+            let moved = last_mouse_pos
+                .is_some_and(|(px, py)| m.position_x != px || m.position_y != py);
+            *last_mouse_pos = Some((m.position_x, m.position_y));
+            m.buttons != 0 || moved || m.wheel_x != 0 || m.wheel_y != 0
+        }
+        None => {
+            *last_mouse_pos = None;
+            false
+        }
+    };
+    let overlay_active = overlay.pad.buttons != 0
+        || (overlay.pad.left_trigger.is_finite() && overlay.pad.left_trigger > 0.0)
+        || (overlay.pad.right_trigger.is_finite() && overlay.pad.right_trigger > 0.0)
+        || (overlay.pad.right_x.is_finite() && overlay.pad.right_x != 0.0)
+        || (overlay.pad.right_y.is_finite() && overlay.pad.right_y != 0.0)
+        || overlay.lt_override.is_some()
+        || overlay.rt_override.is_some();
+    let kbm_active = !pads_only
+        && (!keys.is_empty()
+            || mouse_active
+            || overlay_active
+            || pad_has_real_input(mnk_fallback));
+
+    match (gamepad_active, kbm_active) {
+        (true, false) => Some(InputDevice::Gamepad),
+        (false, true) => Some(InputDevice::KeyboardMouse),
+        _ => None,
     }
 }
 
@@ -479,7 +638,7 @@ fn fallback_for_seat(keys: &[KeyState], seat: VehicleSeat) -> PadState {
     if !native_mouse_enabled() && let Some(state) = mnk::sample() {
         return state;
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     if victory_gpu::controls::kbm_gta_enabled() {
         return hydra_kbm_pad(keys, seat);
     }
@@ -865,6 +1024,18 @@ struct State {
     /// not a device the title can use, and counting it as one would take the
     /// keyboard's stand-in pad away.
     shown_input: [bool; PADS],
+    /// Whether live input-device switches publish to the process-wide
+    /// `victory_core::input_prompts` bus (`true` in [`Hub::start`], `false` in
+    /// isolated unit-test hubs so parallel tests do not race).
+    publish_global: bool,
+    /// Most recently observed real input device on this hub (inspected by unit tests).
+    #[cfg(test)]
+    last_input_device: Option<InputDevice>,
+    /// Previous `MouseState` coordinates for detecting real mouse movement vs idle polls.
+    last_mouse_pos: Option<(i64, i64)>,
+    /// Last `(kbm_gta_enabled, bindings_generation)` synced to `victory_core::input_prompts`.
+    #[cfg(all(windows, not(test)))]
+    synced_prompt_bindings: Option<(bool, u64)>,
 }
 
 pub struct Hub {
@@ -898,7 +1069,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+    fn new_with(source: Box<dyn Source>, one_pad: bool, publish_global: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -914,6 +1085,12 @@ impl Hub {
                 running: Vec::new(),
                 look: MouseLook::default(),
                 shown_input: [false; PADS],
+                publish_global,
+                #[cfg(test)]
+                last_input_device: None,
+                last_mouse_pos: None,
+                #[cfg(all(windows, not(test)))]
+                synced_prompt_bindings: None,
             }),
             returned: Condvar::new(),
         }));
@@ -927,9 +1104,14 @@ impl Hub {
         }
     }
 
+    #[cfg(test)]
+    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
+        Hub::new_with(source, one_pad, false)
+    }
+
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source, one_pad());
+        let hub = Hub::new_with(source, one_pad(), true);
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -997,6 +1179,27 @@ impl Hub {
 }
 
 impl State {
+    #[cfg(all(windows, not(test)))]
+    fn sync_live_prompt_bindings(&mut self) {
+        let kbm_gta = victory_gpu::controls::kbm_gta_enabled();
+        let generation = if kbm_gta {
+            victory_gpu::controls::bindings_generation()
+        } else {
+            0
+        };
+        if self.synced_prompt_bindings == Some((kbm_gta, generation)) {
+            return;
+        }
+        self.synced_prompt_bindings = Some((kbm_gta, generation));
+        let bindings = if kbm_gta {
+            let table = victory_gpu::controls::snapshot_bindings();
+            prompt_bindings_from_gta_table(&table)
+        } else {
+            PromptBindings::stock()
+        };
+        input_prompts::publish_prompt_bindings(bindings);
+    }
+
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
@@ -1006,6 +1209,22 @@ impl State {
         mouse: Option<MouseState>,
         overlay: PadOverlay,
     ) -> Vec<Event> {
+        // S12 (`VICTORY_LS_PIPELINES=1`): while pre-creating pipelines at the
+        // menu, deliver pads at rest and no keys/mouse/overlay to the title.
+        // Always `false` when `VICTORY_LS_PIPELINES=0`.
+        #[cfg(windows)]
+        let (pads, keys, mouse, overlay) = if victory_gpu::pipeline::holding_input() {
+            (
+                pads.map(|p| p.map(|_| PadState::default())),
+                Vec::new(),
+                None,
+                PadOverlay::default(),
+            )
+        } else {
+            (pads, keys, mouse, overlay)
+        };
+        #[cfg(all(windows, not(test)))]
+        self.sync_live_prompt_bindings();
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
         // CONTROLS GAMEPAD (or DUALSENSE): no keyboard nor mouse device at all, so the title
@@ -1016,6 +1235,23 @@ impl State {
         self.update(devices, MOUSE, mouse.map(Value::Mouse), now, &mut events);
         // One source only: the keys' stand-in pad and that source merged.
         let base_fallback = fallback_for_seat(&keys, overlay.seat);
+        if let Some(dev) = observe_input_device(
+            pads_only,
+            &pads,
+            &keys,
+            mouse,
+            &overlay,
+            base_fallback,
+            &mut self.last_mouse_pos,
+        ) {
+            #[cfg(test)]
+            {
+                self.last_input_device = Some(dev);
+            }
+            if self.publish_global && input_prompts::set_last_input_device(dev) {
+                tracing::info!(?dev, "input device switched");
+            }
+        }
         if one_pad {
             let pad = pads
                 .into_iter()
@@ -1023,7 +1259,7 @@ impl State {
                 .fold(merged(merged(base_fallback, look), overlay.pad), merged);
             let pad = apply_trigger_overrides(pad, overlay.lt_override, overlay.rt_override);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
-            self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
+            self.update(devices, KEYBOARD, (!pads_only).then_some(Value::Keys(keys)), now, &mut events);
             return events;
         }
         // Counted over the pads actually shown below: an all-zero pad is no
@@ -1069,7 +1305,7 @@ impl State {
             ))
         });
         self.update(devices, FALLBACK, fallback, now, &mut events);
-        self.update(devices, KEYBOARD, (!pads_only).then(|| Value::Keys(keys)), now, &mut events);
+        self.update(devices, KEYBOARD, (!pads_only).then_some(Value::Keys(keys)), now, &mut events);
         events
     }
 
@@ -2261,6 +2497,9 @@ fn queue_wheel_scroll(ws: &mut WheelState, delta: i16, invert: bool) {
 }
 
 pub fn on_mouse_wheel(delta: i16) {
+    if delta != 0 && mouse_captured() && !pads_only() {
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+    }
     #[cfg(windows)]
     let radial = crate::mousehook::is_radial_wheel_active();
     #[cfg(not(windows))]
@@ -2444,6 +2683,9 @@ pub fn apply_effective_capture(
 
 #[cfg(windows)]
 pub fn on_client_lbutton_down(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    if !pads_only() {
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+    }
     if !native_mouse_enabled() {
         return false;
     }
@@ -2530,8 +2772,13 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
     // SAFETY: `dwType == RIM_TYPEMOUSE`.
     let mouse = unsafe { &raw.data.mouse };
     if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+        if mouse.lLastX != 0 || mouse.lLastY != 0 {
+            RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
+            RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
+            if !pads_only() {
+                input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+            }
+        }
     } else if !hwnd.is_null() {
         let mut rect = RECT::default();
         let mut cur = POINT::default();
@@ -2543,8 +2790,15 @@ pub fn on_raw_input(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) {
                     y: (rect.bottom - rect.top) / 2,
                 };
                 if ClientToScreen(hwnd, &mut center) != 0 {
-                    RAW_DX.fetch_add(cur.x - center.x, Ordering::Relaxed);
-                    RAW_DY.fetch_add(cur.y - center.y, Ordering::Relaxed);
+                    let dx = cur.x - center.x;
+                    let dy = cur.y - center.y;
+                    if dx != 0 || dy != 0 {
+                        RAW_DX.fetch_add(dx, Ordering::Relaxed);
+                        RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                        if !pads_only() {
+                            input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+                        }
+                    }
                     SetCursorPos(center.x, center.y);
                 }
             }
@@ -2569,10 +2823,9 @@ mod host {
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
         XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
         XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_LEFT_THUMB,
-        XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE, XINPUT_GAMEPAD_RIGHT_SHOULDER,
-        XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE, XINPUT_GAMEPAD_START,
-        XINPUT_GAMEPAD_TRIGGER_THRESHOLD, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE,
-        XINPUT_VIBRATION, XInputGetState, XInputSetState,
+        XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_RIGHT_THUMB, XINPUT_GAMEPAD_START,
+        XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XINPUT_VIBRATION, XInputGetState,
+        XInputSetState,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
@@ -2653,20 +2906,7 @@ mod host {
     /// Button presses and analog input outside the XInput dead zones, in
     /// `PadState` units. This never changes the input the title receives.
     fn pad_active(pad: PadState) -> bool {
-        let outside = |x: f32, y: f32, dead_zone: u16| {
-            let radius = f32::from(dead_zone) / f32::from(i16::MAX);
-            x * x + y * y > radius * radius
-        };
-        let trigger = f32::from(XINPUT_GAMEPAD_TRIGGER_THRESHOLD) / f32::from(u8::MAX);
-        pad.buttons != 0
-            || pad.left_trigger > trigger
-            || pad.right_trigger > trigger
-            || outside(pad.left_x, pad.left_y, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE)
-            || outside(
-                pad.right_x,
-                pad.right_y,
-                XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE,
-            )
+        super::pad_has_real_input(pad)
     }
 
     #[derive(Default)]
@@ -4545,6 +4785,349 @@ mod tests {
             (0.0, 1.0)
         );
     }
+
+    fn assert_pad_matches_control(pad: PadState, control: PadControl) {
+        let expected = match control {
+            PadControl::Menu => PadState { buttons: MENU, ..Default::default() },
+            PadControl::View => PadState { buttons: VIEW, ..Default::default() },
+            PadControl::A => PadState { buttons: A, ..Default::default() },
+            PadControl::B => PadState { buttons: B, ..Default::default() },
+            PadControl::X => PadState { buttons: X, ..Default::default() },
+            PadControl::Y => PadState { buttons: Y, ..Default::default() },
+            PadControl::Up => PadState { buttons: UP, ..Default::default() },
+            PadControl::Down => PadState { buttons: DOWN, ..Default::default() },
+            PadControl::Left => PadState { buttons: LEFT, ..Default::default() },
+            PadControl::Right => PadState { buttons: RIGHT, ..Default::default() },
+            PadControl::LeftShoulder => PadState { buttons: LEFT_SHOULDER, ..Default::default() },
+            PadControl::RightShoulder => PadState { buttons: RIGHT_SHOULDER, ..Default::default() },
+            PadControl::LeftStick => PadState { buttons: LEFT_STICK, ..Default::default() },
+            PadControl::RightStick => PadState { buttons: RIGHT_STICK, ..Default::default() },
+            PadControl::LeftTrigger => PadState { left_trigger: 1.0, ..Default::default() },
+            PadControl::RightTrigger => PadState { right_trigger: 1.0, ..Default::default() },
+            PadControl::LeftStickUp => PadState { left_y: 1.0, ..Default::default() },
+            PadControl::LeftStickDown => PadState { left_y: -1.0, ..Default::default() },
+            PadControl::LeftStickLeft => PadState { left_x: -1.0, ..Default::default() },
+            PadControl::LeftStickRight => PadState { left_x: 1.0, ..Default::default() },
+            PadControl::RightStickUp => PadState { right_y: 1.0, ..Default::default() },
+            PadControl::RightStickDown => PadState { right_y: -1.0, ..Default::default() },
+            PadControl::RightStickLeft => PadState { right_x: -1.0, ..Default::default() },
+            PadControl::RightStickRight => PadState { right_x: 1.0, ..Default::default() },
+        };
+        assert_eq!(pad, expected, "mismatch for {control:?}");
+    }
+
+    fn key_with_us_scan(vk: u8) -> KeyState {
+        let scan_code = match vk {
+            b'T' => 0x14,
+            b'U' => 0x16,
+            b'O' => 0x18,
+            b'P' => 0x19,
+            b'G' => 0x22,
+            b'V' => 0x2F,
+            b'B' => 0x30,
+            b'N' => 0x31,
+            b'M' => 0x32,
+            _ => letter_position(vk).unwrap_or(u32::from(vk) + 0x100),
+        };
+        KeyState {
+            scan_code,
+            virtual_key: vk,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn gta_preset_bindings_match_hydra_kbm_pad_one_to_one() {
+        let table = victory_gpu::controls::default_bindings();
+        let derived = prompt_bindings_from_gta_table(&table);
+        assert_eq!(
+            derived,
+            PromptBindings::gta_default(),
+            "victory-core GTA preset drifted from gameinput + controls.rs"
+        );
+
+        for &control in PadControl::ALL {
+            let vk = derived.key_for(control);
+            assert_ne!(vk, 0, "{control:?} unexpectedly unbound");
+            let pad = match vk {
+                0x01 | 0x02 | 0x04 => {
+                    let (buttons, lt, rt) = overlay_mouse_mapping(
+                        VehicleSeat::None,
+                        false,
+                        vk == 0x01,
+                        vk == 0x02,
+                        vk == 0x04,
+                    );
+                    PadState {
+                        buttons,
+                        left_trigger: lt,
+                        right_trigger: rt,
+                        ..Default::default()
+                    }
+                }
+                _ => hydra_kbm_pad_with_bindings(&[key_with_us_scan(vk)], VehicleSeat::None, &table),
+            };
+            assert_pad_matches_control(pad, control);
+        }
+
+        // Regression proof for the pedestal "Z" bug: under VICTORY_KBM_GTA=1,
+        // Z triggers D-Pad Down (RadarDown), NOT LeftTrigger; RMB triggers LeftTrigger.
+        let z_pad = hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'Z')], VehicleSeat::None, &table);
+        assert_eq!(z_pad.buttons, DOWN);
+        assert_eq!(z_pad.left_trigger, 0.0);
+        assert_eq!(derived.key_for(PadControl::LeftTrigger), input_prompts::VK_RBUTTON);
+        assert_eq!(derived.key_for(PadControl::Down), b'Z');
+
+        // Verify secondary GTA actions using non-positional letters (P, M) also fire.
+        let p_pad = hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'P')], VehicleSeat::None, &table);
+        let m_pad = hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'M')], VehicleSeat::None, &table);
+        assert_eq!(p_pad.buttons, MENU);
+        assert_eq!(m_pad.buttons, MENU);
+    }
+
+    #[test]
+    fn stock_preset_bindings_match_fallback_one_to_one() {
+        let stock = PromptBindings::stock();
+        for &control in PadControl::ALL {
+            let vk = stock.key_for(control);
+            let pad = fallback(&[key(vk)]);
+            assert_pad_matches_control(pad, control);
+        }
+    }
+
+    #[test]
+    fn custom_rebinds_update_both_hydra_kbm_pad_and_prompt_bindings() {
+        use victory_gpu::controls::Action;
+        let mut table = victory_gpu::controls::default_bindings();
+        table[Action::Interact as usize] = (b'H', 0);
+        table[Action::EnterVehicle as usize] = (b'U', 0);
+        table[Action::AimBrake as usize] = (b'B', 0);
+        table[Action::Jump as usize] = (0, 0); // unbound -> A prompt falls back to MenuConfirm (Enter)
+
+        let derived = prompt_bindings_from_gta_table(&table);
+        assert_eq!(derived.key_for(PadControl::Right), b'H');
+        assert_eq!(derived.key_for(PadControl::Y), b'U');
+        assert_eq!(derived.key_for(PadControl::LeftTrigger), b'B');
+        assert_eq!(derived.key_for(PadControl::A), 0x0D);
+
+        assert_pad_matches_control(
+            hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'H')], VehicleSeat::None, &table),
+            PadControl::Right,
+        );
+        assert_pad_matches_control(
+            hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'U')], VehicleSeat::None, &table),
+            PadControl::Y,
+        );
+        assert_pad_matches_control(
+            hydra_kbm_pad_with_bindings(&[key_with_us_scan(b'B')], VehicleSeat::None, &table),
+            PadControl::LeftTrigger,
+        );
+        assert_pad_matches_control(
+            hydra_kbm_pad_with_bindings(&[key_with_us_scan(0x0D)], VehicleSeat::None, &table),
+            PadControl::A,
+        );
+    }
+
+    #[test]
+    fn live_input_device_switching_ignores_idle_and_deadzone_noise() {
+        let no_pads = [None; PADS];
+        let idle_overlay = PadOverlay::default();
+        let zero_pad = PadState::default();
+        let mut last_mouse = None;
+
+        // Completely idle poll -> no switch.
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], None, &idle_overlay, zero_pad, &mut last_mouse),
+            None
+        );
+
+        // Connected pad with all-zero state or stick/trigger noise inside deadzone -> no switch.
+        let noise_pad = PadState {
+            left_x: 7848.0 / 32767.0,
+            right_y: -8689.0 / 32767.0,
+            left_trigger: 30.0 / 255.0,
+            right_trigger: 29.0 / 255.0,
+            ..Default::default()
+        };
+        assert_eq!(
+            observe_input_device(
+                false,
+                &[Some(zero_pad), Some(noise_pad), None, None],
+                &[],
+                None,
+                &idle_overlay,
+                zero_pad,
+                &mut last_mouse,
+            ),
+            None
+        );
+
+        // Non-finite stick data is rejected as non-real input.
+        let nan_pad = PadState {
+            left_x: f32::NAN,
+            left_trigger: f32::INFINITY,
+            ..Default::default()
+        };
+        assert_eq!(
+            observe_input_device(
+                false,
+                &[Some(nan_pad), None, None, None],
+                &[],
+                None,
+                &idle_overlay,
+                zero_pad,
+                &mut last_mouse,
+            ),
+            None
+        );
+
+        // Real gamepad button, trigger > deadzone, and stick > deadzone switch to Gamepad.
+        for active_pad in [
+            PadState { buttons: A, ..Default::default() },
+            PadState { left_trigger: 31.0 / 255.0, ..Default::default() },
+            PadState { right_trigger: 0.5, ..Default::default() },
+            PadState { left_x: 7850.0 / 32767.0, ..Default::default() },
+            PadState { right_y: -8690.0 / 32767.0, ..Default::default() },
+        ] {
+            assert_eq!(
+                observe_input_device(
+                    false,
+                    &[Some(active_pad), None, None, None],
+                    &[],
+                    None,
+                    &idle_overlay,
+                    zero_pad,
+                    &mut last_mouse,
+                ),
+                Some(InputDevice::Gamepad),
+                "expected Gamepad for {active_pad:?}"
+            );
+        }
+
+        // First stationary mouse sample establishes baseline without switching;
+        // repeated stationary sample stays idle; actual movement or click switches to KB/M.
+        let still = Some(MouseState { position_x: 100, position_y: 200, buttons: 0, ..Default::default() });
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], still, &idle_overlay, zero_pad, &mut last_mouse),
+            None
+        );
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], still, &idle_overlay, zero_pad, &mut last_mouse),
+            None
+        );
+        let moved = Some(MouseState { position_x: 108, position_y: 200, buttons: 0, ..Default::default() });
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], moved, &idle_overlay, zero_pad, &mut last_mouse),
+            Some(InputDevice::KeyboardMouse)
+        );
+        let clicked = Some(MouseState { position_x: 108, position_y: 200, buttons: 1, ..Default::default() });
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], clicked, &idle_overlay, zero_pad, &mut last_mouse),
+            Some(InputDevice::KeyboardMouse)
+        );
+
+        // Keyboard key switches to KB/M; overlay click switches to KB/M.
+        assert_eq!(
+            observe_input_device(
+                false,
+                &[Some(noise_pad), None, None, None],
+                &[key(b'W')],
+                None,
+                &idle_overlay,
+                zero_pad,
+                &mut last_mouse,
+            ),
+            Some(InputDevice::KeyboardMouse)
+        );
+        let rmb_overlay = PadOverlay {
+            pad: PadState { left_trigger: 1.0, ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(
+            observe_input_device(false, &no_pads, &[], None, &rmb_overlay, zero_pad, &mut last_mouse),
+            Some(InputDevice::KeyboardMouse)
+        );
+
+        // Simultaneous gamepad + KB/M in the same poll yields None (no oscillation).
+        assert_eq!(
+            observe_input_device(
+                false,
+                &[Some(PadState { buttons: A, ..Default::default() }), None, None, None],
+                &[key(b'W')],
+                None,
+                &idle_overlay,
+                zero_pad,
+                &mut last_mouse,
+            ),
+            None
+        );
+
+        // `pads_only = true` suppresses KB/M switching.
+        assert_eq!(
+            observe_input_device(true, &no_pads, &[key(b'W')], clicked, &rmb_overlay, zero_pad, &mut last_mouse),
+            None
+        );
+    }
+
+    #[test]
+    fn hub_poll_publishes_live_input_device_to_victory_core_bus() {
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        let host = Arc::new(Mutex::new(FakeHost::default()));
+        let hub = Hub::new_with(Box::new(Fake(Arc::clone(&host))), true, true);
+
+        // Idle poll keeps KB/M.
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::KeyboardMouse);
+
+        // Stick noise inside deadzone keeps KB/M.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            left_x: 0.12,
+            right_y: -0.15,
+            left_trigger: 0.05,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::KeyboardMouse);
+
+        // Real gamepad button switches to Gamepad.
+        host.lock().unwrap().pads[0] = Some(PadState {
+            buttons: A,
+            ..Default::default()
+        });
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::Gamepad);
+        assert_eq!(hub.state().last_input_device, Some(InputDevice::Gamepad));
+
+        // Returning pad to rest keeps Gamepad.
+        host.lock().unwrap().pads[0] = Some(PadState::default());
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::Gamepad);
+
+        // Pressing a keyboard key switches back to KeyboardMouse.
+        host.lock().unwrap().keys = vec![key(b'E')];
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::KeyboardMouse);
+
+        // Pushing thumbstick outside deadzone switches back to Gamepad.
+        {
+            let mut h = host.lock().unwrap();
+            h.keys.clear();
+            h.pads[0] = Some(PadState { left_x: 0.85, ..Default::default() });
+        }
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::Gamepad);
+
+        // Clicking mouse (overlay RMB -> LT) switches back to KeyboardMouse.
+        {
+            let mut h = host.lock().unwrap();
+            h.pads[0] = Some(PadState::default());
+            h.overlay = PadState { left_trigger: 1.0, ..Default::default() };
+        }
+        hub.poll();
+        assert_eq!(input_prompts::last_input_device(), InputDevice::KeyboardMouse);
+
+        input_prompts::reset_last_input_device();
+    }
 }
 
 /// Sizes and offsets as the GDK 2610 headers lay them out (a C++ probe
@@ -4586,5 +5169,21 @@ mod raw {
         assert!(!raw_report(std::ptr::null(), &mut report));
         assert!(report.is_null());
         assert!(!raw_report(std::ptr::null(), std::ptr::null_mut()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn hydra_kbm_pad_ijkl_hotwire_dual_stick() {
+        let mk = |scan: u32, vk: u8| KeyState { scan_code: scan, code_point: 0, virtual_key: vk, dead_key: false };
+        let pad = hydra_kbm_pad(&[mk(0x11, b'W'), mk(0x20, b'D'), mk(0x17, b'I'), mk(0x24, b'J')], VehicleSeat::Driver);
+        assert_eq!(pad.left_x, 1.0);
+        assert_eq!(pad.left_y, 1.0);
+        assert_eq!(pad.right_x, -1.0);
+        assert_eq!(pad.right_y, 1.0);
+        let pad2 = hydra_kbm_pad(&[mk(0x1F, b'S'), mk(0x1E, b'A'), mk(0x25, b'K'), mk(0x26, b'L')], VehicleSeat::Driver);
+        assert_eq!(pad2.left_x, -1.0);
+        assert_eq!(pad2.left_y, -1.0);
+        assert_eq!(pad2.right_x, 1.0);
+        assert_eq!(pad2.right_y, -1.0);
     }
 }

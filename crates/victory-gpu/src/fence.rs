@@ -308,6 +308,14 @@ pub(crate) fn written(at: usize, bytes: usize) {
         }
         !reached
     });
+    drop(waiters);
+    #[cfg(windows)]
+    // SAFETY: wake any guest or host thread blocked in `WaitOnAddress` on the
+    // fence's 8-byte `value` base address (even when a partial write landed at
+    // `start + 4` or arrived through `Written::From`).
+    unsafe {
+        windows_sys::Win32::System::Threading::WakeByAddressAll((&raw const fence.value).cast());
+    }
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -495,6 +503,44 @@ mod tests {
             // SAFETY: ours.
             unsafe { CloseHandle(e) };
         }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A partial write at `fence_va + 4` (upper 32 bits) also wakes a guest
+    /// thread sleeping in `WaitOnAddress` on the 8-byte `fence_va` base.
+    #[cfg(windows)]
+    #[test]
+    fn a_high_half_write_wakes_wait_on_address_on_fence_base() {
+        use windows_sys::Win32::System::Threading::WaitOnAddress;
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let base_va = slot::<extern "system" fn(This) -> u64>(f, 0x60)(f) as usize;
+
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // Write `1u32` into the upper 32 bits (`base_va + 4`) -> `value = 1 << 32`.
+            crate::queue::Written::Value(1).write((base_va + 4) as *mut u8, 4);
+        });
+
+        let start = std::time::Instant::now();
+        let prev = 0u64;
+        // SAFETY: waiting on `base_va` with a 2000 ms timeout; `fence::written` must wake `base_va` directly.
+        unsafe {
+            WaitOnAddress(
+                base_va as *const c_void,
+                (&raw const prev).cast::<c_void>(),
+                size_of::<u64>(),
+                2000,
+            );
+        }
+        let elapsed = start.elapsed();
+        writer.join().unwrap();
+        assert_eq!(completed(f), 1u64 << 32);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "expected immediate wakeup from WakeByAddressAll on base_va, took {elapsed:?}"
+        );
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

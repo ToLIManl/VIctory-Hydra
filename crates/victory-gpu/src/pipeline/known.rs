@@ -309,11 +309,31 @@ pub fn keep_library() {
     super::library::save(true);
 }
 
+thread_local! {
+    /// True on the thread executing offline `victory warm` / `victory preload`
+    /// (`known::make`), keeping `victory warm` 100% on the stock library path
+    /// even if `VICTORY_LS_PIPELINES=1` is present in the environment.
+    static IN_WARM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn in_warm() -> bool {
+    IN_WARM.get()
+}
+
+struct WarmGuard(bool);
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        IN_WARM.set(self.0);
+    }
+}
+
 /// Makes the host pipelines of those of `which` (numbers in the file) and
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+    let _warm = WarmGuard(IN_WARM.replace(true));
     let mut places = HashMap::new();
     walk_shaders(dir, |stage, hash, at, len| {
         places.insert(hash, (stage, at, len));
@@ -338,7 +358,16 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
         each(*n, None);
         let began = std::time::Instant::now();
         let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+            .and_then(|(shaders, g)| {
+                let stock = HostPipeline::new(&shaders, g.as_deref());
+                #[cfg(windows)]
+                if g.is_none()
+                    && let Some(nv_shaders) = super::nvidia_override::warm_twin_shaders(&shaders)
+                {
+                    let _ = HostPipeline::new(&nv_shaders, None);
+                }
+                stock
+            })
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }

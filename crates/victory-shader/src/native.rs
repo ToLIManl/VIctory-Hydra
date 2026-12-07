@@ -187,23 +187,30 @@ impl NativeProgram {
         self.code_for_ir().into_owned()
     }
 
-    /// Borrows the stored code when there are no export words to replace.
+    /// Borrows the stored code when there are no export words or `by_hash::CODE` patches to replace.
     pub(crate) fn code_for_ir(&self) -> Cow<'_, [u8]> {
-        let StageIo::Ps { patches, .. } = &self.io else {
-            return Cow::Borrowed(&self.code);
+        let has_by_hash = crate::emit::by_hash::has_code_rules(&self.code);
+        let has_ps_patches = match &self.io {
+            StageIo::Ps { patches, .. } => !patches.iter().all(|patch| {
+                // Keep the original checked offset arithmetic even for empty patches.
+                let _ = patch.offset as usize * 4;
+                patch.code.is_empty()
+            }),
+            _ => false,
         };
-        if patches.iter().all(|patch| {
-            // Keep the original checked offset arithmetic even for empty patches.
-            let _ = patch.offset as usize * 4;
-            patch.code.is_empty()
-        }) {
+        if !has_ps_patches && !has_by_hash {
             return Cow::Borrowed(&self.code);
         }
         let mut code = self.code.clone();
-        for p in patches {
-            let at = p.offset as usize * 4;
-            for (i, word) in p.code.iter().enumerate() {
-                code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        if has_by_hash {
+            crate::emit::by_hash::replace_code(&mut code);
+        }
+        if let StageIo::Ps { patches, .. } = &self.io {
+            for p in patches {
+                let at = p.offset as usize * 4;
+                for (i, word) in p.code.iter().enumerate() {
+                    code[at + 4 * i..at + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+                }
             }
         }
         Cow::Owned(code)
@@ -613,15 +620,36 @@ pub struct LooseMetadata {
     records: usize,
 }
 
+/// `VICTORY_LOOSE_META_403=1` (`0` / unset by default): accept loose compute
+/// metadata carrying version `0x403` (the FSPX kind-7 header, `head = 0x14`,
+/// records from `+0x18`).
+pub fn loose_meta_403_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LOOSE_META_403").is_some_and(|v| v == "1"))
+}
+
 pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
+    loose_metadata_with(meta, loose_meta_403_on())
+}
+
+pub fn loose_metadata_with(meta: &[u8], allow_403: bool) -> Result<LooseMetadata, ShaderError> {
     let version = u32_at(meta, 0)?;
     let (head, from) = match version {
         2 => (0xc, 0x10),
         3 => (0x14, 0x38),
+        // u32 0x403, u32 size - 0x14, u32 code dwords, u32 0, u32 0, u8 0x40,
+        // u8 first user-data dword, u8 count of 0x41 records, u8 0; records
+        // from +0x18 (compute, issue #47 / upstream 3831).
+        0x403 if allow_403 => (0x14, FSPX_RECORDS),
         _ => return Err(Malformed("unknown loose metadata version")),
     };
-    if u32_at(meta, 4)? as usize + head != meta.len() {
+    if (u32_at(meta, 4)? as usize).checked_add(head) != Some(meta.len()) {
         return Err(Malformed("loose metadata size disagrees"));
+    }
+    // A size that agrees does not make the head whole: [`loose_compute`]
+    // slices records from `from` on.
+    if meta.len() < from {
+        return Err(Malformed("loose metadata shorter than its head"));
     }
     let (layout, used) = records(meta, from)?;
     Ok(LooseMetadata {
@@ -641,22 +669,38 @@ pub fn loose_metadata(meta: &[u8]) -> Result<LooseMetadata, ShaderError> {
 /// at most 1024 threads and the SGPRs it starts with, since a guessed one
 /// would run the code wrong.
 pub fn loose_compute(packet: &[u8], code: &[u8], meta: &[u8]) -> Result<Vec<u8>, ShaderError> {
+    loose_compute_with(packet, code, meta, loose_meta_403_on())
+}
+
+pub fn loose_compute_with(
+    packet: &[u8],
+    code: &[u8],
+    meta: &[u8],
+    allow_403: bool,
+) -> Result<Vec<u8>, ShaderError> {
     if packet.len() != 0x1c {
         return Err(Malformed("loose pipeline registers of an unknown size"));
     }
-    let threads: u32 = (0..3)
-        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u32::from))
-        .product::<Result<u32, _>>()?;
+    // Compute the product in 64 bits so three `u16` dimensions cannot overflow
+    // `u32` (panic in debug or wrap into `1..=1024` in release).
+    let threads: u64 = (0..3)
+        .map(|i| u16_at(packet, PACKET_THREADS + 2 * i).map(u64::from))
+        .product::<Result<u64, _>>()?;
     if threads == 0 || threads > 1024 || u32_at(packet, PACKET_RSRC2)? == 0 {
         return Err(Malformed("loose pipeline registers without a thread group"));
     }
-    let m = loose_metadata(meta)?;
+    let m = loose_metadata_with(meta, allow_403)?;
     // Code blobs are padded with s_code_end to 0x40 bytes.
     let dwords = match m.code_dwords {
         0 => code.len() / 4,
         n => n as usize,
     };
-    let code = code.get(..dwords * 4).ok_or(Malformed("loose code shorter than its metadata"))?;
+    let code_bytes = dwords
+        .checked_mul(4)
+        .ok_or(Malformed("loose code size overflows"))?;
+    let code = code
+        .get(..code_bytes)
+        .ok_or(Malformed("loose code shorter than its metadata"))?;
     let records = &meta[m.records..];
     let mut kind7 = Vec::with_capacity(FSPX_RECORDS + records.len());
     kind7.extend(0x403u32.to_le_bytes());
@@ -1652,6 +1696,7 @@ mod tests {
     }
 
     /// A 32-byte metadata record.
+    #[allow(clippy::too_many_arguments)]
     fn record(tag: u8, kind: u8, root: u8, offset: u32, register: u32, dwords: u8, user: u8, slot: u8) -> [u8; 32] {
         let mut r = [0u8; 32];
         r[0] = tag;
@@ -1724,5 +1769,102 @@ mod tests {
         // group, no RSRC2.
         assert!(loose_compute(&packet([0x49ef, 0, 1], 0), &code, &loose_v3()).is_err());
         assert!(loose_compute(&packet([64, 32, 1], 0x8c), &code, &loose_v3()).is_err());
+    }
+
+    #[test]
+    fn loose_compute_rejects_short_head_and_u64_thread_product_overflow() {
+        let mut code = vec![0u8; 0x40];
+        code[0x3c..].copy_from_slice(&0xbf81_0000u32.to_le_bytes());
+
+        // Short head: `0x403` has `head = 0x14`, `from = 0x18`. A 20-byte blob with
+        // `size_minus_0x14 = 0` satisfies `0 + 0x14 == 20` yet is shorter than `from`.
+        let mut short_403 = vec![0u8; 0x14];
+        short_403[0..4].copy_from_slice(&0x403u32.to_le_bytes());
+        short_403[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert!(loose_metadata_with(&short_403, true).is_err());
+        assert!(loose_compute_with(&packet([8, 8, 1], 0x8c), &code, &short_403, true).is_err());
+
+        // Same for version 3 (`head = 0x14`, `from = 0x38`).
+        let mut short_v3 = vec![0u8; 0x14];
+        short_v3[0..4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(loose_metadata_with(&short_v3, true).is_err());
+
+        // Three `u16` thread dimensions whose `u32` product would overflow / wrap into `1..=1024`:
+        // `0x8001 * 0x8000 * 4 = 0x1_0002_0000` (wraps to `0x20000` in u32), and
+        // `0xFFFF * 0xFFFF * 2` (panics in debug u32, wraps in release u32), and
+        // `43691 * 50055 * 3922 = 8_589_934_590 = 2 * 2^32 + 294` (wraps to `294 <= 1024` in u32!).
+        assert!(loose_compute_with(&packet([0xFFFF, 0xFFFF, 2], 0x8c), &code, &loose_v3(), true).is_err());
+        assert!(loose_compute_with(&packet([43691, 50055, 3922], 0x8c), &code, &loose_v3(), true).is_err());
+    }
+
+    fn hex_bytes(hex: &str) -> Vec<u8> {
+        hex.as_bytes()
+            .chunks_exact(2)
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(s, 16).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn issue_47_loose_metadata_403_gate_and_all_log_headers() {
+        if std::env::var_os("VICTORY_LOOSE_META_403").is_none() {
+            assert!(!loose_meta_403_on(), "VICTORY_LOOSE_META_403 must default to 0");
+        }
+        // Representative `0x403` compute and `v2` graphics metadata entries from
+        // attachments/issue_47/loose-parts-pipelines.log (including full and truncated headers).
+        const FIXTURES: &[(&str, bool, bool, usize, usize, &str, &str)] = &[
+            ("cs_01", true, true, 384, 280, "00cf05400201096c00000000080008000100000043032c408a0b0000", concat!("030400000401000060000000000000000000000040040400410000000104000000000000030000000000000004000b00ffffffff000000004100000000030000", "000000000a0100000400000008040000ffffffff000000004100000003030000080000001f0000000400000008040000ffffffff000000004100000002030000", "100000001b0000000000000004040000ffffffff000000004200000000000000010007000a0100000100000000000000ffffffff000000004200000000000000", "010107001f0000000100000000000000ffffffff00000000420000000000000001020d001b0000000100000000000000ffffffff00000000430000000c21a8ce", "c08daf1e76f2b2bc283341ee000000000000000000000000")),
+            ("cs_03", true, true, 704, 472, "00cf05400201096c00000000080008000100000045032c408a0b0000", concat!("03040000c4010000b0000000000000000000000040040700410000000104000000000000030000000000000004000b00ffffffff000000004100000000030000", "000000000a0100000400000008040000ffffffff00000000410000000303000008000000190000000400000008040000ffffffff000000004100000003030000", "10000000170000000400000008040000ffffffff000000004100000003030000180000001a0000000400000008040000ffffffff000000004100000003030000", "20000000180000000400000008040000ffffffff000000004100000002030000280000001b0000000000000004040000ffffffff000000004200000000000000", "010007000a0100000100000000000000ffffffff00000000420000000000000001010700190000000100000000000000ffffffff000000004200000000000000", "01010700170000000100000000000000ffffffff000000004200000000000000010107001a0000000100000000000000ffffffff000000004200000000000000", "01010700180000000100000000000000ffffffff00000000420000000000000001020d001b0000000100000000000000ffffffff00000000430000007f06c8f8", "0568eec5eb7c62f65fbb6be8000000000000000000000000")),
+            ("gfx_07_p3", false, true, 0, 48, "", "0200000024000000460000004084000043000000ef2594ee061714eb52fe6bc9e845da6c000000000000000000000000"),
+            ("cs_24", true, true, 13696, 664, "00cf05400201096c0000000020000100010010004b032c4096000000", concat!("0304000084020000600d0000000000000000000040040a00410000000003000008000000050000003000000004040000ffffffff000000004100000000030000", "7000000075000000b000000004040000ffffffff000000004100000000030000b80000000b0000000100000004040000ffffffff000000004100000000030000", "10000000790000004000000004050100ffffffff000000004100000000030000180000005e0000001000000004050100ffffffff000000004100000000030000", "200000005d0000001000000004050100ffffffff00000000410000000303000038000000080000000c00000004050100ffffffff000000004100000002030000", "40000000090000000000000004050100ffffffff00000000410000000200000000000000f40100000000000004060200ffffffff000000004200000000000000", "01000c00050000000000000000000000ffffffff00000000420000000000000001000c00750000000000000000000000ffffffff000000004200000000000000", "01000b000b0000000000000000000000ffffffff00000000420000000000000001000c00790000000100000000000000ffffffff000000004200000000000000", "01000c005e0000000100000000000000ffffffff00000000420000000000000001000c005d0000000100000000000000ffffffff000000004200000000000000", "01010c00080000000100000000000000ffffffff00000000420000000000000001020d00090000000100000000000000ffffffff000000004200000000000000", "02000b00000000000000000000000000ffffffff00000000420000000000000002010a00000000000000000000000000ffffffff0000000043000000e30e1f5b", "926479de5a9f76de0f477609000000000000000000000000")),
+            ("cs_26", true, false, 20800, 1080, "00cf05400201096c0000000040000100010000004f032c4090000400", concat!("0304000024040000501400000000000000000000408410004100000000030000380000005a0100000400000004040000ffffffff000000004100000000030000", "98000000540100007400000004040000ffffffff000000004100000000030000e00000000c000000fc07000004040000ffffffff000000004100000003030000", "b0030000090000000400000004040000ffffffff00000000410000000003000000000000640100000000000004050100ffffffff000000004100000000030000", "08000000630100000000000004050100ffffffff00000000410000000003000010000000820100000400000004050100ffffffff000000004100000000030000", "18000000100000002001000004050100ffffffff00000000410000000003000020000000650100000000000004050100ffffffff000000004100000000030000", "280000007c0100000c00000004050100ffffffff000000004100000003030000300000002d0000000400000004050100ffffffff000000004100000003030000", "380000000a0000000400000004050100ffffffff000000004100000003030000400000002a0000000400000004050100ffffffff000000004100000003030000", "480000002c0000000400000004050100ffffffff000000004100000003030000500000002e0000000400000004050100ffffffff000000004100000002030000", "60000000030000000000000004050100ffffffff00000000420000000000000001000a005a0100000000000000000000ffffffff000000004200000000000000", "01000c00540100000000000000000000ffffffff00000000420000000000000001000c000c0000000000000000000000ffffffff000000004200000000000000", "01010a00090000000000000000000000ffffffff00000000420000000000000001001000640100000100000000000000ffffffff000000004200000000000000", "01001000630100000100000000000000ffffffff00000000420000000000000001000a00820100000100000000000000ffffffff000000004200000000000000", "01000c00100000000100000000000000ffffffff00000000420000000000000001001000650100000100000000000000ffffffff000000004200000000000000", "01000c007c0100000100000000000000ffffffff00000000420000000000000001010a002d0000000100000000000000ffffffff000000004200000000000000", "01010a000a0000000100000000000000ffffffff00000000420000000000000001010a002a0000000100000000000000ffffffff000000004200000000000000", "01010a002c0000000100000000000000ffffffff00000000420000000000000001010a002e0000000100000000000000ffffffff000000004200000000000000")),
+            ("gfx_29_p3", false, false, 0, 1456, "", concat!("02000000a40500008612000040841600410000000104000000000000000000000000000004000100ffffffff0000000041000000010400000000000006000000", "0000000004000a00ffffffff000000004100000001040000000000001e0000000000000004000c00ffffffff0000000041000000000300004800000000000000", "0400000008080000ffffffff00000000410000000003000070000000010000002000000004080000ffffffff0000000041000000000300003001000064000000", "1000000004080000ffffffff0000000041000000000300008001000010000000fc07000004080000ffffffff000000004100000000030000a801000011000000", "0008000004080000ffffffff000000004100000000030000e80100001a0000000c00000004080000ffffffff000000004100000000030000a002000017000000", "0100000004080000ffffffff000000004100000000030000c80200000b0000003000000004080000ffffffff00000000410000000003000068030000ee000000", "0400000008080000ffffffff00000000410000000003000060050000240000000400000008080000ffffffff0000000041000000000300000006000035000000", "0400000008080000ffffffff000000004100000000030000a00600001b0000000400000008080000ffffffff000000004100000000030000000000000c000000", "8000000004090100ffffffff000000004100000000030000080000000e0000005401000004090100ffffffff000000004100000000030000100000000d000000", "4400000004090100ffffffff00000000410000000003000020000000140000002001000004090100ffffffff0000000041000000020300003000000015000000", "0000000004090100ffffffff00000000410000000203000038000000000000000000000004090100ffffffff0000000041000000020300000000000004000000", "00000000040a0200ffffffff00000000410000000200000000000000f401000000000000040d0400ffffffff0000000042000000000000000200020000000000", "0000000000000000ffffffff00000000420000000000000001000c00010000000000000000000000ffffffff00000000420000000000000001000c0064000000", "0000000000000000ffffffff00000000420000000000000001000c00100000000000000000000000ffffffff00000000420000000000000001000c0011000000", "0000000000000000ffffffff00000000420000000000000001000c001a0000000000000000000000ffffffff00000000420000000000000001000b0017000000", "0000000000000000ffffffff00000000420000000000000001000c000b0000000000000000000000ffffffff00000000420000000000000001000200ee000000")),
+        ];
+
+        for &(label, is_403, is_full, code_bytes, meta_bytes, pkt_hex, meta_hex) in FIXTURES {
+            let mut meta = hex_bytes(meta_hex);
+            if is_full {
+                assert_eq!(meta.len(), meta_bytes, "{label}");
+            } else {
+                assert!(loose_metadata_with(&meta, true).is_err(), "{label}: truncated log hex must be rejected");
+                let start = if is_403 { 0x18 } else { 0x10 };
+                let partial = (meta.len() - start) % 32;
+                if partial != 0 {
+                    meta.resize(meta.len() + (32 - partial), 0);
+                }
+                while meta.len() + 32 < meta_bytes {
+                    meta.extend(record(0x42, 0, 0, 0, 0, 0, 0, 0));
+                }
+                if meta.len() < meta_bytes {
+                    meta.extend(record(0x43, 0, 0, 0, 0, 0, 0, 0));
+                }
+                assert_eq!(meta.len(), meta_bytes, "{label}");
+            }
+
+            if is_403 {
+                assert!(loose_metadata_with(&meta, false).is_err(), "{label}: 0x403 must be rejected when =0");
+                let m = loose_metadata_with(&meta, true).unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_eq!(m.version, 0x403, "{label}");
+                assert_eq!(m.code_dwords as usize * 4, code_bytes, "{label}");
+                assert!(!m.layout.is_empty(), "{label}");
+
+                let pkt = hex_bytes(pkt_hex);
+                let code = vec![0u8; code_bytes];
+                assert!(loose_compute_with(&pkt, &code, &meta, false).is_err(), "{label} build must reject when =0");
+                let container = loose_compute_with(&pkt, &code, &meta, true)
+                    .unwrap_or_else(|e| panic!("{label} loose_compute_with: {e}"));
+                let parsed = crate::Container::parse(&container).unwrap();
+                let progs = native_programs(parsed.part(crate::FourCC::ACCC).unwrap().data).unwrap();
+                assert_eq!(progs.len(), 1, "{label}");
+                assert_eq!(progs[0].code.len(), code_bytes, "{label}");
+                assert!(loose_compute_with(&pkt, &code[..code_bytes - 4], &meta, true).is_err(), "{label} short code rejected");
+            } else {
+                let m0 = loose_metadata_with(&meta, false).unwrap_or_else(|e| panic!("{label}: {e}"));
+                let m1 = loose_metadata_with(&meta, true).unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert_eq!(m0, m1, "{label}");
+            }
+        }
     }
 }

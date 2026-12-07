@@ -212,10 +212,195 @@ struct Memory {
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
     stats: Stats,
+    coherency: CoherencyTracker,
+    w4_stats: W4Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
     #[cfg(feature = "diagnostics")]
     trace: trace::Trace,
+}
+
+#[inline]
+fn w4_prep_coherency() -> bool {
+    crate::asked_for!("VICTORY_W4_PREP_COHERENCY") && !crate::host::upcheck::on()
+}
+
+#[inline]
+fn w4_coherency_verify() -> bool {
+    crate::asked_for!("VICTORY_W4_COHERENCY_VERIFY")
+}
+
+/// Tracks populated spans, write epochs by frame, and `0 -> 1 -> 0` live-toggle
+/// transition boundaries for `Memory`'s owned `directory` and `arenas`.
+struct CoherencyTracker {
+    /// Page-aligned populated byte span `[dir_lo, dir_hi)` in `directory`
+    /// (`dir_lo >= dir_hi` until the first entry is written).
+    dir_lo: u64,
+    dir_hi: u64,
+    /// Last `Memory::frame` in which any directory entry was written (`u64::MAX`: never).
+    dir_wrote_frame: u64,
+    /// Whether `directory.1` (`Shadow`) has completed at least one full-span upload
+    /// in the current `VICTORY_W4_PREP_COHERENCY=1` phase.
+    dir_seeded: bool,
+    /// Per `Memory::copies` index: `true` if that copy is an owned 64 MiB arena.
+    is_arena: Vec<bool>,
+    /// Per `Memory::copies` index: highest byte offset `[0, used_end)` ever handed
+    /// out in that arena (multiple of `PAGE`).
+    arena_used_end: Vec<u64>,
+    /// Per `Memory::copies` index: last `Memory::frame` in which `Memory` wrote to
+    /// that arena (`u64::MAX`: never).
+    arena_wrote_frame: Vec<u64>,
+    /// Per `Memory::copies` index: whether that arena `Shadow` has completed at least
+    /// one full-span upload in the current `VICTORY_W4_PREP_COHERENCY=1` phase.
+    arena_seeded: Vec<bool>,
+    /// Last observed state of `VICTORY_W4_PREP_COHERENCY`.
+    was_on: bool,
+    /// Frame ceiling through which clean-skips remain suppressed after a `0 -> 1` or
+    /// `1 -> 0` transition so uncertain pages conservatively run full checks.
+    conservative_until_frame: u64,
+    /// Reusable scratch vector for sorting and coalescing page runs without allocating.
+    scratch_pages: Vec<u64>,
+}
+
+impl CoherencyTracker {
+    fn new() -> Self {
+        Self {
+            dir_lo: u64::MAX,
+            dir_hi: 0,
+            dir_wrote_frame: u64::MAX,
+            dir_seeded: false,
+            is_arena: Vec::new(),
+            arena_used_end: Vec::new(),
+            arena_wrote_frame: Vec::new(),
+            arena_seeded: Vec::new(),
+            was_on: false,
+            conservative_until_frame: u64::MAX,
+            scratch_pages: Vec::new(),
+        }
+    }
+
+    fn push_copy(&mut self) {
+        self.is_arena.push(false);
+        self.arena_used_end.push(0);
+        self.arena_wrote_frame.push(u64::MAX);
+        self.arena_seeded.push(false);
+    }
+
+    fn mark_arena(&mut self, copy_idx: usize) {
+        if let Some(flag) = self.is_arena.get_mut(copy_idx) {
+            *flag = true;
+        }
+    }
+
+    #[inline]
+    fn is_arena_copy(&self, copy_idx: usize) -> bool {
+        self.is_arena.get(copy_idx).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    fn note_dir_entry(&mut self, page: u64, frame: u64) {
+        let byte_off = page * 8;
+        let lo = (byte_off / PAGE) * PAGE;
+        let hi = lo + PAGE;
+        self.dir_lo = self.dir_lo.min(lo);
+        self.dir_hi = self.dir_hi.max(hi);
+        self.dir_wrote_frame = frame;
+    }
+
+    #[inline]
+    fn note_arena_slot(&mut self, copy_idx: usize, offset_in_arena: u64, frame: u64) {
+        let end = offset_in_arena.saturating_add(PAGE);
+        if let Some(used) = self.arena_used_end.get_mut(copy_idx) {
+            *used = (*used).max(end);
+        }
+        if let Some(wf) = self.arena_wrote_frame.get_mut(copy_idx) {
+            *wf = frame;
+        }
+    }
+
+    #[inline]
+    fn note_arena_write(&mut self, copy_idx: usize, frame: u64) {
+        if let Some(wf) = self.arena_wrote_frame.get_mut(copy_idx) {
+            *wf = frame;
+        }
+    }
+
+    #[inline]
+    fn sync_switch(&mut self, on_now: bool, frame: u64) {
+        if self.was_on != on_now {
+            self.was_on = on_now;
+            // Across any 0 -> 1 or 1 -> 0 live boundary, force full write-watch and
+            // full-span refreshes for two frames and require re-seeding before clamping
+            // or clean-skipping owned copies.
+            self.conservative_until_frame = if frame == u64::MAX { 1 } else { frame.saturating_add(1) };
+            self.dir_seeded = false;
+            self.arena_seeded.fill(false);
+        }
+    }
+
+    #[inline]
+    fn can_skip_clean(&self, frame: u64) -> bool {
+        self.was_on && frame != u64::MAX && frame > self.conservative_until_frame
+    }
+
+    #[inline]
+    fn settled_since(wrote_frame: u64, current_frame: u64) -> bool {
+        wrote_frame == u64::MAX
+            || (current_frame != u64::MAX && current_frame > wrote_frame.saturating_add(1))
+    }
+}
+
+#[derive(Default)]
+struct W4Stats {
+    dir_skipped: u64,
+    dir_clamped: u64,
+    arena_skipped: u64,
+    arena_clamped: u64,
+    bring_fast_clean: u64,
+    bring_parts_saved: u64,
+    verify_checks: u64,
+    verify_mismatches: u64,
+}
+
+/// Sorts, deduplicates, and coalesces `pages` into contiguous `[start, end)` page runs.
+fn coalesce_page_runs(pages: &mut [u64]) -> Vec<(u64, u64)> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    pages.sort_unstable();
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut run_start = pages[0];
+    let mut run_end = run_start + 1;
+    for &p in &pages[1..] {
+        if p + 1 == run_end {
+            continue;
+        }
+        if p == run_end {
+            run_end = p + 1;
+        } else {
+            runs.push((run_start, run_end));
+            run_start = p;
+            run_end = p + 1;
+        }
+    }
+    runs.push((run_start, run_end));
+    runs
+}
+
+/// Verifies that no non-zero `u32` exists in `entries` outside byte range `[dir_lo, dir_hi)`.
+fn verify_directory_bounds_slice(entries: &[u32], dir_lo: u64, dir_hi: u64) -> bool {
+    if dir_lo >= dir_hi {
+        return entries.iter().all(|&w| w == 0);
+    }
+    if !dir_lo.is_multiple_of(4) || !dir_hi.is_multiple_of(4) {
+        return false;
+    }
+    let lo_idx = (dir_lo / 4) as usize;
+    let hi_idx = ((dir_hi / 4) as usize).min(entries.len());
+    if lo_idx > hi_idx {
+        return false;
+    }
+    entries[..lo_idx].iter().all(|&w| w == 0) && entries[hi_idx..].iter().all(|&w| w == 0)
 }
 
 /// Since the last report.
@@ -304,6 +489,15 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 struct Taken(std::sync::MutexGuard<'static, Option<Memory>>, std::time::Instant);
 
 fn take() -> Taken {
+    if w4_prep_coherency() {
+        match MEMORY.try_lock() {
+            Ok(guard) => return Taken(guard, std::time::Instant::now()),
+            Err(std::sync::TryLockError::Poisoned(e)) => {
+                return Taken(e.into_inner(), std::time::Instant::now());
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
     let asked = std::time::Instant::now();
     let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     WAITED.fetch_add(asked.elapsed().as_nanos() as u64, Relaxed);
@@ -371,6 +565,7 @@ mod timing {
 
 /// [`MEMORY`], locked; the wait counted in [`timing::WAIT`] when it was not
 /// free at once.
+#[allow(dead_code)]
 fn lock_memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
     match MEMORY.try_lock() {
         Ok(guard) => guard,
@@ -427,6 +622,8 @@ impl Memory {
             frame: u64::MAX,
             refused: Default::default(),
             stats: Stats::default(),
+            coherency: CoherencyTracker::new(),
+            w4_stats: W4Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
             #[cfg(feature = "diagnostics")]
@@ -460,8 +657,12 @@ impl Memory {
             return false;
         }
         let at = (page * PAGE) as usize;
-        let ours = crate::texture::committed(at as *const u8, PAGE as usize)
-            && crate::watch::writes(at, at + PAGE as usize, true).is_some();
+        let trackable = if w4_prep_coherency() {
+            crate::watch::can_track(at, at + PAGE as usize, true)
+        } else {
+            crate::watch::writes(at, at + PAGE as usize, true).is_some()
+        };
+        let ours = crate::texture::committed(at as *const u8, PAGE as usize) && trackable;
         if !ours {
             self.refused.insert(page);
             self.stats.unknown += 1;
@@ -487,6 +688,7 @@ impl Memory {
         }
         self.copies.push(shadow);
         let n = self.copies.len() - 1;
+        self.coherency.push_copy();
         self.numbers.insert(key, n);
         Some(n)
     }
@@ -519,14 +721,17 @@ impl Memory {
                     let entry = self.entry(at / PAGE);
                     // SAFETY: an entry of the directory.
                     if unsafe { entry.read() } == 0 {
+                        self.coherency.note_dir_entry(at / PAGE, self.frame);
                         close(entry, n, at - first);
                     }
                     at += PAGE;
                 }
             }
+            let entry = self.entry(page);
             // SAFETY: as above.
-            if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+            if unsafe { entry.read() } == 0 {
+                self.coherency.note_dir_entry(page, self.frame);
+                close(entry, n, start - shadow.span().0);
             }
             return true;
         }
@@ -537,6 +742,7 @@ impl Memory {
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
+                self.coherency.note_dir_entry(page, self.frame);
                 fill(self.entry(page), n, 0);
                 return true;
             }
@@ -611,6 +817,7 @@ impl Memory {
             return false;
         };
         self.arenas.push((n, at));
+        self.coherency.mark_arena(n);
         // The lowest first.
         self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
         true
@@ -618,9 +825,12 @@ impl Memory {
 
     /// `page` is held at `at` in the arena that is `copy`.
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
+        let offset = at as u64 - self.copies[copy].span().0;
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        self.coherency.note_arena_slot(copy, offset, self.frame);
+        self.coherency.note_dir_entry(page, self.frame);
+        fill(self.entry(page), copy, offset);
     }
 
     /// Give `page`'s arena place back and clear its directory entry.
@@ -628,8 +838,13 @@ impl Memory {
         self.fault_held.forgot(page);
         let Some(held) = self.pages.remove(&page) else { return };
         self.free.push((held.copy, held.at));
+        self.coherency.note_dir_entry(page, self.frame);
+        let entry = self.entry(page);
         // SAFETY: an entry of the directory, under the mutex.
-        unsafe { self.entry(page).write_volatile(0) };
+        unsafe { entry.write_volatile(0) };
+        if w4_prep_coherency() {
+            crate::watch::owner_wrote(entry as usize, 8);
+        }
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -641,7 +856,9 @@ impl Memory {
             held.owners = held.owners.saturating_sub(1);
             if held.owners == 0 && held.theirs {
                 self.release(page);
-                crate::watch::owner_wrote(self.entry(page) as usize, 8);
+                if !w4_prep_coherency() {
+                    crate::watch::owner_wrote(self.entry(page) as usize, 8);
+                }
             }
         }
         self.stats.gone += 1;
@@ -701,15 +918,37 @@ impl Memory {
 
     /// Looks at some of the pages and packed structures again.
     fn look_again(&mut self) {
-        for _ in 0..self.order.len().div_ceil(SWEEP) {
-            self.sweep = (self.sweep + 1) % self.order.len();
-            let page = self.order[self.sweep];
-            if self.pages.contains_key(&page) {
-                self.bring(page, page + 1);
-            } else {
-                self.order.swap_remove(self.sweep);
-                if self.order.is_empty() {
-                    break;
+        if w4_prep_coherency() {
+            let mut due = std::mem::take(&mut self.coherency.scratch_pages);
+            due.clear();
+            for _ in 0..self.order.len().div_ceil(SWEEP) {
+                self.sweep = (self.sweep + 1) % self.order.len();
+                let page = self.order[self.sweep];
+                if self.pages.contains_key(&page) {
+                    due.push(page);
+                } else {
+                    self.order.swap_remove(self.sweep);
+                    if self.order.is_empty() {
+                        break;
+                    }
+                }
+            }
+            for (run_start, run_end) in coalesce_page_runs(&mut due) {
+                self.bring(run_start, run_end);
+            }
+            due.clear();
+            self.coherency.scratch_pages = due;
+        } else {
+            for _ in 0..self.order.len().div_ceil(SWEEP) {
+                self.sweep = (self.sweep + 1) % self.order.len();
+                let page = self.order[self.sweep];
+                if self.pages.contains_key(&page) {
+                    self.bring(page, page + 1);
+                } else {
+                    self.order.swap_remove(self.sweep);
+                    if self.order.is_empty() {
+                        break;
+                    }
                 }
             }
         }
@@ -746,6 +985,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
+                self.coherency.note_dir_entry(page, self.frame);
                 fill(self.entry(page), n, page * PAGE - first);
             }
         }
@@ -766,6 +1006,9 @@ impl Memory {
     /// Takes the pages `[first, end)` that are in arenas from title memory
     /// where it wrote them.
     fn bring(&mut self, first: u64, end: u64) {
+        if w4_prep_coherency() {
+            return self.bring_coherency(first, end);
+        }
         // Once a frame: the builder names the same pages list after list.
         let frame = self.frame;
         if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
@@ -800,9 +1043,10 @@ impl Memory {
             if !stale {
                 continue;
             }
+            let (held_at, held_copy) = (held.at, held.copy);
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
-            let shadow = &self.copies[held.copy];
-            let base = held.at - shadow.span().0 as usize;
+            let shadow = &self.copies[held_copy];
+            let base = held_at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
             // The pieces that took something: from the first to past the last.
             let mut wrote = (usize::MAX, 0);
@@ -811,7 +1055,7 @@ impl Memory {
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
-                let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
+                let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
                 let changed = merge(&title, ours, never);
                 if changed != 0 {
                     wrote = (wrote.0.min(piece), piece + PIECE);
@@ -819,10 +1063,222 @@ impl Memory {
                 self.stats.changed += changed as u64 * 4;
             }
             if wrote.0 < wrote.1 {
-                crate::watch::owner_wrote(held.at + wrote.0, wrote.1 - wrote.0);
+                crate::watch::owner_wrote(held_at + wrote.0, wrote.1 - wrote.0);
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
+            }
+            if wrote.0 < wrote.1 || never {
+                self.coherency.note_arena_write(held_copy, frame);
+            }
+        }
+        self.stats.micros += started.elapsed().as_micros() as u64;
+    }
+
+    /// Fast-path [`Memory::bring`] under `VICTORY_W4_PREP_COHERENCY=1`:
+    /// 1. Lock-free `watch::nothing_new_single` skips clean guarded/ahead pages
+    ///    without taking `JOURNAL` or allocating a `Vec`.
+    /// 2. Remaining pages clamp `[first, end)` to `[tight_first, tight_end)` and
+    ///    query `watch::writes_after(..., min_taken)` (0 allocations when unchanged).
+    /// 3. Dirty pages copy only the 4 KiB pieces marked in `watch::parts_written`.
+    /// 4. With `VICTORY_W4_COHERENCY_VERIFY=1`, runs both fast-path and full
+    ///    `watch::writes` and audits every page and bitmask.
+    fn bring_coherency(&mut self, first: u64, end: u64) {
+        let frame = self.frame;
+        if !(first..end).any(|page| self.pages.get(&page).is_some_and(|h| h.looked != frame)) {
+            return;
+        }
+        let can_skip = self.coherency.can_skip_clean(frame);
+        let verify = w4_coherency_verify();
+        let mut tight_first = u64::MAX;
+        let mut tight_end = 0u64;
+        let mut min_taken = u64::MAX;
+        let mut any_never = false;
+        let mut fast_clean_pages: Vec<(u64, u64)> = Vec::new();
+        for page in first..end {
+            let Some(held) = self.pages.get_mut(&page) else {
+                continue;
+            };
+            if held.looked == frame {
+                continue;
+            }
+            if can_skip && held.taken > 0 {
+                let start_addr = (page * PAGE) as usize;
+                let taken_atom = [AtomicU64::new(held.taken)];
+                if crate::watch::nothing_new_single(
+                    start_addr,
+                    start_addr + PAGE as usize,
+                    page as usize,
+                    &taken_atom,
+                    0,
+                ) {
+                    if verify {
+                        fast_clean_pages.push((page, held.taken));
+                    } else {
+                        held.looked = frame;
+                        self.stats.looked += 1;
+                        self.w4_stats.bring_fast_clean += 1;
+                        continue;
+                    }
+                }
+            }
+            tight_first = tight_first.min(page);
+            tight_end = tight_end.max(page + 1);
+            if held.taken == 0 {
+                any_never = true;
+                min_taken = 0;
+            } else {
+                min_taken = min_taken.min(held.taken);
+            }
+        }
+        if !verify && tight_first >= tight_end {
+            return;
+        }
+        if tight_first < tight_end
+            && !any_never
+            && no_wait()
+            && crate::watch::would_wait((tight_first * PAGE) as usize, (tight_end * PAGE) as usize, true)
+        {
+            self.stats.put_off += 1;
+            return;
+        }
+        let started = std::time::Instant::now();
+        let full_answer = if verify {
+            crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true)
+        } else {
+            None
+        };
+        let answer = if tight_first >= tight_end {
+            full_answer.clone()
+        } else if can_skip && min_taken > 0 && min_taken < u64::MAX {
+            crate::watch::writes_after(
+                (tight_first * PAGE) as usize,
+                (tight_end * PAGE) as usize,
+                true,
+                min_taken,
+            )
+        } else {
+            crate::watch::writes(
+                (tight_first * PAGE) as usize,
+                (tight_end * PAGE) as usize,
+                true,
+            )
+        };
+        self.stats.asked += started.elapsed().as_micros() as u64;
+        if verify {
+            for &(page, taken_before) in &fast_clean_pages {
+                self.w4_stats.verify_checks += 1;
+                let full_wrote = full_answer
+                    .as_ref()
+                    .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
+                let full_stale = taken_before == 0 || full_wrote.is_none_or(|w| w > taken_before);
+                if full_stale {
+                    self.w4_stats.verify_mismatches += 1;
+                    tracing::warn!(
+                        frame,
+                        page = format_args!("{:#x}", page * PAGE),
+                        taken_before,
+                        ?full_wrote,
+                        "VICTORY_W4_COHERENCY_VERIFY: bring nothing_new_single disagreed with full watch::writes"
+                    );
+                } else if let Some(held) = self.pages.get_mut(&page)
+                    && held.looked != frame
+                {
+                    held.looked = frame;
+                    self.stats.looked += 1;
+                    self.w4_stats.bring_fast_clean += 1;
+                }
+            }
+        }
+        let scan_range = if verify { first..end } else { tight_first..tight_end };
+        for page in scan_range {
+            let Some(held) = self.pages.get_mut(&page) else {
+                continue;
+            };
+            if held.looked == frame {
+                continue;
+            }
+            held.looked = frame;
+            self.stats.looked += 1;
+            let wrote = answer
+                .as_ref()
+                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
+            let now = answer.as_ref().map_or(1, |a| a.0);
+            let mut stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
+            if verify {
+                self.w4_stats.verify_checks += 1;
+                let full_wrote = full_answer
+                    .as_ref()
+                    .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
+                let full_stale = held.taken == 0 || full_wrote.is_none_or(|w| w > held.taken);
+                if stale != full_stale {
+                    self.w4_stats.verify_mismatches += 1;
+                    tracing::warn!(
+                        frame,
+                        page = format_args!("{:#x}", page * PAGE),
+                        taken = held.taken,
+                        ?wrote,
+                        ?full_wrote,
+                        "VICTORY_W4_COHERENCY_VERIFY: writes_after disagreed with full watch::writes"
+                    );
+                    stale |= full_stale;
+                }
+            }
+            if !stale {
+                continue;
+            }
+            let (held_at, held_copy) = (held.at, held.copy);
+            let old_taken = std::mem::replace(&mut held.taken, now.max(1));
+            let never = old_taken == 0;
+            let parts_mask = if !never && can_skip && answer.is_some() {
+                let raw = crate::watch::parts_written(&[(page as usize, old_taken)])
+                    .first()
+                    .copied()
+                    .unwrap_or(u16::MAX);
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    if raw == 0 {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame,
+                            page = format_args!("{:#x}", page * PAGE),
+                            old_taken,
+                            "VICTORY_W4_COHERENCY_VERIFY: parts_written returned empty mask on dirty page"
+                        );
+                    }
+                }
+                if raw == 0 { u16::MAX } else { raw }
+            } else {
+                u16::MAX
+            };
+            let shadow = &self.copies[held_copy];
+            let base = held_at - shadow.span().0 as usize;
+            let mut title = [0u8; PIECE];
+            let mut wrote = (usize::MAX, 0);
+            for part_idx in 0..(PAGE as usize / PIECE) {
+                if parts_mask >> part_idx & 1 == 0 {
+                    self.w4_stats.bring_parts_saved += 1;
+                    continue;
+                }
+                let piece = part_idx * PIECE;
+                let from = (page * PAGE) as usize + piece;
+                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
+                // SAFETY: a page of an arena of ours, under the mutex.
+                let ours = unsafe { std::slice::from_raw_parts_mut((held_at + piece) as *mut u8, PIECE) };
+                let changed = merge(&title, ours, never);
+                if changed != 0 {
+                    wrote = (wrote.0.min(piece), piece + PIECE);
+                }
+                self.stats.changed += changed as u64 * 4;
+            }
+            if wrote.0 < wrote.1 {
+                crate::watch::owner_wrote(held_at + wrote.0, wrote.1 - wrote.0);
+            }
+            if never {
+                shadow.resend(base, base + PAGE as usize);
+            }
+            if wrote.0 < wrote.1 || never {
+                self.coherency.note_arena_write(held_copy, frame);
             }
         }
         self.stats.micros += started.elapsed().as_micros() as u64;
@@ -917,23 +1373,29 @@ impl Memory {
     /// or not.
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
-        let shadow = &self.copies[held.copy];
-        let base = held.at - shadow.span().0 as usize;
+        let (held_at, held_copy) = (held.at, held.copy);
+        let shadow = &self.copies[held_copy];
+        let base = held_at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
         let mut at = from;
+        let mut any_wrote = whole;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
-            let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
+            let ours = unsafe { std::slice::from_raw_parts_mut((held_at + at) as *mut u8, n) };
             if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::owner_wrote(held.at + at, n);
+                crate::watch::owner_wrote(held_at + at, n);
+                any_wrote = true;
             }
             at += n;
         }
         if whole {
             shadow.resend(base + from, base + to);
+        }
+        if any_wrote {
+            self.coherency.note_arena_write(held_copy, self.frame);
         }
     }
 
@@ -1009,6 +1471,24 @@ impl Memory {
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
+        if w4_prep_coherency() {
+            let mut pages = std::mem::take(&mut self.coherency.scratch_pages);
+            pages.clear();
+            for &word in words {
+                if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) {
+                    pages.push(word / PAGE);
+                }
+            }
+            pages.sort_unstable();
+            pages.dedup();
+            pages.retain(|&page| self.map(page));
+            for (run_start, run_end) in coalesce_page_runs(&mut pages) {
+                self.bring(run_start, run_end);
+            }
+            pages.clear();
+            self.coherency.scratch_pages = pages;
+            return;
+        }
         let mut seen = std::collections::HashSet::new();
         for &word in words {
             if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
@@ -1030,7 +1510,11 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].shader_writes(list, at, n, 1);
+                if self.copies[k].uploaded() {
+                    crate::bufobj::directory_declared();
+                } else {
+                    self.copies[k].shader_writes(list, at, n, 1);
+                }
                 self.stats.back += 1;
             }
             at += n;
@@ -1049,6 +1533,252 @@ impl Memory {
         }
     }
 
+    /// Coherency-bounded [`Memory::bring_up`] under `VICTORY_W4_PREP_COHERENCY=1`:
+    /// - Owned `directory` (16 MiB) and `arenas` (64 MiB each) are skipped when
+    ///   already seeded, settled (`frame > wrote_frame + 1`), and `Shadow::nothing_new`
+    ///   on their populated span is `true`, and clamped to their populated span when dirty.
+    /// - Clamped and full-span `HostList::first_use` keys encode the exact page bounds
+    ///   ([`dir_refresh_key`], [`arena_refresh_key`]) so any bound growth or full-span
+    ///   fallback across later dispatches on the same `HostList` queues the wider refresh.
+    /// - Non-arena title buffer / window copies always refresh as before so CPU writes
+    ///   between recording and `ExecuteCommandLists` are never missed.
+    fn bring_up_coherency(&mut self, list: &HostList, force_owned: bool) {
+        let _timed = timing::Timed::new(&timing::BRING_UP);
+        let can_skip = !force_owned && self.coherency.can_skip_clean(self.frame);
+        let verify = w4_coherency_verify();
+
+        let (dir_start, dir_len) = self.directory.1.span();
+        if force_owned {
+            self.directory.1.refresh(list, dir_start, dir_len);
+        } else {
+            if !self.coherency.dir_seeded
+                && self.directory.1.nothing_new(dir_start as usize, dir_len as usize)
+            {
+                self.coherency.dir_seeded = true;
+            }
+            let (dir_lo, dir_hi) = (self.coherency.dir_lo, self.coherency.dir_hi.min(dir_len));
+            if !self.coherency.dir_seeded {
+                if list.first_use(dir_refresh_key(0, dir_len as usize)) {
+                    self.directory.1.refresh(list, dir_start, dir_len);
+                }
+            } else if dir_lo >= dir_hi {
+                let mut empty_ok = true;
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    if !self.directory.1.nothing_new(dir_start as usize, dir_len as usize) {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            "VICTORY_W4_COHERENCY_VERIFY: empty seeded directory reported dirty pages; falling back to full 16 MiB refresh"
+                        );
+                        self.coherency.dir_seeded = false;
+                        empty_ok = false;
+                    }
+                }
+                if empty_ok {
+                    self.w4_stats.dir_skipped += 1;
+                } else if list.first_use(dir_refresh_key(0, dir_len as usize)) {
+                    self.directory.1.refresh(list, dir_start, dir_len);
+                }
+            } else if can_skip
+                && CoherencyTracker::settled_since(self.coherency.dir_wrote_frame, self.frame)
+                && self.directory.1.nothing_new((dir_start + dir_lo) as usize, (dir_hi - dir_lo) as usize)
+            {
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    if !self.directory.1.nothing_new(dir_start as usize, dir_len as usize) {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            dir_lo = format_args!("{dir_lo:#x}"),
+                            dir_hi = format_args!("{dir_hi:#x}"),
+                            "VICTORY_W4_COHERENCY_VERIFY: clamped directory nothing_new disagreed with full 16 MiB directory"
+                        );
+                        self.coherency.dir_seeded = false;
+                        if list.first_use(dir_refresh_key(0, dir_len as usize)) {
+                            self.directory.1.refresh(list, dir_start, dir_len);
+                        }
+                    } else {
+                        self.w4_stats.dir_skipped += 1;
+                    }
+                } else {
+                    self.w4_stats.dir_skipped += 1;
+                }
+            } else {
+                let mut outside_clean = true;
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    let prefix_clean = dir_lo == 0
+                        || self.directory.1.nothing_new(dir_start as usize, dir_lo as usize);
+                    let suffix_clean = dir_hi >= dir_len
+                        || self.directory.1.nothing_new((dir_start + dir_hi) as usize, (dir_len - dir_hi) as usize);
+                    outside_clean = prefix_clean && suffix_clean;
+                    if !outside_clean {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            dir_lo = format_args!("{dir_lo:#x}"),
+                            dir_hi = format_args!("{dir_hi:#x}"),
+                            prefix_clean,
+                            suffix_clean,
+                            "VICTORY_W4_COHERENCY_VERIFY: excluded directory prefix/suffix had dirty pages; falling back to full 16 MiB refresh"
+                        );
+                        self.coherency.dir_seeded = false;
+                    }
+                }
+                if !outside_clean {
+                    if list.first_use(dir_refresh_key(0, dir_len as usize)) {
+                        self.directory.1.refresh(list, dir_start, dir_len);
+                    }
+                } else if list.first_use(dir_refresh_key(dir_lo as usize, dir_hi as usize)) {
+                    self.w4_stats.dir_clamped += 1;
+                    self.directory.1.refresh(list, dir_start + dir_lo, dir_hi - dir_lo);
+                }
+            }
+        }
+
+        for arena_idx in 0..self.arenas.len() {
+            let copy_idx = self.arenas[arena_idx].0;
+            let (a_start, a_len) = self.copies[copy_idx].span();
+            if force_owned {
+                self.copies[copy_idx].refresh(list, a_start, a_len);
+                continue;
+            }
+            if !self.coherency.arena_seeded[copy_idx]
+                && self.copies[copy_idx].nothing_new(a_start as usize, a_len as usize)
+            {
+                self.coherency.arena_seeded[copy_idx] = true;
+            }
+            let used_end = self.coherency.arena_used_end[copy_idx].min(a_len);
+            let wrote_frame = self.coherency.arena_wrote_frame[copy_idx];
+            if !self.coherency.arena_seeded[copy_idx] {
+                if list.first_use(arena_refresh_key(copy_idx, a_len as usize)) {
+                    self.copies[copy_idx].refresh(list, a_start, a_len);
+                }
+            } else if used_end == 0 {
+                let mut empty_ok = true;
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    if !self.copies[copy_idx].nothing_new(a_start as usize, a_len as usize) {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            copy_idx,
+                            "VICTORY_W4_COHERENCY_VERIFY: empty seeded arena reported dirty pages; falling back to full 64 MiB refresh"
+                        );
+                        self.coherency.arena_seeded[copy_idx] = false;
+                        empty_ok = false;
+                    }
+                }
+                if empty_ok {
+                    self.w4_stats.arena_skipped += 1;
+                } else if list.first_use(arena_refresh_key(copy_idx, a_len as usize)) {
+                    self.copies[copy_idx].refresh(list, a_start, a_len);
+                }
+            } else if can_skip
+                && CoherencyTracker::settled_since(wrote_frame, self.frame)
+                && self.copies[copy_idx].nothing_new(a_start as usize, used_end as usize)
+            {
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    if !self.copies[copy_idx].nothing_new(a_start as usize, a_len as usize) {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            copy_idx,
+                            used_end = format_args!("{used_end:#x}"),
+                            "VICTORY_W4_COHERENCY_VERIFY: clamped arena nothing_new disagreed with full 64 MiB arena"
+                        );
+                        self.coherency.arena_seeded[copy_idx] = false;
+                        if list.first_use(arena_refresh_key(copy_idx, a_len as usize)) {
+                            self.copies[copy_idx].refresh(list, a_start, a_len);
+                        }
+                    } else {
+                        self.w4_stats.arena_skipped += 1;
+                    }
+                } else {
+                    self.w4_stats.arena_skipped += 1;
+                }
+            } else {
+                let mut suffix_clean = true;
+                if verify {
+                    self.w4_stats.verify_checks += 1;
+                    suffix_clean = used_end >= a_len
+                        || self.copies[copy_idx].nothing_new((a_start + used_end) as usize, (a_len - used_end) as usize);
+                    if !suffix_clean {
+                        self.w4_stats.verify_mismatches += 1;
+                        tracing::warn!(
+                            frame = self.frame,
+                            copy_idx,
+                            used_end = format_args!("{used_end:#x}"),
+                            "VICTORY_W4_COHERENCY_VERIFY: excluded arena suffix had dirty pages; falling back to full 64 MiB refresh"
+                        );
+                        self.coherency.arena_seeded[copy_idx] = false;
+                    }
+                }
+                if !suffix_clean {
+                    if list.first_use(arena_refresh_key(copy_idx, a_len as usize)) {
+                        self.copies[copy_idx].refresh(list, a_start, a_len);
+                    }
+                } else if list.first_use(arena_refresh_key(copy_idx, used_end as usize)) {
+                    self.w4_stats.arena_clamped += 1;
+                    self.copies[copy_idx].refresh(list, a_start, used_end);
+                }
+            }
+        }
+
+        if force_owned || list.first_use(usize::MAX - (6 << 33) - self.copies.len()) {
+            for (copy_idx, shadow) in self.copies.iter().enumerate() {
+                if !self.coherency.is_arena_copy(copy_idx) {
+                    let (start, len) = shadow.span();
+                    shadow.refresh(list, start, len);
+                }
+            }
+        }
+    }
+
+    /// Per-frame invariant audit under `VICTORY_W4_COHERENCY_VERIFY=1`:
+    /// verifies every non-zero u32 in `directory.0` lies inside `[dir_lo, dir_hi)`
+    /// and every held arena page lies inside `arena_used_end`.
+    fn verify_frame_bounds(&mut self) {
+        self.w4_stats.verify_checks += 1;
+        let total_u32 = MEMORY_PAGES as usize * 2;
+        // SAFETY: `directory.0` points to `MEMORY_PAGES * 8` bytes (`total_u32` u32 words)
+        // owned by `Memory` and accessed under the `MEMORY` mutex held here.
+        let entries = unsafe { std::slice::from_raw_parts(self.directory.0 as *const u32, total_u32) };
+        if !verify_directory_bounds_slice(entries, self.coherency.dir_lo, self.coherency.dir_hi) {
+            self.w4_stats.verify_mismatches += 1;
+            tracing::warn!(
+                frame = self.frame,
+                dir_lo = format_args!("{:#x}", self.coherency.dir_lo),
+                dir_hi = format_args!("{:#x}", self.coherency.dir_hi),
+                "VICTORY_W4_COHERENCY_VERIFY: non-zero directory entry found outside [dir_lo, dir_hi)"
+            );
+            self.coherency.dir_lo = 0;
+            self.coherency.dir_hi = u64::from(MEMORY_PAGES) * 8;
+        }
+        for (&page, held) in &self.pages {
+            self.w4_stats.verify_checks += 1;
+            let span_start = self.copies[held.copy].span().0;
+            let end_off = (held.at as u64).saturating_sub(span_start).saturating_add(PAGE);
+            let tracked_end = self.coherency.arena_used_end.get(held.copy).copied().unwrap_or(0);
+            if !self.coherency.is_arena_copy(held.copy) || end_off > tracked_end {
+                self.w4_stats.verify_mismatches += 1;
+                tracing::warn!(
+                    frame = self.frame,
+                    page = format_args!("{:#x}", page * PAGE),
+                    copy = held.copy,
+                    end_off = format_args!("{end_off:#x}"),
+                    tracked_end = format_args!("{tracked_end:#x}"),
+                    "VICTORY_W4_COHERENCY_VERIFY: held arena page exceeds tracked arena_used_end"
+                );
+                if let Some(used) = self.coherency.arena_used_end.get_mut(held.copy) {
+                    *used = (*used).max(end_off);
+                }
+            }
+        }
+    }
+
     /// Every ten seconds or so, what was used.
     fn report(&mut self) {
         let now = std::time::Instant::now();
@@ -1058,6 +1788,7 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        let w4 = std::mem::take(&mut self.w4_stats);
         let (on_card, spilled, most) = crate::shadow::arena_bytes();
         let ms = |(_, nanos): (u64, u64)| nanos as f64 / 1e6 / frames;
         let calls = |(calls, _): (u64, u64)| calls as f64 / frames;
@@ -1115,8 +1846,55 @@ impl Memory {
             ms(land),
             calls(land)
         );
+        if w4_prep_coherency()
+            || w4_coherency_verify()
+            || w4.dir_skipped
+                + w4.dir_clamped
+                + w4.arena_skipped
+                + w4.arena_clamped
+                + w4.bring_fast_clean
+                + w4.verify_checks
+                > 0
+        {
+            tracing::info!(
+                "title memory by address coherency fast-path, per frame (VICTORY_W4_PREP_COHERENCY): dir_skipped {:.1}, dir_clamped {:.1}, \
+                 arena_skipped {:.1}, arena_clamped {:.1}, bring_fast_clean {:.1}, bring_4k_saved {:.1}; audit checks {:.1}, mismatches {}",
+                w4.dir_skipped as f64 / frames,
+                w4.dir_clamped as f64 / frames,
+                w4.arena_skipped as f64 / frames,
+                w4.arena_clamped as f64 / frames,
+                w4.bring_fast_clean as f64 / frames,
+                w4.bring_parts_saved as f64 / frames,
+                w4.verify_checks as f64 / frames,
+                w4.verify_mismatches,
+            );
+        }
         self.stats.from = Some((now, self.frame));
     }
+}
+
+/// Per-list `HostList::first_use` keys for coherency-bounded `Memory::bring_up_coherency`
+/// (disjoint from `READ`, `named(1..=2)`, `(3..=6) << 33`, and `SIZES = 9 << 33`):
+/// - `DEFER_LAND`: `usize::MAX - (7 << 33)`
+/// - `dir_refresh_key`: `(lo_page << 9) | hi_page` (`0..=256` each) below `DIR_REFRESH_BASE`
+/// - `arena_refresh_key`: `(copy_idx << 11) | end_page` (`end_page` in `0..=1024`) below
+///   `ARENA_REFRESH_BASE` (`1 << 20` below `DEFER_LAND`, strictly disjoint from `dir_refresh_key`).
+const DEFER_LAND: usize = usize::MAX - (7 << 33);
+const DIR_REFRESH_BASE: usize = DEFER_LAND - 1;
+const ARENA_REFRESH_BASE: usize = DEFER_LAND - (1 << 20);
+
+#[inline]
+fn dir_refresh_key(lo_bytes: usize, hi_bytes: usize) -> usize {
+    let page = PAGE as usize;
+    let lo_page = (lo_bytes / page).min(511);
+    let hi_page = hi_bytes.div_ceil(page).min(511);
+    DIR_REFRESH_BASE - ((lo_page << 9) | hi_page)
+}
+
+#[inline]
+fn arena_refresh_key(copy_idx: usize, end_bytes: usize) -> usize {
+    let end_page = end_bytes.div_ceil(PAGE as usize).min(2047);
+    ARENA_REFRESH_BASE - ((copy_idx << 11) | end_page)
 }
 
 /// A list with this key ([`HostList::used`]) asks the builder for sizes.
@@ -1257,14 +2035,21 @@ pub(crate) fn ready(
     }
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
+    let coherency_on = w4_prep_coherency();
     if m.frame != frame {
         m.frame = frame;
+        m.coherency.sync_switch(coherency_on, frame);
         m.refused.clear();
         m.take_faults();
         m.look_again();
+        if w4_coherency_verify() {
+            m.verify_frame_bounds();
+        }
         m.report();
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
+    } else {
+        m.coherency.sync_switch(coherency_on, frame);
     }
     #[cfg(feature = "diagnostics")]
     if use_ != Use::Reads {
@@ -1307,12 +2092,15 @@ pub(crate) fn ready(
         }
     }
     let mut came = [held(m) - before, 0, 0, 0];
+    let mut deferred_lands: Vec<u64> = Vec::new();
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
+        let cached_buf = coherency_on.then(|| crate::shadow::in_buffer(at, 1));
+        let in_buf = || cached_buf.unwrap_or_else(|| crate::shadow::in_buffer(at, 1));
         // (Several structures to a page.)
         let mut packed = false;
         if builds
             && list.first_use(usize::MAX - (3 << 33) - (at >> 8) as usize)
-            && crate::shadow::in_buffer(at, 1).is_none()
+            && in_buf().is_none()
             && m.possible(at / PAGE)
         {
             // What it needs, as far as it is known now; the rest when the
@@ -1330,16 +2118,20 @@ pub(crate) fn ready(
                 }
                 m.bring(at / PAGE, (at + len - 1) / PAGE + 1);
             }
-            list.defer_host(move || {
-                let _timed = timing::Timed::new(&timing::LAND);
-                if let Some(m) = take().as_mut() {
-                    m.land(at);
-                }
-            });
-            m.bring_up(list);
+            if coherency_on {
+                deferred_lands.push(at);
+            } else {
+                list.defer_host(move || {
+                    let _timed = timing::Timed::new(&timing::LAND);
+                    if let Some(m) = take().as_mut() {
+                        m.land(at);
+                    }
+                });
+                m.bring_up(list);
+            }
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
-            if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
+            if let Some((start, len)) = in_buf()
                 && len <= BACK
                 && use_ == (Use::Builds { back: true })
                 && list.first_use(usize::MAX - (5 << 33) - (start >> 2 & 0x7FFF_FFFF) as usize)
@@ -1347,7 +2139,7 @@ pub(crate) fn ready(
                 m.small(list, start, len);
             }
             m.opens(at);
-            if !packed && crate::shadow::in_buffer(at, 1).is_none() {
+            if !packed && in_buf().is_none() {
                 #[cfg(feature = "diagnostics")]
                 {
                     let built = m.dump.built.entry(at).or_insert((frame, frame, 0));
@@ -1362,7 +2154,7 @@ pub(crate) fn ready(
             continue;
         }
         let before = held(m);
-        match crate::shadow::in_buffer(at, 1) {
+        match in_buf() {
             Some(_) => {
                 m.ready(at, 1);
                 m.named_in_upload(at);
@@ -1374,12 +2166,26 @@ pub(crate) fn ready(
             }
         }
     }
+    let had_lands_this_call = !deferred_lands.is_empty();
+    if had_lands_this_call {
+        list.first_use(DEFER_LAND);
+        list.defer_host(move || {
+            let _timed = timing::Timed::new(&timing::LAND);
+            if let Some(m) = take().as_mut() {
+                for &at in &deferred_lands {
+                    m.land(at);
+                }
+            }
+        });
+        m.bring_up_coherency(list, true);
+    }
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
     let key = std::ptr::from_ref(heap) as usize;
-    let (base, made) = match m.heaps.get(&key) {
-        Some(&run) => run,
+    let existing_heap = m.heaps.get(&key).copied();
+    let (base, made) = match existing_heap {
+        Some(run) => run,
         None => {
             // Held for the heap's life: not given back with a list's slots.
             let base = heap.dynamic(COPIES + 1)?;
@@ -1394,7 +2200,9 @@ pub(crate) fn ready(
         let (_, len) = shadow.span();
         heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
     }
-    m.heaps.insert(key, (base, m.copies.len() as u32));
+    if !coherency_on || existing_heap.is_none() || made as usize != m.copies.len() {
+        m.heaps.insert(key, (base, m.copies.len() as u32));
+    }
     // Every copy by every list that has come to by-address memory, whoever
     // numbered it: an arena another list made while this one was being
     // recorded was brought up to date by that list's submission alone, which
@@ -1402,7 +2210,15 @@ pub(crate) fn ready(
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
     let first_read = list.first_use(READ);
-    if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+    if coherency_on {
+        if !list.used(DEFER_LAND) {
+            m.bring_up_coherency(list, false);
+        } else if !had_lands_this_call && list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
+            m.bring_up(list);
+        } else {
+            let _ = list.first_use(usize::MAX - (6 << 33) - m.copies.len());
+        }
+    } else if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
     }
     if first_read {
@@ -1427,6 +2243,205 @@ pub(crate) fn release_heap(key: usize) {
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(m) = guard.as_mut() {
         m.heaps.remove(&key);
+    }
+}
+
+/// Returns `true` if `list` recorded any raw-address `SLOT_MEMORY` access.
+#[inline]
+pub(crate) fn list_uses_memory(list: &HostList) -> bool {
+    list.used(usize::MAX - 0x6d)
+}
+
+/// Submit-time spot-hash audit of `directory.1` and `arenas` (`T2`, active only
+/// when `VICTORY_TRACE=1`), throttled to once every 4 frames and at most 32
+/// 256-byte spots per submit so `VICTORY_TRACE=1` stays fast at 20+ FPS.
+pub(crate) fn trace_verify_coherency_arenas() {
+    if !crate::trace_log::enabled() {
+        return;
+    }
+    static LAST_VERIFIED_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static ARENA_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let now_frame = crate::trace_log::current_frame();
+    let prev = LAST_VERIFIED_FRAME.load(Relaxed);
+    if prev != u64::MAX && now_frame < prev.saturating_add(4) {
+        return;
+    }
+
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = guard.as_ref() else {
+        return;
+    };
+    LAST_VERIFIED_FRAME.store(now_frame, Relaxed);
+
+    const MAX_SPOTS_PER_SUBMIT: usize = 32;
+    let mut spots_checked = 0usize;
+    let mut guest_buf = [0u8; 256];
+    let mut guest_buf_2 = [0u8; 256];
+
+    let check_target = |copy_idx_opt: Option<usize>,
+                        guest_base: usize,
+                        shadow: &Shadow,
+                        used_lo: u64,
+                        used_end: u64,
+                        wrote_frame: u64,
+                        seeded: bool,
+                        spots_checked: &mut usize,
+                        guest_buf: &mut [u8; 256],
+                        guest_buf_2: &mut [u8; 256]| {
+        if *spots_checked >= MAX_SPOTS_PER_SUBMIT
+            || shadow.written()
+            || shadow.writes_pending()
+            || shadow.in_place()
+        {
+            return;
+        }
+        if !shadow.trace_has_any_copy() && !(m.coherency.was_on && seeded) {
+            return;
+        }
+        let (_, total_len) = shadow.span();
+        if total_len < 256 {
+            return;
+        }
+        let clamped_end = used_end.min(total_len);
+        let clamped_lo = used_lo.min(clamped_end);
+
+        let mut offs = [(0u64, false); 6];
+        let mut n_offs = 0usize;
+
+        // Up to 4 spots inside the active/populated span `[clamped_lo, clamped_end)`.
+        if clamped_end.saturating_sub(clamped_lo) >= 256 {
+            let max_rel = (clamped_end - clamped_lo) - 256;
+            for raw in [0, max_rel / 3, (max_rel * 2) / 3, max_rel] {
+                let off = clamped_lo + (raw & !255);
+                if off + 256 <= clamped_end && !offs[..n_offs].iter().any(|&(o, _)| o == off) {
+                    offs[n_offs] = (off, false);
+                    n_offs += 1;
+                }
+            }
+        }
+
+        // Up to 2 spots outside `[clamped_lo, clamped_end)` (prefix/suffix excluded by W4 clamp).
+        if clamped_lo >= 256 {
+            let off = (clamped_lo - 256) & !255;
+            if !offs[..n_offs].iter().any(|&(o, _)| o == off) {
+                offs[n_offs] = (off, true);
+                n_offs += 1;
+            }
+        }
+        if total_len.saturating_sub(clamped_end) >= 256 {
+            let rem = total_len - clamped_end;
+            let max_out = rem - 256;
+            for raw in [0, (max_out / 2) & !255] {
+                if n_offs >= 6 {
+                    break;
+                }
+                let off = clamped_end + raw;
+                if off + 256 <= total_len && !offs[..n_offs].iter().any(|&(o, _)| o == off) {
+                    offs[n_offs] = (off, true);
+                    n_offs += 1;
+                }
+            }
+        }
+
+        for &(off, outside_used) in &offs[..n_offs] {
+            if *spots_checked >= MAX_SPOTS_PER_SUBMIT {
+                break;
+            }
+            *spots_checked += 1;
+            let addr = guest_base.saturating_add(off as usize);
+            if !crate::host::read_into(addr as *const u8, guest_buf) {
+                continue;
+            }
+            let Some(mirror_hash) = shadow.trace_mirror_hash_at(off, 256) else {
+                continue;
+            };
+            let guest_hash = crate::shadow::fnv1a_64(guest_buf);
+            if guest_hash != mirror_hash {
+                if !crate::host::read_into(addr as *const u8, guest_buf_2) {
+                    continue;
+                }
+                if crate::shadow::fnv1a_64(guest_buf_2) != guest_hash {
+                    continue;
+                }
+                let why = if outside_used && m.coherency.was_on {
+                    "CLAMPED_BY_W4_PREP_COHERENCY"
+                } else if m.coherency.was_on && CoherencyTracker::settled_since(wrote_frame, m.frame) {
+                    "SKIPPED_BY_W4_PREP_COHERENCY"
+                } else {
+                    "ARENA_STALE_WRITE_WATCH"
+                };
+                let detail = match copy_idx_opt {
+                    Some(ci) => format!(
+                        "WHAT=ARENA_MISMATCH copy={ci} addr={addr:#x} off={off:#x} used_end={clamped_end:#x} guest_hash={guest_hash:#x} gpu_hash={mirror_hash:#x} WHY={why}"
+                    ),
+                    None => format!(
+                        "WHAT=ARENA_MISMATCH copy=dir addr={addr:#x} off={off:#x} used_end={clamped_end:#x} guest_hash={guest_hash:#x} gpu_hash={mirror_hash:#x} WHY={why}"
+                    ),
+                };
+                crate::host::trace_t2_emit_mismatch(detail);
+            }
+        }
+    };
+
+    // 1. Check `directory.1`.
+    let dir_len = m.directory.1.span().1;
+    let (dir_lo, dir_hi) = if m.coherency.dir_lo < m.coherency.dir_hi {
+        (m.coherency.dir_lo, m.coherency.dir_hi.min(dir_len))
+    } else {
+        (0, 0)
+    };
+    check_target(
+        None,
+        m.directory.0 as usize,
+        &m.directory.1,
+        dir_lo,
+        dir_hi,
+        m.coherency.dir_wrote_frame,
+        m.coherency.dir_seeded,
+        &mut spots_checked,
+        &mut guest_buf,
+        &mut guest_buf_2,
+    );
+
+    // 2. Check `(copy_idx, guest_base)` across `m.arenas` (rotating under the 32-spot budget).
+    let arena_len = m.arenas.len();
+    if arena_len == 0 {
+        return;
+    }
+    let start_idx = ARENA_CURSOR.fetch_add(1, Relaxed) % arena_len;
+    for step in 0..arena_len {
+        if spots_checked >= MAX_SPOTS_PER_SUBMIT {
+            ARENA_CURSOR.store((start_idx + step) % arena_len, Relaxed);
+            break;
+        }
+        let idx = (start_idx + step) % arena_len;
+        let (copy_idx, guest_base) = m.arenas[idx];
+        if m.open.contains(&copy_idx) {
+            continue;
+        }
+        let Some(shadow) = m.copies.get(copy_idx) else {
+            continue;
+        };
+        let used_end = m.coherency.arena_used_end.get(copy_idx).copied().unwrap_or(0);
+        let wrote_frame = m
+            .coherency
+            .arena_wrote_frame
+            .get(copy_idx)
+            .copied()
+            .unwrap_or(u64::MAX);
+        let seeded = m.coherency.arena_seeded.get(copy_idx).copied().unwrap_or(false);
+        check_target(
+            Some(copy_idx),
+            guest_base,
+            shadow,
+            0,
+            used_end,
+            wrote_frame,
+            seeded,
+            &mut spots_checked,
+            &mut guest_buf,
+            &mut guest_buf_2,
+        );
     }
 }
 
@@ -1806,5 +2821,161 @@ mod tests {
         assert_eq!(gone, [2]);
         assert_eq!(held.len(), 1);
         assert!(held.live.contains(&5));
+    }
+
+    #[test]
+    fn coherency_tracker_bounds_directory_and_arena_spans() {
+        let mut tracker = CoherencyTracker::new();
+        assert!(tracker.dir_lo >= tracker.dir_hi);
+        assert!(CoherencyTracker::settled_since(tracker.dir_wrote_frame, 10));
+
+        // Copy 0: title buffer (non-arena); Copy 1: owned arena.
+        tracker.push_copy();
+        tracker.push_copy();
+        tracker.mark_arena(1);
+        assert!(!tracker.is_arena_copy(0));
+        assert!(tracker.is_arena_copy(1));
+        assert!(!tracker.is_arena_copy(99));
+
+        // Page 0x1_0005 -> byte offset 0x8_0028 -> 64 KiB directory page [0x8_0000, 0x9_0000).
+        tracker.note_dir_entry(0x1_0005, 10);
+        assert_eq!((tracker.dir_lo, tracker.dir_hi), (0x8_0000, 0x9_0000));
+        assert!(!CoherencyTracker::settled_since(tracker.dir_wrote_frame, 10));
+        assert!(!CoherencyTracker::settled_since(tracker.dir_wrote_frame, 11));
+        assert!(CoherencyTracker::settled_since(tracker.dir_wrote_frame, 12));
+
+        // Page 0x3_0000 -> byte offset 0x18_0000 -> widens upper bound to 0x19_0000.
+        tracker.note_dir_entry(0x3_0000, 14);
+        assert_eq!((tracker.dir_lo, tracker.dir_hi), (0x8_0000, 0x19_0000));
+
+        // Arena slots handed out at 0, 64 KiB, 192 KiB -> used_end = 256 KiB.
+        tracker.note_arena_slot(1, 0, 14);
+        tracker.note_arena_slot(1, PAGE, 14);
+        tracker.note_arena_slot(1, 3 * PAGE, 15);
+        assert_eq!(tracker.arena_used_end[1], 4 * PAGE);
+        assert!(!CoherencyTracker::settled_since(tracker.arena_wrote_frame[1], 16));
+        assert!(CoherencyTracker::settled_since(tracker.arena_wrote_frame[1], 17));
+    }
+
+    #[test]
+    fn coherency_tracker_zero_one_zero_transitions_force_conservative_frames_and_reseed() {
+        let mut tracker = CoherencyTracker::new();
+        tracker.push_copy();
+        tracker.mark_arena(0);
+        // Geometry accumulated while OFF (`=0`) must remain intact across 0 -> 1.
+        tracker.note_dir_entry(0x1_0000, 5);
+        tracker.note_arena_slot(0, 2 * PAGE, 5);
+        tracker.sync_switch(false, 8);
+        assert!(!tracker.can_skip_clean(8));
+
+        // Transition 0 -> 1 at frame 10: frames 10 and 11 are conservative, seeded flags reset.
+        tracker.dir_seeded = true;
+        tracker.arena_seeded[0] = true;
+        tracker.sync_switch(true, 10);
+        assert!(!tracker.dir_seeded);
+        assert!(!tracker.arena_seeded[0]);
+        assert_eq!((tracker.dir_lo, tracker.dir_hi), (0x8_0000, 0x9_0000));
+        assert_eq!(tracker.arena_used_end[0], 3 * PAGE);
+        assert!(!tracker.can_skip_clean(10));
+        assert!(!tracker.can_skip_clean(11));
+        assert!(tracker.can_skip_clean(12));
+
+        // Seeded during ON phase, then transition 1 -> 0 at frame 20: immediately conservative/off.
+        tracker.dir_seeded = true;
+        tracker.arena_seeded[0] = true;
+        tracker.sync_switch(false, 20);
+        assert!(!tracker.can_skip_clean(20));
+        assert!(!tracker.can_skip_clean(25));
+        assert!(!tracker.dir_seeded);
+        assert!(!tracker.arena_seeded[0]);
+
+        // Transition 0 -> 1 again at frame 30: conservative through frame 31, active at frame 32.
+        tracker.sync_switch(true, 30);
+        assert!(!tracker.can_skip_clean(30));
+        assert!(!tracker.can_skip_clean(31));
+        assert!(tracker.can_skip_clean(32));
+    }
+
+    #[test]
+    fn page_runs_sorts_deduplicates_and_coalesces_adjacent_pages() {
+        assert!(coalesce_page_runs(&mut []).is_empty());
+        let mut pages = vec![102, 100, 101, 100, 50, 200, 201, 50];
+        assert_eq!(coalesce_page_runs(&mut pages), vec![(50, 51), (100, 103), (200, 202)]);
+    }
+
+    #[test]
+    fn coherency_audit_detects_nonzero_directory_entry_outside_tracked_bounds() {
+        let mut dir = vec![0u32; 64];
+        assert!(verify_directory_bounds_slice(&dir, u64::MAX, 0));
+
+        // Write entry at byte offset 64 (`u32` indices 16..18), track [64, 128).
+        dir[16] = 3;
+        dir[17] = 0x1000;
+        assert!(!verify_directory_bounds_slice(&dir, u64::MAX, 0));
+        assert!(verify_directory_bounds_slice(&dir, 64, 128));
+
+        // Out-of-bounds write below `dir_lo` or at/above `dir_hi` is flagged immediately.
+        dir[15] = 1;
+        assert!(!verify_directory_bounds_slice(&dir, 64, 128));
+        dir[15] = 0;
+        dir[32] = 9;
+        assert!(!verify_directory_bounds_slice(&dir, 64, 128));
+        assert!(verify_directory_bounds_slice(&dir, 64, 136));
+    }
+
+    #[test]
+    fn refresh_keys_are_disjoint_and_retrigger_on_bound_growth() {
+        let page = PAGE as usize;
+        let dir_full = (u64::from(MEMORY_PAGES) * 8) as usize;
+        let arena_full = ARENA as usize;
+
+        // Global namespace disjointness across `DEFER_LAND`, `SIZES`, `(6 << 33)`,
+        // `dir_refresh_key`, and `arena_refresh_key`.
+        let mut all_keys = HashSet::new();
+        assert!(all_keys.insert(DEFER_LAND));
+        assert!(all_keys.insert(SIZES));
+        for copies_len in [0usize, 1, 4, 4095] {
+            assert!(all_keys.insert(usize::MAX - (6 << 33) - copies_len));
+        }
+        let dir_samples = [
+            (0, dir_full),
+            (0, page),
+            (8 * page, 9 * page),
+            (8 * page, 25 * page),
+            (2 * page, 25 * page),
+            (255 * page, 256 * page),
+        ];
+        for &(lo, hi) in &dir_samples {
+            assert!(all_keys.insert(dir_refresh_key(lo, hi)), "collision at dir ({lo:#x}, {hi:#x})");
+        }
+        for copy_idx in [0usize, 1, 2, 20, COPIES as usize - 1] {
+            for end in [0, page, 4 * page, 5 * page, 512 * page, arena_full] {
+                assert!(
+                    all_keys.insert(arena_refresh_key(copy_idx, end)),
+                    "collision at arena ({copy_idx}, {end:#x})"
+                );
+            }
+        }
+
+        // Simulate `HostList::first_use` across multiple dispatches on the same list:
+        // identical bounds deduplicate, while any bound expansion or full-span fallback
+        // yields a fresh key and queues the wider `Step::Refresh`.
+        let mut list_seen = HashSet::new();
+        // Dispatch 1: directory [8, 9) pages, arena 0 [0, 4) pages.
+        assert!(list_seen.insert(dir_refresh_key(8 * page, 9 * page)));
+        assert!(!list_seen.insert(dir_refresh_key(8 * page, 9 * page)));
+        assert!(list_seen.insert(arena_refresh_key(0, 4 * page)));
+        assert!(!list_seen.insert(arena_refresh_key(0, 4 * page)));
+
+        // Dispatch 2 widens directory upper bound to 25 pages, then lower bound to 2 pages,
+        // then falls back to full 256-page (16 MiB) directory.
+        assert!(list_seen.insert(dir_refresh_key(8 * page, 25 * page)));
+        assert!(list_seen.insert(dir_refresh_key(2 * page, 25 * page)));
+        assert!(list_seen.insert(dir_refresh_key(0, dir_full)));
+
+        // Dispatch 2 grows arena 0 from 4 -> 5 -> 1024 pages (64 MiB), and touches arena 1.
+        assert!(list_seen.insert(arena_refresh_key(0, 5 * page)));
+        assert!(list_seen.insert(arena_refresh_key(0, arena_full)));
+        assert!(list_seen.insert(arena_refresh_key(1, 4 * page)));
     }
 }

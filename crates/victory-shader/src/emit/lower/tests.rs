@@ -5,7 +5,7 @@ use crate::native::{
 };
 use crate::{io, ir, resource, spill, structure};
 
-const S_ENDPGM: u32 = 0xBF81_0000;
+pub(super) const S_ENDPGM: u32 = 0xBF81_0000;
 
 thread_local! {
     pub(super) static INSPECT_OFFSETS: std::cell::Cell<Option<fn(&super::super::bitcode::Module)>> =
@@ -367,7 +367,7 @@ fn lowers(words: &[u32], rsrc2: u32) -> Result<(), crate::ShaderError> {
 
 /// Lowers a compute program with the root parameters `layout` (in user
 /// SGPRs from s0 on) and the used resources `used`.
-fn lower_with(
+pub(super) fn lower_with(
     words: &[u32],
     layout: Vec<RootParam>,
     used: Vec<UsedResource>,
@@ -833,7 +833,7 @@ fn a_descriptor_selected_by_scc_picks_its_heap_index() {
 }
 
 /// Tables of 2D textures at s0 and samplers at s1.
-fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
+pub(super) fn texture_tables() -> (Vec<RootParam>, Vec<UsedResource>) {
     let range = |kind, user_data, slot| UsedResource {
         kind,
         root: RootType::Table,
@@ -1140,4 +1140,323 @@ fn divergent_broadcast_quad_read_is_guarded() {
     let x = l.s.m.i32(7);
     l.quad_read(x, [0, 1, 2, 3]);
     assert_eq!(l.s.m.call_args(ballot).count(), 1, "the identity path added a guard");
+}
+
+fn lower_sample_offsets(dim: u32, a16: bool, pixel: bool, offset: Option<u32>) {
+    let mut words = vec![
+        0xBE84_0300, 0xBE85_0380, // s[4:5] = texture/output table at s0
+        0xBE86_0301, 0xBE87_0380, // s[6:7] = sampler table at s1
+        0xF40C_0202, 0xFA00_0000, // texture descriptor to s[8:15]
+        0xF408_0403, 0xFA00_0000, // sampler descriptor to s[16:19]
+        0xF408_0502, 0xFA00_0040, // output descriptor to s[20:23]
+    ];
+    match offset {
+        Some(word) => words.extend([0x7E00_02FF, word]), // v_mov_b32 v0, literal
+        None => words.push(0x7E00_0202),                  // v_mov_b32 v0, s2
+    }
+    for reg in 1..=3u32 {
+        let coords = if a16 { 0x3800_3800 } else { 0.5f32.to_bits() };
+        words.extend([0x7E00_02FF | reg << 17, coords]);
+    }
+    let opcode = if pixel { 0x30 } else { 0x37 };
+    words.extend([
+        0xF000_0100 | opcode << 18 | dim << 3,
+        0x0082_0A00 | u32::from(a16) << 30, // image_sample[_lz]_o v10, v0..., s8, s16
+        0xE070_0000,
+        0x8005_0A00, // buffer_store_dword v10, off, s[20:23], 0
+        S_ENDPGM,
+    ]);
+    let (mut layout, used) = texture_and_uav_tables();
+    layout.push(root(RootType::Constants, 2, 2));
+    if !pixel {
+        lower_with(&words, layout, used).unwrap();
+    } else {
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 16,
+            layout,
+            used,
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+            },
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p = ir::build(&native.code, false, 16).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        lower(&Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
+            mesh_stride: 0,
+        })
+        .unwrap();
+    }
+    assert!(INSPECT_OFFSETS.get().is_none());
+}
+
+fn inspect_computed_sample_offsets(m: &super::super::bitcode::Module, spatial: usize) {
+    let samples: Vec<_> = m.call_args("dx.op.sampleLevel.f32").collect();
+    assert_eq!(samples.len(), 1);
+    let args = samples[0];
+    for (packed, expected) in [
+        (0x0000_0000, [0, 0, 0]),
+        (0x003F_201F, [31, -32, -1]),
+        (0x001F_3F20, [-32, -1, 31]),
+        (0x0020_1F3F, [-1, 31, -32]),
+        (0xFFFD_C2DD, [29, 2, -3]),
+    ] {
+        for (axis, &want) in expected.iter().enumerate().take(spatial) {
+            assert_eq!(
+                m.address_value(args[7 + axis], &[0, 0, packed]),
+                Some(want as u32),
+                "offset axis {axis}, packed {packed:#010x}",
+            );
+        }
+        for &unused in &args[7 + spatial..10] {
+            assert!(matches!(unused, super::super::bitcode::V::Const(_)));
+            assert_eq!(m.int_value(unused), None);
+        }
+    }
+}
+
+#[test]
+fn computed_3d_sample_offsets_keep_all_three_signed_fields() {
+    crate::emit::with_wd1_sample_offsets(true, || {
+        for a16 in [false, true] {
+            INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 3)));
+            lower_sample_offsets(2, a16, false, None);
+        }
+    });
+    // Default-OFF preserves legacy 2-axis offset behaviour (z stays 0).
+    crate::emit::with_wd1_sample_offsets(false, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let samples: Vec<_> = m.call_args("dx.op.sampleLevel.f32").collect();
+            assert_eq!(samples.len(), 1);
+            assert_eq!(m.int_value(samples[0][9]), Some(0));
+        }));
+        lower_sample_offsets(2, false, false, None);
+    });
+}
+
+#[test]
+fn sample_offsets_do_not_apply_to_array_slices() {
+    crate::emit::with_wd1_sample_offsets(true, || {
+        for a16 in [false, true] {
+            INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 1)));
+            lower_sample_offsets(4, a16, false, None);
+            INSPECT_OFFSETS.set(Some(|m| inspect_computed_sample_offsets(m, 2)));
+            lower_sample_offsets(5, a16, false, None);
+        }
+    });
+}
+
+#[test]
+fn pixel_3d_sample_offsets_make_all_three_in_range_fields_immediate() {
+    crate::emit::with_wd1_sample_offsets(true, || {
+        for a16 in [false, true] {
+            INSPECT_OFFSETS.set(Some(|m| {
+                let samples: Vec<_> = m.call_args("dx.op.sample.f32").collect();
+                assert_eq!(samples.len(), 1);
+                let offsets: Vec<_> = samples[0][7..10].iter().map(|&v| m.int_value(v)).collect();
+                assert_eq!(offsets, [Some(-3), Some(2), Some(-1)]);
+            }));
+            lower_sample_offsets(2, a16, true, Some(0x003F_023D));
+        }
+    });
+    crate::emit::with_wd1_sample_offsets(false, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            let samples: Vec<_> = m.call_args("dx.op.sample.f32").collect();
+            assert_eq!(samples.len(), 1);
+            let offsets: Vec<_> = samples[0][7..10].iter().map(|&v| m.int_value(v)).collect();
+            assert_eq!(offsets, [Some(-3), Some(2), Some(0)]);
+        }));
+        lower_sample_offsets(2, false, true, Some(0x003F_023D));
+    });
+}
+
+#[test]
+fn clamp_hdr_replaces_nan_with_zero_when_wd1_nan_fix_is_on_and_max_when_off() {
+    use super::Lower;
+
+    let words = [0x7E02_0281, S_ENDPGM];
+    let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let native = NativeProgram {
+        stage: HwStage::Ps,
+        wave64: false,
+        vgprs: 8,
+        layout: vec![],
+        used: vec![],
+        io: StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            patches: vec![],
+        },
+        code,
+    };
+    let p = ir::build(&native.code, false, 8).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+    let io = io::raise(&p, &native).unwrap();
+    let parts = Parts {
+        native: &native,
+        p: &p,
+        st: &st,
+        io: &io,
+        res: &res,
+        inputs: vec![],
+        outputs: vec![],
+        prims: vec![],
+        mesh_stride: 0,
+    };
+    let bad = std::collections::HashMap::new();
+    let mut l = Lower::new(&parts, &bad);
+
+    let sample = l.s.m.f32(1.5f32.to_bits());
+    let zero = l.s.m.f32(0);
+    let max = l.s.m.f32(super::HDR_MAX.to_bits());
+
+    crate::emit::with_wd1_nan_fix(true, || {
+        let preds_before = l.s.m.cmp_preds().len();
+        let clamped = l.clamp_hdr(sample);
+        let clamp_preds = &l.s.m.cmp_preds()[preds_before..];
+        assert!(clamp_preds.contains(&pred::IUGT));
+        assert!(
+            matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == zero && t != max),
+            "VICTORY_WD1_NAN_FIX=1 must replace NaN with 0.0"
+        );
+    });
+
+    if !super::nan_scrub() {
+        crate::emit::with_wd1_nan_fix(false, || {
+            let clamped = l.clamp_hdr(sample);
+            assert!(
+                matches!(l.s.m.select_operands(clamped), Some((_, t, _)) if t == max),
+                "default-OFF preserves legacy +HDR_MAX select"
+            );
+        });
+    }
+}
+
+#[test]
+fn packed_word_image_store_emits_integer_store_when_wd1_nan_fix_is_on() {
+    // Assemble a 32-bit packed R9G9B9E5 word with `v_lshl_or_b32`, copy to
+    // v5..v7, and write all 4 channels via `image_store v[4:7], v[0:1], s[8:15]`.
+    let mut a = crate::fold::Asm::default();
+    a.words.extend([
+        0xBE84_0300u32,
+        0xBE85_0380, // s[4:5] = table at s0
+        0xF40C_0202,
+        0xFA00_0040, // s_load_dwordx8 s[8:15], s[4:5], 0x40 (2D image UAV)
+        0x7E00_0280, // v_mov_b32 v0, 0
+        0x7E02_0280, // v_mov_b32 v1, 0
+        0x7E04_02FF,
+        0x7F80_0001, // v_mov_b32 v2, 0x7f800001 (f32 NaN bit pattern!)
+        0x7E06_0283, // v_mov_b32 v3, 3
+    ]);
+    a.vop3(
+        "v_lshl_or_b32",
+        4,
+        0,
+        &[crate::fold::vgpr(2), crate::fold::int(0), crate::fold::vgpr(3)],
+    );
+    a.words.extend([
+        0x7E0A_0304, // v_mov_b32 v5, v4
+        0x7E0C_0304, // v_mov_b32 v6, v4
+        0x7E0E_0304, // v_mov_b32 v7, v4
+        0xF020_0F08,
+        0x0002_0400, // image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:2D
+        S_ENDPGM,
+    ]);
+    let words = &a.words;
+    let (layout, mut used) = texture_and_uav_tables();
+    used[2].dwords = 8; // 8-dword image UAV descriptor at offset 16 dwords (64 bytes)
+
+    crate::emit::with_wd1_nan_fix(true, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            assert_eq!(m.call_args("dx.op.textureStore.i32").count(), 1);
+            assert_eq!(m.call_args("dx.op.textureStore.f32").count(), 0);
+        }));
+        lower_with(words, layout.clone(), used.clone()).unwrap();
+    });
+
+    crate::emit::with_wd1_nan_fix(false, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            assert_eq!(m.call_args("dx.op.textureStore.i32").count(), 0);
+            assert_eq!(m.call_args("dx.op.textureStore.f32").count(), 1);
+        }));
+        lower_with(words, layout, used).unwrap();
+    });
+}
+
+#[test]
+fn view_start_remainder_shifts_raw_buffer_loads_when_enabled_and_not_when_off() {
+    let words = [
+        0xBE82_0300u32,
+        0xBE83_0380, // s[2:3] = table at s0
+        0xF408_0201,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[2:3], 0 (SRV raw buffer)
+        0xF408_0301,
+        0xFA00_0010, // s_load_dwordx4 s[12:15], s[2:3], 16 (UAV raw buffer)
+        0xE030_0000,
+        0x8002_0100, // buffer_load_dword v1, off, s[8:11], 0
+        0xE070_0000,
+        0x8003_0100, // buffer_store_dword v1, off, s[12:15], 0
+        S_ENDPGM,
+    ];
+    let layout = vec![root(RootType::Table, 0, 0)];
+    let used = vec![
+        UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        },
+        UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 4,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 0,
+            slot: 0,
+        },
+    ];
+
+    crate::emit::with_wd1_view_start(false, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            // Only the single guest `buffer_load_dword` emits `rawBufferLoad` (no stride-metadata reads).
+            assert_eq!(m.call_args("dx.op.rawBufferLoad.f32").count(), 1);
+        }));
+        let out = lower_with(&words, layout.clone(), used.clone()).unwrap();
+        assert!(!out.root_srvs.contains(&crate::emit::SLOT_TABLE_STRIDES));
+    });
+
+    crate::emit::with_wd1_view_start(true, || {
+        INSPECT_OFFSETS.set(Some(|m| {
+            // Enabled `viewstart` adds `SLOT_TABLE_STRIDES` metadata `rawBufferLoad`s for SRV + UAV.
+            assert!(
+                m.call_args("dx.op.rawBufferLoad.f32").count() >= 3,
+                "enabled viewstart must read per-slot start-remainder metadata"
+            );
+        }));
+        let out = lower_with(&words, layout, used).unwrap();
+        assert!(out.root_srvs.contains(&crate::emit::SLOT_TABLE_STRIDES));
+    });
 }

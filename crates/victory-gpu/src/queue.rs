@@ -12,6 +12,12 @@ use crate::resource::PAGEABLE_IIDS;
 #[cfg(windows)]
 mod behind;
 
+/// Wakes any title thread parked in `VICTORY_SUBMIT_BACKPRESSURE` when a presented GPU flight retires.
+#[cfg(windows)]
+pub(crate) fn notify_gpu_present_landed() {
+    behind::notify_moved();
+}
+
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
         0x0ec870a6,
@@ -218,7 +224,7 @@ fn submit_cut(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute(&now));
         // They have run: their descriptor tables' slots are free again, as
         // on the path without cuts ([`execute`]). This path replaced that
         // one without the call, so the lists that run at once kept their
@@ -290,7 +296,7 @@ fn submit_split(this: This, lists: &[This]) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&now);
+        crate::host::two_queues::for_title(Some(queue(this).kind), 0, || host.execute(&now));
         // They have run: their descriptor tables' slots are free again, as
         // in `submit_cut` (which does this after the same call, for the
         // same reason: the lists are not detached here, so nothing else
@@ -360,7 +366,20 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 /// one.
 #[cfg(windows)]
 pub(crate) fn release_held(all: bool) {
-    release_where(&|_| all);
+    #[cfg(feature = "diagnostics")]
+    let _released = crate::heapfeed::Released::part();
+    release_where(&|_| all, false);
+}
+
+/// Speculative [`release_held(false)`] for callers (helper/watcher/queue) that
+/// may skip blocking when `RELEASING` is busy under `VICTORY_LS_PERF_FLAGS=1`
+/// (`opt_release_held`): sets `RECHECK` so the current holder rescans before
+/// returning. Fence signals and presents stay synchronous via `release_held`.
+#[cfg(windows)]
+pub(crate) fn release_held_speculative() {
+    #[cfg(feature = "diagnostics")]
+    let _released = crate::heapfeed::Released::part();
+    release_where(&|_| false, true);
 }
 
 /// How many entries each queue's line has given up so far: a queue whose
@@ -403,7 +422,7 @@ fn release_at_present(this: This) {
                     "a present runs what queues held since the present before (their waits were not met)"
                 );
             }
-            release_where(&|q| stuck.contains(&q));
+            release_where(&|q| stuck.contains(&q), false);
         }
     }
     let now = lock(&WAITING).iter().map(|&(q, _)| (q, progress(q))).collect();
@@ -422,7 +441,7 @@ fn stuck_since(
 
 /// [`release_held`], running all that queue `q` holds where `force(q)`.
 #[cfg(windows)]
-fn release_where(force: &dyn Fn(usize) -> bool) {
+fn release_where(force: &dyn Fn(usize) -> bool, speculative: bool) {
     if behind::on() {
         // What queues stand at is looked at by the thread that runs them.
         behind::wake();
@@ -430,11 +449,39 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
     }
     // One caller at a time, so a queue's submissions keep their order.
     static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RECHECK: AtomicBool = AtomicBool::new(false);
     if lock(&WAITING).is_empty() {
         return;
     }
     let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+    let opt = crate::perf_flags::opt_release_held();
+    let mut guard = if opt && speculative {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
+        lock(&RELEASING)
+    };
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        release_where_locked(force);
+        drop(guard);
+        if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        guard = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
+    }
+}
+
+#[cfg(windows)]
+fn release_where_locked(force: &dyn Fn(usize) -> bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -458,6 +505,7 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                 match held.remove(0) {
                     Held::Wait(..) => {}
                     Held::Value(wait) => {
+                        crate::host::two_queues::value_passed(q, &wait);
                         // Passed at a present without being met: what the
                         // queue stood at.
                         if all && !value_met(&wait) {
@@ -493,19 +541,20 @@ fn release_where(force: &dyn Fn(usize) -> bool) {
                                 crate::copystat::add(crate::copystat::C::PartsTogether, 1);
                             }
                         }
+                        let after = crate::host::two_queues::take_after(q);
                         if crate::host::late()
                             && let Some(host) = crate::host::host()
                         {
                             // Not waited for: the host keeps the lists
                             // until they are settled.
-                            crate::host::two_queues::for_title(kind_of(q), 0, || host.execute_late(lists, order));
+                            crate::host::two_queues::for_title(kind_of(q), after, || host.execute_late(lists, order));
                         } else {
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();
                                 match crate::host::host() {
                                     Some(host) => {
-                                        host.execute(&runs);
+                                        crate::host::two_queues::for_title(kind_of(q), after, || host.execute(&runs));
                                         true
                                     }
                                     None => false,
@@ -799,6 +848,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         crate::list::check_put(lists, "ExecuteCommandLists");
+        crate::heap_twin::title_submits(lists);
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -850,7 +900,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
             .iter()
             .filter_map(|&l| crate::list::host_list(l))
             .collect();
-        host.execute(&host_lists);
+        let kind = (!this.is_null()).then(|| queue(this).kind);
+        crate::host::two_queues::for_title(kind, 0, || host.execute(&host_lists));
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
@@ -1179,6 +1230,9 @@ impl Written {
         }
         // A fence's value: the events waiting for it are set.
         crate::fence::written(at as usize, bytes);
+        // Into the heap fed in the card's memory: the bytes go up to it too.
+        #[cfg(windows)]
+        crate::heapfeed::layer_wrote(at as usize, bytes);
     }
 }
 
@@ -1370,7 +1424,7 @@ extern "system" fn present(
             this,
             texture.map(|(_, copy, state)| (copy, state)),
             overlay.map(|(_, copy, state)| (copy, state)),
-            Shown { frame, resource, video, placement },
+            Shown { frame, resource, video, placement, qpc_title: 0 },
         );
         called.end();
         #[cfg(feature = "diagnostics")]
@@ -1410,7 +1464,13 @@ extern "system" fn present(
             texture,
             state,
             overlay.as_ref().map(|(_, tex, st)| (*tex, *st)),
-            Shown { frame, resource: resource as usize, video, placement },
+            Shown {
+                frame,
+                resource: resource as usize,
+                video,
+                placement,
+                qpc_title: crate::host::qpc_ticks(),
+            },
         );
         crate::resource::host_transition(resource, state);
         if let Some((over_res, _, over_state)) = overlay {
@@ -1435,6 +1495,8 @@ fn ab_frame_ends() {
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        } else if switch == "VICTORY_W6_ENGINE_DIRTY" {
+            crate::host::w6_sync_from_ab_transition(will);
         }
     });
 }
@@ -1483,6 +1545,8 @@ fn frame_ends() {
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {
             behind::leave();
+        } else if switch == "VICTORY_W6_ENGINE_DIRTY" {
+            crate::host::w6_sync_from_ab_transition(will);
         }
     });
 }
@@ -1497,6 +1561,8 @@ struct Shown {
     video: bool,
     /// Where the base plane and the overlay are shown.
     placement: [crate::compose::Placement; 2],
+    /// Hardware QPC timestamp when the title thread submitted this `Present`.
+    qpc_title: i64,
 }
 
 /// Where the base plane (`base`) and the overlay (`overlay`) of a present
@@ -1523,7 +1589,15 @@ fn show_planes(
     if held(what.frame) {
         return;
     }
-    let shown = host.present_placed(texture, state, overlay, what.placement, what.frame, what.video);
+    let shown = host.present_placed_from(
+        texture,
+        state,
+        overlay,
+        what.placement,
+        what.frame,
+        what.video,
+        what.qpc_title,
+    );
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1674,6 +1748,16 @@ fn remap_sync() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_REMAP_SYNC").is_some_and(|v| v == "1"))
 }
 
+/// Pure predicate for `VICTORY_B5_RING_REMAP=1` targeted page-remap sync:
+/// returns `true` only when a `CopyPageMappingsBatchX` batch contains at least one
+/// destructive unmap (`kind == 2`) AND `queued_submissions >= 4`, preventing queued
+/// vehicle/vegetation draws from reading unmapped pages without paying the 41 ms/frame
+/// unconditional `VICTORY_REMAP_SYNC=1` penalty on pure fresh streaming mappings.
+#[cfg(any(windows, test))]
+fn b5_needs_unmap_sync(has_unmap: bool, queued_submissions: u64, b5_on: bool) -> bool {
+    b5_on && has_unmap && queued_submissions >= 4
+}
+
 /// `CopyPageMappingsBatchX(count, batches, pool, pool pages, flags)`: maps
 /// pages of a pool (memory the title mapped physical pages into) at the
 /// batches' addresses. The title streams textures into pool pages
@@ -1706,16 +1790,35 @@ extern "system" fn copy_page_mappings(
         std::env::var_os("VICTORY_REMAP_TIMING").is_some_and(|v| v == "1")
     });
     let started = TRACE_REMAP.then(std::time::Instant::now);
-    // With the switch: what the title sent before runs first (see above).
-    #[cfg(windows)]
-    if remap_sync() {
-        before_sync();
-    }
-    let synced = started.map(|_| std::time::Instant::now());
     let batches = (count > 0).then(|| {
         // SAFETY: the title passes `count` batches.
         unsafe { std::slice::from_raw_parts(batches, count as usize) }
     });
+    // With `VICTORY_REMAP_SYNC=1`, drain before every remap. With `VICTORY_B5_RING_REMAP=1`,
+    // drain only when a batch performs destructive unmaps (`kind == 2`) while >= 4 queued
+    // submissions are waiting behind so vehicle/vegetation draws cannot read unmapped pages.
+    #[cfg(windows)]
+    {
+        let do_sync = if remap_sync() {
+            true
+        } else if crate::descriptor::host::b5_ring_remap() {
+            let has_unmap = batches.into_iter().flatten().any(|b| {
+                if b.ranges.is_null() {
+                    return false;
+                }
+                // SAFETY: each batch holds `count` ranges.
+                let ranges = unsafe { std::slice::from_raw_parts(b.ranges, b.count as usize) };
+                ranges.iter().any(|r| r.kind == 2)
+            });
+            b5_needs_unmap_sync(has_unmap, queued(), true)
+        } else {
+            false
+        };
+        if do_sync {
+            before_sync();
+        }
+    }
+    let synced = started.map(|_| std::time::Instant::now());
     // And what that work's shaders write must land in the pages mapped
     // now, not in those mapped next (flights sent ahead land after their
     // submission returned). No lock of ours is held here.
@@ -2229,5 +2332,19 @@ mod tests {
         let _also = none.clone();
         drop(none);
         title_release(f);
+    }
+
+    #[test]
+    fn b5_unmap_sync_only_triggers_on_destructive_unmaps_with_backlog() {
+        // Default OFF never triggers.
+        assert!(!b5_needs_unmap_sync(true, 16, false));
+        // Fresh mappings (no unmaps) never stall even with high backlog.
+        assert!(!b5_needs_unmap_sync(false, 20, true));
+        // Low backlog (< 4 queued submissions) does not stall.
+        assert!(!b5_needs_unmap_sync(true, 0, true));
+        assert!(!b5_needs_unmap_sync(true, 3, true));
+        // Destructive unmap with >= 4 queued submissions synchronizes safely.
+        assert!(b5_needs_unmap_sync(true, 4, true));
+        assert!(b5_needs_unmap_sync(true, 18, true));
     }
 }

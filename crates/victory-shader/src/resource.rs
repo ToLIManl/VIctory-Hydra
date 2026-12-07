@@ -67,6 +67,37 @@ fn raw_high() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_HIGH").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MOVREL_WATERFALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides `VICTORY_MOVREL_WATERFALL` on the current thread for `#[cfg(test)]`.
+#[cfg(test)]
+pub(crate) fn with_movrel_waterfalls<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_MOVREL_WATERFALL.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_MOVREL_WATERFALL.with(|c| c.replace(Some(on)));
+    let _reset = Reset(prev);
+    f()
+}
+
+/// Whether waterfall loops over an M0 register index (`v_movrel*` reading `M0`
+/// from `v_readfirstlane` in the same block) are proven and run once per lane
+/// (`VICTORY_MOVREL_WATERFALL=1`, default `0`). Keyed via `host_settings()`.
+pub fn movrel_waterfalls() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MOVREL_WATERFALL.with(|c| c.get()) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MOVREL_WATERFALL").is_some_and(|v| v == "1"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// Dwords `first..` of what the scalar load at `load` reads (see
@@ -384,6 +415,44 @@ pub fn track(
             out.waterfall.compares.extend(proof.compares);
             out.waterfall.reads.extend(proof.reads);
             out.waterfall.loads.extend(loads);
+        }
+    }
+    // Waterfall loops over an M0 register index (`VICTORY_MOVREL_WATERFALL=1`):
+    // the compiler loops `v_readfirstlane_b32 sX, vI; v_cmp_eq vcc, sX, vI;
+    // s_and_saveexec; s_mov m0, sX; v_movreld/v_movrels; exec ^= vcc` until
+    // every lane wrote (or read) its own register. Lowered per lane, M0 can be
+    // each lane's own index: proven like a descriptor's loop, one pass serves
+    // every lane instead of up to 32/64 dynamic `select` passes over the whole
+    // register range. Unproven, the loop is lowered as it stands.
+    if movrel_waterfalls() {
+        let mut movrel_at = std::collections::BTreeMap::<usize, (Vec<usize>, Vec<Value>)>::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if !inst.name().starts_with("v_movrel") {
+                    continue;
+                }
+                let Some(m0) = inst.read(Reg::S(crate::ir::M0)) else {
+                    continue;
+                };
+                let Term::Value(x) = t.origin(m0) else {
+                    continue;
+                };
+                if t.first_lane_source(x).is_none() || t.defs[x.0 as usize].is_none_or(|at| at.0 != b) {
+                    continue;
+                }
+                let (accesses, reads) = movrel_at.entry(b).or_default();
+                accesses.push(i);
+                if !reads.contains(&x) {
+                    reads.push(x);
+                }
+            }
+        }
+        for (block, (accesses, mut reads)) in movrel_at {
+            reads.sort_unstable();
+            if let Ok(proof) = t.waterfall(block, &accesses, &reads) {
+                out.waterfall.compares.extend(proof.compares);
+                out.waterfall.reads.extend(proof.reads);
+            }
         }
     }
     out.lane_copied = t.lane_copied.take();
@@ -1997,7 +2066,7 @@ impl<'a> Tracer<'a> {
     /// itself only through a back edge).
     fn reaches(&self, from: usize, to: usize) -> bool {
         let mut seen = vec![false; self.p.blocks.len()];
-        let mut stack = self.p.blocks[from].exit.successors();
+        let mut stack = self.p.blocks[from].exit.successors().to_vec();
         while let Some(x) = stack.pop() {
             if x == to {
                 return true;
@@ -5022,5 +5091,58 @@ pub(crate) mod tests {
             v.validate(&mut shader.dxil.clone())
                 .expect("DXIL validation failed");
         }
+    }
+
+    #[test]
+    fn movrel_waterfall_proves_m0_loop_only_when_enabled() {
+        if std::env::var_os("VICTORY_MOVREL_WATERFALL").is_none() {
+            assert!(!movrel_waterfalls(), "VICTORY_MOVREL_WATERFALL must default to 0");
+        }
+        let words: &[u32] = &[
+            0xBE84_0300, // s_mov_b32 s4, s0
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0A02,
+            0xFA00_0000, // s_load_dwordx4 s[40:43], s[4:5], 0x0
+            0x7E08_028A, // v_mov_b32 v4, 10
+            0x7E0A_0294, // v_mov_b32 v5, 20
+            0x3420_0082, // v_lshlrev_b32 v16, 2, v0
+            0x360E_0081, // v_and_b32 v7, 1, v0
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+            0xBE97_037E, // s_mov_b32 s23, exec_lo
+            0xBE95_037E, // s_mov_b32 s21, exec_lo
+            0x7E28_0507, // loop: v_readfirstlane_b32 s20, v7
+            0x7DA4_0E14, // v_cmpx_eq_u32 exec_lo, s20, v7
+            0xBEFC_0314, // s_mov_b32 m0, s20
+            0x7E18_8704, // v_movrels_b32 v12, v4
+            0xBE95_4715, // s_andn2_wrexec_b32 s21, s21
+            0xBF89_FFFA, // s_cbranch_execnz -> loop (-6 dwords)
+            0xBEFE_0317, // s_mov_b32 exec_lo, s23
+            0xE070_1000,
+            0x800A_0C10, // buffer_store_dword v12, v16, s[40:43], 0 offen
+            S_ENDPGM,
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 24).unwrap();
+        let st = crate::structure::structure(&p).unwrap();
+        let layout = [param(Table, 0, 1)];
+
+        let off = with_movrel_waterfalls(false, || track(&p, &layout, HwStage::Cs, Some(&st))).unwrap();
+        assert_eq!(off.waterfall, Waterfall::default(), "disabled (=0) must leave movrel loop untouched");
+
+        let on = with_movrel_waterfalls(true, || track(&p, &layout, HwStage::Cs, Some(&st))).unwrap();
+        assert_eq!(on.waterfall.compares.len(), 1, "enabled (=1) must prove M0 waterfall compare");
+        assert_eq!(on.waterfall.reads.len(), 1, "enabled (=1) must record M0 first-lane read");
+        assert!(on.waterfall.loads.is_empty());
+
+        // Negative control: `v_movrels_b32` reading M0 from `v_readfirstlane` outside a waterfall
+        // loop must NOT record a false proof and must still succeed cleanly.
+        let mut unlooped = words.to_vec();
+        let br_pos = unlooped.iter().position(|&w| w == 0xBF89_FFFA).unwrap();
+        unlooped[br_pos] = 0xBF80_0000; // s_nop 0
+        let unlooped_code: Vec<u8> = unlooped.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p_nl = crate::ir::build(&unlooped_code, false, 24).unwrap();
+        let st_nl = crate::structure::structure(&p_nl).unwrap();
+        let nl = with_movrel_waterfalls(true, || track(&p_nl, &layout, HwStage::Cs, Some(&st_nl))).unwrap();
+        assert_eq!(nl.waterfall, Waterfall::default());
     }
 }

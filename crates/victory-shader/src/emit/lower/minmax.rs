@@ -35,6 +35,9 @@ impl Lower<'_> {
         if cost::on(Rewrite::MinMaxNonzero) && (nonzero(&self.s.m, a) || nonzero(&self.s.m, b)) {
             return r;
         }
+        if super::super::w3_finite_max_min() && !self.exact64_or_rt {
+            return r;
+        }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
         let either = self.s.m.bin(c, Bin::Or, ia, ib);
         let magnitude = self.s.m.i32(0x7FFF_FFFF);
@@ -53,8 +56,9 @@ impl Lower<'_> {
     /// is the smallest number among them).
     pub(super) fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
+        let w3_med3 = super::super::w3_med3_fract() && !self.exact64_or_rt;
         // Between two constants in order: the lower one for a NaN either way.
-        if host_rdna() & super::super::rdna::MED3 != 0 {
+        if host_rdna() & super::super::rdna::MED3 != 0 || w3_med3 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -81,6 +85,25 @@ impl Lower<'_> {
         let hi = self.binary(35, a, b);
         let t = self.binary(36, hi, third);
         let median = self.binary(35, lo, t);
+        if w3_med3 {
+            let no_nan = |m: &Module, x: V| {
+                m.float_k(x).is_some_and(|k| !k.is_nan()) || m.bounded(x, 12).is_some()
+            };
+            let checks: Vec<V> = [a, b, third]
+                .into_iter()
+                .filter(|&x| !no_nan(&self.s.m, x))
+                .collect();
+            if checks.is_empty() {
+                return median;
+            }
+            let least = self.binary(36, lo, third);
+            let mut nan = self.is_nan_f32(checks[0]);
+            for &x in &checks[1..] {
+                let nx = self.is_nan_f32(x);
+                nan = self.s.m.bin(c, Bin::Or, nan, nx);
+            }
+            return self.s.m.select(c, nan, least, median);
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);

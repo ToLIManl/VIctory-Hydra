@@ -1307,6 +1307,29 @@ fn bounced_read(
 // destinations and retry a failed `ReadFile` forever. So the destination
 // is opened first, and not guarded again before the call is done.
 
+fn resolve_handle_path(file: *mut c_void) -> Option<String> {
+    if file.is_null() || file as isize == -1 {
+        return None;
+    }
+    let get_final_path = host!(
+        "kernel32.dll",
+        "GetFinalPathNameByHandleW": extern "system" fn(*mut c_void, *mut u16, u32, u32) -> u32
+    );
+    let mut stack_buf = [0u16; 512];
+    let len = get_final_path(file, stack_buf.as_mut_ptr(), stack_buf.len() as u32, 0) as usize;
+    if len > 0 && len < stack_buf.len() {
+        return Some(String::from_utf16_lossy(&stack_buf[..len]));
+    }
+    if len >= stack_buf.len() && len <= 4096 {
+        let mut heap_buf = vec![0u16; len + 1];
+        let len2 = get_final_path(file, heap_buf.as_mut_ptr(), heap_buf.len() as u32, 0) as usize;
+        if len2 > 0 && len2 < heap_buf.len() {
+            return Some(String::from_utf16_lossy(&heap_buf[..len2]));
+        }
+    }
+    None
+}
+
 pub extern "system" fn ReadFile(
     file: *mut c_void,
     buffer: *mut u8,
@@ -1346,6 +1369,23 @@ pub extern "system" fn ReadFile(
         }
     }
     drop(writing);
+    if ns >= 1_000_000 {
+        let us = ns / 1_000;
+        if victory_core::larp_bus::spike_attr::would_record_file_read(us) {
+            let bytes = if done != 0 && !read.is_null() {
+                // SAFETY: `ReadFile` succeeded and wrote the caller's out-count.
+                u64::from(unsafe { read.read_unaligned() })
+            } else {
+                u64::from(len)
+            };
+            let resolved = resolve_handle_path(file);
+            let path = resolved
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ReadFile");
+            victory_core::larp_bus::spike_attr::record_sync_file_read(path, bytes, us);
+        }
+    }
     // SAFETY: as above.
     unsafe { windows_sys::Win32::Foundation::SetLastError(error) };
     done

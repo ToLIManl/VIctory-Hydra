@@ -8,6 +8,7 @@
 //! code does read, and adds to the array pointer) is set to 0.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
@@ -17,6 +18,20 @@ use windows_sys::Win32::System::Memory::{
     VirtualAlloc, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+/// OS-assigned static TLS slot index for the loaded title executable, saved
+/// before [`redirect`] zeroes the image's `_tls_index` global (`u32::MAX`: none yet).
+static TITLE_TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// The slot of the thread's TLS array that holds the title's static TLS
+/// block (`gs:[0x58]` then `[index]`): what the title's `[gs:58h][0]`
+/// reads once its loads are redirected. `None` before the image is mapped,
+/// or if it has no static TLS.
+#[inline]
+pub fn title_tls_index() -> Option<u32> {
+    let index = TITLE_TLS_INDEX.load(Ordering::Acquire);
+    (index != u32::MAX).then_some(index)
+}
 
 /// A section flag: the section holds code.
 pub(crate) const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -39,6 +54,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_TLS_INDEX.store(index, Ordering::Release);
     if index == 0 {
         return Ok(0);
     }
@@ -136,21 +152,33 @@ fn thunks(block: *mut u8, index: u32) -> Result<usize> {
             std::io::Error::last_os_error()
         );
     }
+    // The block now contains executable code; flush it before the first call.
+    // SAFETY: our allocation of one page.
+    unsafe {
+        FlushInstructionCache(GetCurrentProcess(), block as _, 4096);
+    }
     Ok(block as usize)
 }
 
 /// One writable page within `rel32` reach of `[base, base + size)`. Leaked:
-/// title code calls into it for the life of the process.
+/// title code calls into it for the life of the process (these thunks, and
+/// the blocks of `crate::detour`).
 pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
+    near_block(base, size, 4096)
+}
+
+/// `len` writable, zeroed bytes within `rel32` reach of `[base, base +
+/// size)`, leaked like [`near`]'s page.
+pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8> {
     const GRANULE: usize = 0x1_0000;
     // The search spans 1 GiB each side, so every call site stays in reach.
     if size >= 1 << 30 {
-        bail!("image too large for TLS thunks within rel32 reach");
+        bail!("image too large for a page of ours within rel32 reach");
     }
     let above = (base + size).next_multiple_of(GRANULE);
     for k in 0..(1usize << 14) {
         for hint in [
-            base.checked_sub((k + 1) * GRANULE),
+            base.checked_sub(len.next_multiple_of(GRANULE) + k * GRANULE),
             Some(above + k * GRANULE),
         ] {
             let Some(hint) = hint else { continue };
@@ -158,7 +186,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             let p = unsafe {
                 VirtualAlloc(
                     hint as *const c_void,
-                    4096,
+                    len,
                     MEM_COMMIT | MEM_RESERVE,
                     PAGE_READWRITE,
                 )
@@ -168,7 +196,7 @@ pub(crate) fn near(base: usize, size: usize) -> Result<*mut u8> {
             }
         }
     }
-    bail!("no free page near the image for TLS thunks")
+    bail!("no free page near the image")
 }
 
 #[cfg(test)]

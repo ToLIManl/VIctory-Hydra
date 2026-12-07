@@ -233,6 +233,19 @@ impl Drop for Permit {
     }
 }
 
+/// Whether `name` belongs to a host pipeline compiler worker thread
+/// (`pipeline::make` or S12 `pipeline::ls_make`).
+pub(crate) fn is_pipeline_worker_name(name: Option<&str>) -> bool {
+    name.is_some_and(|n| {
+        n.starts_with("victory-pipelines-") || n.starts_with("victory-ls-pipelines-")
+    })
+}
+
+/// Whether the calling thread is a host pipeline compiler worker thread.
+pub(crate) fn is_pipeline_worker_thread() -> bool {
+    is_pipeline_worker_name(std::thread::current().name())
+}
+
 /// Asks to start a driver compile of the program `name` (its hash). `None`:
 /// not now, for the PC's memory (the maker is told through `crate::memguard`
 /// and makes the pipeline again later). `Some`: go ahead, and hold the
@@ -241,7 +254,7 @@ pub(crate) fn begin(name: &str) -> Option<Permit> {
     let g = gate();
     let floors = crate::memguard::floors();
     let gated = on();
-    let worker = std::thread::current().name().is_some_and(|n| n.starts_with("victory-pipelines-"));
+    let worker = is_pipeline_worker_thread();
     let patience = if worker { WAIT_WORKER } else { WAIT_OTHER };
     let began = Instant::now();
     let mut waited = false;
@@ -539,5 +552,16 @@ mod tests {
         assert_eq!(permit.is_none(), crate::memguard::take_deferred());
         drop(permit);
         assert!(!crate::memguard::take_deferred());
+    }
+
+    #[test]
+    fn pipeline_worker_thread_names_match_legacy_and_s12_workers() {
+        assert!(is_pipeline_worker_name(Some("victory-pipelines-0")));
+        assert!(is_pipeline_worker_name(Some("victory-pipelines-11")));
+        assert!(is_pipeline_worker_name(Some("victory-ls-pipelines-0")));
+        assert!(is_pipeline_worker_name(Some("victory-ls-pipelines-15")));
+        assert!(!is_pipeline_worker_name(Some("title-main")));
+        assert!(!is_pipeline_worker_name(Some("victory-compile-memory")));
+        assert!(!is_pipeline_worker_name(None));
     }
 }

@@ -19,6 +19,15 @@ use crate::object::This;
 /// it there and must leave it there. The list holds the texture until it is
 /// reset. `None` for a buffer.
 pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Option<(ID3D12Resource, u32)> {
+    let state = if list.is_compute() {
+        let mapped = crate::host::two_queues::compute_state(state);
+        if state != 0 && mapped == 0 {
+            return None;
+        }
+        mapped
+    } else {
+        state
+    };
     let texture = crate::resource::host_resource(resource)?.clone();
     crate::list::ensure_state(list, resource, state);
     let state = crate::host::legal_state(&texture, state);

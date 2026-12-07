@@ -241,7 +241,7 @@ impl Worker {
         }
     }
 
-    fn work(self) {
+    fn work(mut self) {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
@@ -261,14 +261,51 @@ impl Worker {
             value += 1;
             if let Err(e) = self.copy(&jobs, value) {
                 tracing::warn!(error = %e, "uploads ahead did not run");
+                if super::wd1_tex_fixes() || super::hoist::v2() {
+                    abort_failed(jobs);
+                    continue;
+                }
             }
             finish(jobs);
         }
     }
 
-    fn copy(&self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
+    fn record_batch(&self, jobs: &[Arc<Job>]) -> windows::core::Result<ID3D12CommandList> {
+        // SAFETY: this worker owns the allocator and list, and its previous batch has completed.
+        unsafe {
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            for job in jobs {
+                job.record(&self.list);
+            }
+            self.list.Close()?;
+            self.list.cast()
+        }
+    }
+
+    fn copy(&mut self, jobs: &[Arc<Job>], value: u64) -> windows::core::Result<()> {
         for job in jobs {
             job.staging.refresh();
+        }
+        if super::wd1_tex_fixes() || super::hoist::v2() {
+            let list = self.record_batch(jobs).or_else(|error| {
+                // Nothing was submitted. A list that failed Close cannot be reset.
+                let host = crate::host::host().ok_or_else(|| error.clone())?;
+                // SAFETY: querying the existing device before retrying on it.
+                unsafe { host.device.GetDeviceRemovedReason()? };
+                tracing::warn!(%error, "retrying background texture upload with a new copy list");
+                *self = Self::new(&host.device, self.queue.clone())?;
+                self.record_batch(jobs)
+            })?;
+            // SAFETY: the jobs hold the copy resources until this worker confirms its fence.
+            unsafe {
+                crate::host::before_send(&self.queue);
+                self.queue.ExecuteCommandLists(&[Some(list)]);
+                self.queue.Signal(&self.fence, value)?;
+                self.fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default())?;
+                verify_copy_fence(value, self.fence.GetCompletedValue())?;
+            }
+            return Ok(());
         }
         // SAFETY: this worker's allocator and list, whose last submission has
         // run; the jobs hold what the list names until after the wait.
@@ -287,6 +324,19 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+fn verify_copy_fence(expected: u64, completed: u64) -> windows::core::Result<()> {
+    if completed == u64::MAX {
+        return Err(windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED.into());
+    }
+    if completed < expected {
+        return Err(windows::core::Error::new(
+            windows::Win32::Foundation::E_FAIL,
+            format!("copy fence reached {completed}, expected {expected}"),
+        ));
+    }
+    Ok(())
 }
 
 impl Job {
@@ -315,12 +365,64 @@ impl Job {
     }
 }
 
+/// Releases in-flight accounting when a copy batch failed under `VICTORY_WD1_TEX_FIXES=1`,
+/// leaving staging dirty and resetting `ahead` to `NONE` so a draw list can upload cleanly.
+fn abort_failed(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        let _ = job.copy.ahead.compare_exchange(PENDING, NONE, Relaxed, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        let _ = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+    let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+    way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+    IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+    LANDED.notify_all();
+}
+
+/// Marks a one-shot ahead upload clean only if a draw list did not claim it
+/// (`once == false`) after `listed()` timed out. Caller holds `staging.last`.
+fn apply_once_safe_finish<H>(
+    once: &std::sync::atomic::AtomicBool,
+    uploaded: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+    holds: &Mutex<Option<(u32, H)>>,
+    first: u32,
+    last_hash: Option<H>,
+) -> bool {
+    if !once.load(Relaxed) {
+        return false;
+    }
+    uploaded.store(true, Relaxed);
+    dirty.store(false, Relaxed);
+    *holds.lock().unwrap_or_else(|e| e.into_inner()) = last_hash.map(|hash| (first, hash));
+    true
+}
+
 /// The jobs' copies have run.
 fn finish(jobs: Vec<Arc<Job>>) {
+    let once_safe = super::wd1_tex_fixes() || super::hoist::v2();
     for job in &jobs {
-        job.staging.uploaded.store(true, Relaxed);
-        job.staging.dirty.store(false, Relaxed);
-        job.staging.note_held();
+        if once_safe {
+            let staging = &job.staging;
+            {
+                let last = staging.last.lock().unwrap_or_else(|e| e.into_inner());
+                // After `listed()` times out, a draw list can claim and refresh
+                // this staging buffer after setting `once = false` under `last`.
+                // Only an unclaimed one-shot upload may be marked clean here.
+                apply_once_safe_finish(
+                    &staging.once,
+                    &staging.uploaded,
+                    &staging.dirty,
+                    &staging.holds,
+                    staging.first,
+                    last.hash,
+                );
+            }
+        } else {
+            job.staging.uploaded.store(true, Relaxed);
+            job.staging.dirty.store(false, Relaxed);
+            job.staging.note_held();
+        }
         job.copy.ahead.store(DONE, Relaxed);
         BYTES.fetch_sub(job.staging.read as u64, Relaxed);
     }
@@ -476,5 +578,40 @@ mod tests {
         assert!(drain() >= 1);
         assert!(ran.load(std::sync::atomic::Ordering::Acquire), "job.then callback must run before drain() returns");
         assert_eq!(drain(), 0);
+    }
+
+    #[test]
+    fn wd1_verify_copy_fence_rejects_incomplete_and_removed_values() {
+        assert!(verify_copy_fence(5, 5).is_ok());
+        assert!(verify_copy_fence(5, 8).is_ok());
+        assert!(verify_copy_fence(5, 4).is_err());
+        let removed = verify_copy_fence(5, u64::MAX).unwrap_err();
+        assert_eq!(removed.code(), windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED);
+    }
+
+    #[test]
+    fn once_safe_finish_preserves_dirty_staging_when_claimed_after_timeout() {
+        use std::sync::atomic::AtomicBool;
+
+        // Unclaimed one-shot upload (`once == true`): marked uploaded + clean + held hash.
+        let once = AtomicBool::new(true);
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        let holds: Mutex<Option<(u32, u64)>> = Mutex::new(None);
+        assert!(apply_once_safe_finish(&once, &uploaded, &dirty, &holds, 0, Some(0xdead_beef_u64)));
+        assert!(uploaded.load(Relaxed));
+        assert!(!dirty.load(Relaxed));
+        assert_eq!(*holds.lock().unwrap(), Some((0, 0xdead_beef_u64)));
+
+        // Claimed by a draw list after `listed()` timeout (`once == false`):
+        // late background completion must NOT clear `dirty` or overwrite `holds`.
+        let once = AtomicBool::new(false);
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(true);
+        let holds = Mutex::new(Some((0, 0x1111_2222_u64)));
+        assert!(!apply_once_safe_finish(&once, &uploaded, &dirty, &holds, 0, Some(0xdead_beef_u64)));
+        assert!(!uploaded.load(Relaxed));
+        assert!(dirty.load(Relaxed));
+        assert_eq!(*holds.lock().unwrap(), Some((0, 0x1111_2222_u64)));
     }
 }

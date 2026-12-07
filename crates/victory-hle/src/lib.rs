@@ -68,6 +68,47 @@ pub use victory_gpu::replay;
 pub use victory_gpu::pipeline::known as known_pipelines;
 #[cfg(windows)]
 pub use victory_gpu::heap_hooks;
+#[cfg(windows)]
+pub use victory_gpu::copyback;
+#[cfg(windows)]
+pub use victory_gpu::slotfree;
+#[cfg(windows)]
+pub use victory_gpu::heapfeed;
+#[cfg(windows)]
+pub use victory_gpu::{ls_texevents, mips, pager, pieces, rootsize, streamed, title_wc_heap, wcdemand, wcheap};
+/// The known build's graphics heap, for `VICTORY_HEAP_TWIN=1` / `VICTORY_FED_HEAP=1`.
+#[cfg(windows)]
+pub use victory_gpu::heap_twin_layout;
+/// Whether `VICTORY_FED_HEAP` is active (`1|on|verify|watch`).
+#[cfg(windows)]
+pub use victory_gpu::fed_heap_enabled;
+/// Whether S9 Enhanced Barriers (`VICTORY_LS_ENHANCED_BARRIERS=1`) were requested.
+#[cfg(windows)]
+pub use victory_gpu::enhanced_barriers_requested;
+/// S11-B (`VICTORY_LS_SHADER_REPLACE=1`, default OFF) startup banner hook.
+pub use victory_gpu::shader_replace::init_at_startup as init_shader_replace;
+/// The `VICTORY_CBV_ALIGN` level to apply before title code runs.
+#[cfg(windows)]
+pub use victory_gpu::cbv_align_level;
+#[cfg(windows)]
+pub use victory_gpu::{
+    adapter_supports_dxr11, apply_hw_rt_startup_map, camera_speed_mps, parse_settings_file_bytes,
+    stream_prefetch_enabled, stream_prefetch_headroom, update_stream_pool_stats,
+    use_engine_split_hook, use_present_hook, use_rage_watches_hook, wants_hw_rt_candidate,
+    write_diag_line,
+};
+#[cfg(windows)]
+pub use victory_gpu::screenshot::request as request_screenshot;
+#[cfg(windows)]
+pub use victory_gpu::set_panel_mode;
+#[cfg(windows)]
+pub use victory_gpu::{WorldReadiness, world_readiness};
+#[cfg(windows)]
+pub use modules::dstorage::{
+    pending_requests as dstorage_pending_requests, take_trace_window_summary,
+};
+#[cfg(windows)]
+pub use modules::gameinput::set_bench_pad;
 
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
@@ -80,6 +121,10 @@ pub struct HleResolver {
 
 impl HleResolver {
     pub fn new(host: HostPolicy) -> Self {
+        #[cfg(windows)]
+        if victory_gpu::trace_log::enabled() {
+            modules::dstorage::ensure_trace_hooks_registered();
+        }
         HleResolver { host }
     }
 

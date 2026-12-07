@@ -542,6 +542,7 @@ fn precompile_visits_each_source_once_and_singletons_stay_on_the_caller() {
 
 /// `precompile`'s progress: the file being worked on out of all of them, and the bytes of
 /// the files before it out of all their bytes.
+#[cfg(test)]
 fn progress_line(shaders: usize, at: (usize, usize, u64, u64), secs: f64) -> String {
     let (file, files, bytes_before, total_bytes) = at;
     format!(

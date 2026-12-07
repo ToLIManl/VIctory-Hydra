@@ -81,6 +81,7 @@ fn translate_tile(shared_light: bool) -> Result<HostShader, ShaderError> {
     // Exercise the existing widening policy for the 64-thread submerged kernel.
     // Only the selection digest is shared. The instructions and IO above are synthetic.
     let c = Container {
+        raw: &[],
         version: (1, 0),
         parts: vec![],
         digest: [

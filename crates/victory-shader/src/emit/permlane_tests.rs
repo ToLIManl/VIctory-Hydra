@@ -106,6 +106,11 @@ fn lowered(native: &NativeProgram, host_wave: u32) -> Result<HostShader, ShaderE
         root_srvs: result.root_srvs,
         root_uavs: result.root_uavs,
         root_indexed_views: res.root_indexed_views,
+        code_table: Vec::new(),
+        ray_queries: Default::default(),
+        half_views: Vec::new(),
+        half_accesses: 0,
+        slot_views: Vec::new(),
     };
     match validator::Validator::load(validator::Validator::default_path().as_deref()) {
         Ok(mut v) => {

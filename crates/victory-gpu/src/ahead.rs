@@ -415,6 +415,7 @@ pub(crate) fn alloc_pooled_shared(host: &crate::host::Host, size: u64) -> Option
                 return None;
             };
             let heap = heap?;
+            crate::made::at("heap of placed buffers", SHARED_BLOCK);
             POOL_STATS[STAT_SHARED_HEAPS].fetch_add(1, Ordering::Relaxed);
             let (block_id, first_slot) = {
                 let mut pool = SHARED_POOL.lock().unwrap_or_else(|e| e.into_inner());

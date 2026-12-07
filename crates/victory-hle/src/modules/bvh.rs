@@ -35,11 +35,18 @@ static SKIPPED: [AtomicU64; 3] = [
     AtomicU64::new(0),
 ];
 
-fn parse_enabled(stub_val: Option<&OsStr>, builder_val: Option<&OsStr>) -> bool {
+fn parse_enabled(
+    stub_val: Option<&OsStr>,
+    builder_val: Option<&OsStr>,
+    hw_rt_val: Option<&OsStr>,
+) -> bool {
     let builder_on = builder_val
         .and_then(OsStr::to_str)
         .is_some_and(|v| v.trim() == "1");
-    if builder_on {
+    let hw_rt_on = hw_rt_val
+        .and_then(OsStr::to_str)
+        .is_some_and(|v| v.trim() == "1");
+    if builder_on || hw_rt_on {
         return false;
     }
     stub_val
@@ -47,13 +54,14 @@ fn parse_enabled(stub_val: Option<&OsStr>, builder_val: Option<&OsStr>) -> bool 
         .is_some_and(|v| v.trim() == "1")
 }
 
-/// Whether `VICTORY_BVH_STUB=1` is active (always false if `VICTORY_BVH_BUILDER=1`).
+/// Whether `VICTORY_BVH_STUB=1` is active (always false if `VICTORY_BVH_BUILDER=1` or `VICTORY_HW_RT=1`).
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_enabled(
             std::env::var_os("VICTORY_BVH_STUB").as_deref(),
             std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+            std::env::var_os("VICTORY_HW_RT").as_deref(),
         );
         if on {
             tracing::info!(
@@ -180,12 +188,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builder_flag_overrides_stub() {
-        assert!(!parse_enabled(None, None));
-        assert!(!parse_enabled(Some(OsStr::new("0")), None));
-        assert!(parse_enabled(Some(OsStr::new("1")), None));
-        assert!(parse_enabled(Some(OsStr::new("1")), Some(OsStr::new("0"))));
-        assert!(!parse_enabled(Some(OsStr::new("1")), Some(OsStr::new("1"))));
+    fn builder_and_hw_rt_flags_override_stub() {
+        assert!(!parse_enabled(None, None, None));
+        assert!(!parse_enabled(Some(OsStr::new("0")), None, None));
+        assert!(parse_enabled(Some(OsStr::new("1")), None, None));
+        assert!(parse_enabled(Some(OsStr::new("1")), Some(OsStr::new("0")), Some(OsStr::new("0"))));
+        assert!(!parse_enabled(Some(OsStr::new("1")), Some(OsStr::new("1")), None));
+        assert!(!parse_enabled(Some(OsStr::new("1")), None, Some(OsStr::new("1"))));
     }
 
     #[test]

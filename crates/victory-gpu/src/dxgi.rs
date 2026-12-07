@@ -325,6 +325,315 @@ static OUTPUT_FUNCTIONS: Table<32> = {
 };
 const _: () = assert!(object::slots(&OUTPUT_FUNCTIONS) >= object::console_slots::OUTPUT);
 
+// ============================================================================
+// Host DXGI Adapter Selection & AMD / NVIDIA Vendor Guardrails
+// ============================================================================
+
+/// PCI-SIG vendor ID for AMD (`0x1002`).
+pub const VENDOR_AMD: u32 = AMD;
+/// PCI-SIG vendor ID for NVIDIA (`0x10DE`).
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+/// PCI-SIG vendor ID for Intel (`0x8086`).
+pub const VENDOR_INTEL: u32 = 0x8086;
+/// PCI-SIG vendor ID for Microsoft software adapters / WARP (`0x1414`).
+pub const VENDOR_MICROSOFT: u32 = 0x1414;
+
+/// Dedicated VRAM floor (`2 GiB`) used when distinguishing standalone cards from baseline iGPUs.
+const HOST_CARD_MEMORY_MIN: u64 = 2 << 30;
+
+/// Host DXGI hardware adapter candidate inspected during device / upscaler / heap-twin setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostAdapterCandidate<A> {
+    pub adapter: A,
+    pub name: String,
+    pub vendor_id: u32,
+    pub dedicated_vram: u64,
+    pub has_output: bool,
+}
+
+/// Parses `VICTORY_AMD_SAFE` (`1`, `true`, `on` -> `true`; unset / `0` / anything else -> `false`).
+pub fn parse_amd_safe(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some("1")
+            | Some("true")
+            | Some("TRUE")
+            | Some("True")
+            | Some("on")
+            | Some("ON")
+            | Some("On")
+    )
+}
+
+/// Whether `VICTORY_AMD_SAFE=1` was requested in the environment (off by default).
+///
+/// Note: callers MUST combine this with [`amd_safe_active_for_vendor`] so `VICTORY_AMD_SAFE=1`
+/// has zero effect when running on an NVIDIA GPU (`VendorId == 0x10DE`).
+pub fn amd_safe_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_amd_safe(std::env::var("VICTORY_AMD_SAFE").ok().as_deref()))
+}
+
+/// True iff `vendor_id` is NVIDIA (`0x10DE`).
+#[inline]
+pub const fn is_nvidia_vendor(vendor_id: Option<u32>) -> bool {
+    matches!(vendor_id, Some(VENDOR_NVIDIA))
+}
+
+/// True iff `vendor_id` is AMD (`0x1002`).
+#[inline]
+pub const fn is_amd_vendor(vendor_id: Option<u32>) -> bool {
+    matches!(vendor_id, Some(VENDOR_AMD))
+}
+
+/// Whether `VICTORY_AMD_SAFE=1` guardrails apply to `vendor_id`.
+///
+/// Always `false` on NVIDIA (`0x10DE`), guaranteeing 100% unchanged NVIDIA behavior even if
+/// `VICTORY_AMD_SAFE=1` is present in the environment.
+#[inline]
+pub const fn amd_safe_active_for_vendor(vendor_id: Option<u32>, amd_safe: bool) -> bool {
+    amd_safe && !is_nvidia_vendor(vendor_id)
+}
+
+/// Returns `Some(reason)` when `nvapi64.dll` MUST NOT be loaded or queried for `vendor_id`.
+///
+/// Always returns `None` on NVIDIA (`0x10DE`) and when `vendor_id` is `None` (so a mock/headless
+/// LUID lookup glitch can never falsely block NVAPI on NVIDIA). On confirmed non-NVIDIA adapters
+/// (`0x1002` AMD, `0x8086` Intel, `0x1414` WARP), skips `nvapi64.dll` unconditionally.
+#[inline]
+pub const fn should_skip_nvapi_for_vendor(
+    vendor_id: Option<u32>,
+    _amd_safe: bool,
+) -> Option<&'static str> {
+    match vendor_id {
+        Some(VENDOR_NVIDIA) | None => None,
+        Some(VENDOR_AMD) => Some("AMD adapter (VendorId=0x1002); skipping nvapi64.dll"),
+        Some(_) => Some("non-NVIDIA adapter (VendorId!=0x10DE); skipping nvapi64.dll"),
+    }
+}
+
+/// Returns `Some(reason)` when NVIDIA Streamline / DLSS / NGX initialization MUST be bypassed.
+///
+/// Always returns `None` on NVIDIA (`0x10DE`), preserving 100% unchanged NVIDIA behavior.
+#[inline]
+pub const fn should_bypass_dlss_for_vendor(
+    vendor_id: Option<u32>,
+    amd_safe: bool,
+) -> Option<&'static str> {
+    match vendor_id {
+        Some(VENDOR_NVIDIA) => None,
+        Some(VENDOR_AMD) => {
+            Some("AMD adapter (VendorId=0x1002); bypassing NVIDIA Streamline/DLSS")
+        }
+        Some(_) => {
+            Some("non-NVIDIA adapter (VendorId!=0x10DE); bypassing NVIDIA Streamline/DLSS")
+        }
+        None if amd_safe => {
+            Some("VICTORY_AMD_SAFE=1 on unverified adapter; bypassing NVIDIA Streamline/DLSS")
+        }
+        None => None,
+    }
+}
+
+fn uppercase_alnum_tokens(name: &str) -> Vec<String> {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    cleaned.split_whitespace().map(str::to_owned).collect()
+}
+
+/// Distinguishes discrete GPUs (NVIDIA GeForce/RTX/GTX/Quadro, AMD Radeon RX / Radeon PRO /
+/// Radeon VII / Instinct, Intel Arc A/B-series) from integrated graphics — crucially including
+/// AMD Ryzen 6000/7000/8000/9000 APUs (`"AMD Radeon(TM) Graphics"`, `"AMD Radeon 780M"`,
+/// `"AMD Radeon 890M"`) configured with a `>= 2 GiB` UMA frame buffer in BIOS.
+pub fn is_likely_discrete_adapter(vendor_id: u32, name: &str, dedicated_vram: u64) -> bool {
+    if vendor_id == VENDOR_MICROSOFT || dedicated_vram < HOST_CARD_MEMORY_MIN {
+        return false;
+    }
+    match vendor_id {
+        VENDOR_NVIDIA => true,
+        VENDOR_AMD => {
+            let tokens = uppercase_alnum_tokens(name);
+            let has = |w: &str| tokens.iter().any(|t| t == w);
+            if has("RX") || has("PRO") || has("VII") || has("INSTINCT") || has("FIREPRO") || has("FRONTIER") {
+                return true;
+            }
+            // Discrete Vega 56 / Vega 64 vs integrated Ryzen Vega 3/6/7/8/10/11.
+            if let Some(pos) = tokens.iter().position(|t| t == "VEGA")
+                && let Some(num) = tokens.get(pos + 1).and_then(|t| t.parse::<u32>().ok())
+            {
+                return num >= 56;
+            }
+            false
+        }
+        VENDOR_INTEL => {
+            let tokens = uppercase_alnum_tokens(name);
+            let has = |w: &str| tokens.iter().any(|t| t == w);
+            if has("UHD") || has("IRIS") || (has("HD") && has("GRAPHICS")) {
+                return false;
+            }
+            has("ARC")
+        }
+        _ => true,
+    }
+}
+
+fn select_best_from_pool<A>(
+    pool: Vec<HostAdapterCandidate<A>>,
+) -> Option<HostAdapterCandidate<A>> {
+    let any_discrete = pool
+        .iter()
+        .any(|c| is_likely_discrete_adapter(c.vendor_id, &c.name, c.dedicated_vram));
+    let mut shown: Option<HostAdapterCandidate<A>> = None;
+    let mut best: Option<HostAdapterCandidate<A>> = None;
+    for cand in pool {
+        if any_discrete && !is_likely_discrete_adapter(cand.vendor_id, &cand.name, cand.dedicated_vram) {
+            continue;
+        }
+        if cand.has_output && cand.dedicated_vram >= HOST_CARD_MEMORY_MIN && shown.is_none() {
+            shown = Some(cand);
+        } else if best
+            .as_ref()
+            .is_none_or(|b| cand.dedicated_vram > b.dedicated_vram)
+        {
+            best = Some(cand);
+        }
+    }
+    shown.or(best)
+}
+
+/// Selects the host hardware adapter from `all`, honoring `VICTORY_ADAPTER` (`named`) while
+/// ensuring discrete AMD Radeon (`0x1002` RX/PRO) and discrete NVIDIA (`0x10DE`) cards always
+/// beat Ryzen / Intel integrated GPUs (even when BIOS UMA allocates `>= 2 GiB` to the Ryzen iGPU
+/// or when `VICTORY_ADAPTER=radeon` matches both `"AMD Radeon(TM) Graphics"` and `"Radeon RX"`).
+pub fn pick_host_adapter<A>(
+    all: Vec<HostAdapterCandidate<A>>,
+    named: Option<&str>,
+) -> Option<HostAdapterCandidate<A>> {
+    let pat = named
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_lowercase);
+    if let Some(pat) = pat
+        && all
+            .iter()
+            .any(|c| c.name.to_lowercase().contains(pat.as_str()))
+    {
+        let matched: Vec<HostAdapterCandidate<A>> = all
+            .into_iter()
+            .filter(|c| c.name.to_lowercase().contains(pat.as_str()))
+            .collect();
+        let has_discrete = matched
+            .iter()
+            .any(|c| is_likely_discrete_adapter(c.vendor_id, &c.name, c.dedicated_vram));
+        let has_non_discrete = matched
+            .iter()
+            .any(|c| !is_likely_discrete_adapter(c.vendor_id, &c.name, c.dedicated_vram));
+        let filtered: Vec<HostAdapterCandidate<A>> = if has_discrete && has_non_discrete {
+            matched
+                .into_iter()
+                .filter(|c| is_likely_discrete_adapter(c.vendor_id, &c.name, c.dedicated_vram))
+                .collect()
+        } else {
+            matched
+        };
+        if filtered.iter().all(|c| {
+            c.vendor_id == VENDOR_NVIDIA
+                && is_likely_discrete_adapter(c.vendor_id, &c.name, c.dedicated_vram)
+        }) {
+            return filtered.into_iter().next();
+        }
+        return select_best_from_pool(filtered);
+    }
+    select_best_from_pool(all)
+}
+
+/// Enumerates non-software host DXGI adapters and selects the preferred gaming GPU.
+#[cfg(windows)]
+pub(crate) fn preferred_host_adapter()
+-> Option<HostAdapterCandidate<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>> {
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIFactory1,
+    };
+    // SAFETY: plain DXGI enumeration and descriptor queries on system factory.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut all = Vec::new();
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else {
+                break;
+            };
+            let Ok(desc) = adapter.GetDesc1() else {
+                continue;
+            };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0
+                || (desc.VendorId == VENDOR_MICROSOFT && desc.DeviceId == 0x8c)
+            {
+                continue;
+            }
+            let len = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let has_output = adapter.EnumOutputs(0).is_ok();
+            all.push(HostAdapterCandidate {
+                adapter,
+                name: String::from_utf16_lossy(&desc.Description[..len]),
+                vendor_id: desc.VendorId,
+                dedicated_vram: desc.DedicatedVideoMemory as u64,
+                has_output,
+            });
+        }
+        pick_host_adapter(all, std::env::var("VICTORY_ADAPTER").ok().as_deref())
+    }
+}
+
+/// Queries and caches the PCI `VendorId` (`0x10DE` NVIDIA, `0x1002` AMD, `0x8086` Intel, etc.)
+/// of `device` keyed by its adapter LUID (`(LowPart, HighPart)`), reducing repeated startup
+/// `nvapi_vram` / `heap_twin` / `streamline` vendor checks to a single `CreateDXGIFactory2` call.
+#[cfg(windows)]
+pub(crate) fn device_vendor_id(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> Option<u32> {
+    use std::sync::Mutex;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
+    static CACHE: Mutex<Vec<((u32, i32), Option<u32>)>> = Mutex::new(Vec::new());
+    // SAFETY: `GetAdapterLuid` is a plain value query on a live `ID3D12Device`.
+    let luid = unsafe { device.GetAdapterLuid() };
+    let key = (luid.LowPart, luid.HighPart);
+    if let Some(&(_, cached)) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|&&(k, _)| k == key)
+    {
+        return cached;
+    }
+    // SAFETY: plain LUID lookup and `GetDesc1` on the DXGI adapter backing `device`.
+    let vendor = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|a| a.GetDesc1())
+            .ok()
+            .map(|d| d.VendorId)
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if !cache.iter().any(|&(k, _)| k == key) {
+        cache.push((key, vendor));
+    }
+    vendor
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +703,161 @@ mod tests {
             assert_eq!(enumerate(object, 1, &mut out), NOT_FOUND, "{method}");
             assert!(out.is_null(), "{method} left a stale output pointer");
         }
+    }
+
+    fn cand(
+        name: &str,
+        vendor_id: u32,
+        vram_bytes: u64,
+        has_output: bool,
+    ) -> HostAdapterCandidate<()> {
+        HostAdapterCandidate {
+            adapter: (),
+            name: name.to_owned(),
+            vendor_id,
+            dedicated_vram: vram_bytes,
+            has_output,
+        }
+    }
+
+    #[test]
+    fn discrete_radeon_beats_ryzen_igpu_even_with_large_bios_uma() {
+        // Laptop / AM5 desktop where Ryzen iGPU has a 4 GiB BIOS UMA carveout and drives eDP/HDMI,
+        // while discrete Radeon RX 7800 XT (16 GiB) has no direct monitor attached (muxless/hybrid).
+        let hybrid_amd = vec![
+            cand("AMD Radeon(TM) Graphics", VENDOR_AMD, 4 << 30, true),
+            cand("AMD Radeon RX 7800 XT", VENDOR_AMD, 16 << 30, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(hybrid_amd.clone(), None).unwrap().name,
+            "AMD Radeon RX 7800 XT"
+        );
+        // Generic `VICTORY_ADAPTER=radeon` or `amd` matches both; discrete RX still wins!
+        assert_eq!(
+            pick_host_adapter(hybrid_amd.clone(), Some("radeon"))
+                .unwrap()
+                .name,
+            "AMD Radeon RX 7800 XT"
+        );
+        assert_eq!(
+            pick_host_adapter(hybrid_amd, Some("amd")).unwrap().name,
+            "AMD Radeon RX 7800 XT"
+        );
+
+        // Ryzen 780M laptop APU (2 GiB UMA, internal panel) + discrete Radeon RX 6600M (8 GiB).
+        let laptop_780m = vec![
+            cand("AMD Radeon 780M Graphics", VENDOR_AMD, 2 << 30, true),
+            cand("AMD Radeon RX 6600M", VENDOR_AMD, 8 << 30, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(laptop_780m.clone(), None).unwrap().name,
+            "AMD Radeon RX 6600M"
+        );
+        // Explicit `780m` override still lets diagnostics target the iGPU when specifically named.
+        assert_eq!(
+            pick_host_adapter(laptop_780m, Some("780m")).unwrap().name,
+            "AMD Radeon 780M Graphics"
+        );
+
+        // Two headless discrete Radeon cards: largest dedicated VRAM wins; monitor-attached wins when shown.
+        let dual_radeon = vec![
+            cand("AMD Radeon RX 6600", VENDOR_AMD, 8 << 30, false),
+            cand("AMD Radeon RX 9070 XT", VENDOR_AMD, 16 << 30, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(dual_radeon, None).unwrap().name,
+            "AMD Radeon RX 9070 XT"
+        );
+
+        // APU-only system with no discrete GPU still selects the APU cleanly (both large UMA and 512 MiB Auto-UMA).
+        let apu_only = vec![cand("AMD Radeon 890M Graphics", VENDOR_AMD, 4 << 30, true)];
+        assert_eq!(
+            pick_host_adapter(apu_only, None).unwrap().name,
+            "AMD Radeon 890M Graphics"
+        );
+        let apu_auto_uma = vec![cand("AMD Radeon 780M Graphics", VENDOR_AMD, 512 << 20, true)];
+        assert_eq!(
+            pick_host_adapter(apu_auto_uma, None).unwrap().name,
+            "AMD Radeon 780M Graphics"
+        );
+    }
+
+    #[test]
+    fn nvidia_adapter_selection_and_vendor_guardrails_remain_unchanged() {
+        // Hybrid Intel + Ryzen + NVIDIA: 100% identical to `victory_shader::emit::host::adapter_tests`.
+        let hybrid_nv = vec![
+            cand("Intel(R) Graphics", VENDOR_INTEL, 128 << 20, true),
+            cand("NVIDIA GeForce RTX 4070 Ti", VENDOR_NVIDIA, 12 << 30, false),
+            cand("AMD Radeon(TM) Graphics", VENDOR_AMD, 512 << 20, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(hybrid_nv.clone(), None).unwrap().name,
+            "NVIDIA GeForce RTX 4070 Ti"
+        );
+        assert_eq!(
+            pick_host_adapter(hybrid_nv.clone(), Some("intel"))
+                .unwrap()
+                .name,
+            "Intel(R) Graphics"
+        );
+        assert_eq!(
+            pick_host_adapter(hybrid_nv, Some("arc b580")).unwrap().name,
+            "NVIDIA GeForce RTX 4070 Ti"
+        );
+
+        // Dual NVIDIA: monitor-attached discrete card beats higher-VRAM secondary card;
+        // broad `VICTORY_ADAPTER=rtx` preserves Windows first-match enumeration order.
+        let dual_nv = vec![
+            cand("NVIDIA GeForce RTX 5070", VENDOR_NVIDIA, 12 << 30, true),
+            cand("NVIDIA GeForce RTX 5060 Ti", VENDOR_NVIDIA, 16 << 30, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(dual_nv.clone(), None).unwrap().name,
+            "NVIDIA GeForce RTX 5070"
+        );
+        assert_eq!(
+            pick_host_adapter(dual_nv, Some("5060")).unwrap().name,
+            "NVIDIA GeForce RTX 5060 Ti"
+        );
+        let headless_dual_nv = vec![
+            cand("NVIDIA GeForce RTX 3060", VENDOR_NVIDIA, 12 << 30, false),
+            cand("NVIDIA GeForce RTX 4090", VENDOR_NVIDIA, 24 << 30, false),
+        ];
+        assert_eq!(
+            pick_host_adapter(headless_dual_nv.clone(), Some("rtx"))
+                .unwrap()
+                .name,
+            "NVIDIA GeForce RTX 3060"
+        );
+        assert_eq!(
+            pick_host_adapter(headless_dual_nv, None).unwrap().name,
+            "NVIDIA GeForce RTX 4090"
+        );
+
+        // HARD RULE: VendorId == 0x10DE (NVIDIA) and unverified `None` NEVER skip NVAPI!
+        for amd_safe in [false, true] {
+            assert!(!amd_safe_active_for_vendor(Some(VENDOR_NVIDIA), amd_safe));
+            assert_eq!(
+                should_skip_nvapi_for_vendor(Some(VENDOR_NVIDIA), amd_safe),
+                None
+            );
+            assert_eq!(should_skip_nvapi_for_vendor(None, amd_safe), None);
+            assert_eq!(
+                should_bypass_dlss_for_vendor(Some(VENDOR_NVIDIA), amd_safe),
+                None
+            );
+        }
+
+        // AMD (0x1002) and Intel (0x8086) skip NVAPI and DLSS cleanly.
+        assert!(should_skip_nvapi_for_vendor(Some(VENDOR_AMD), false).is_some());
+        assert!(should_skip_nvapi_for_vendor(Some(VENDOR_INTEL), false).is_some());
+        assert!(should_bypass_dlss_for_vendor(Some(VENDOR_AMD), false).is_some());
+        assert!(amd_safe_active_for_vendor(Some(VENDOR_AMD), true));
+        assert!(!amd_safe_active_for_vendor(Some(VENDOR_AMD), false));
+
+        assert!(!parse_amd_safe(None));
+        assert!(!parse_amd_safe(Some("0")));
+        assert!(parse_amd_safe(Some("1")));
+        assert!(parse_amd_safe(Some(" true ")));
     }
 }

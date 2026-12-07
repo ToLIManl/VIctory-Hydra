@@ -29,6 +29,57 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// S8 (`VICTORY_LS_STAGE=1`): `t<SLOT_TABLES>` in [`ROOT_CBV_SPACE`] is the raw
+/// buffer of host view slots the host binds for the stage (`table_lists`).
+/// Mutually exclusive with [`SLOT_TABLE_STRIDES`] (both use `t252`): emitted
+/// only when `VICTORY_LS_STAGE=1`.
+pub const SLOT_TABLES: u8 = 252;
+/// S8 (`VICTORY_LS_STAGE=1`): `t<SLOT_SHIFTS>` in [`ROOT_CBV_SPACE`] is the raw
+/// buffer of raw-view start shifts (0, 4, 8 or 12 bytes, or [`SHIFT_STRUCTURE`])
+/// per host view heap slot.
+pub const SLOT_SHIFTS: u8 = 253;
+/// The [`SLOT_SHIFTS`] dword of a host view heap slot that shows a host
+/// ray-tracing acceleration structure.
+pub const SHIFT_STRUCTURE: u32 = 0x80;
+/// Bit 31 of a constant view's dword in a table's list ([`SLOT_TABLES`]) that
+/// says its constants lie in title memory the card reads in place at
+/// [`heap_view_slot`].
+pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
+/// Bit 31 of a buffer view's dword in a table's list ([`SLOT_TABLES`]) that
+/// says its bytes lie in title memory the card reads in place at
+/// [`heap_view_slot`].
+pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+/// Most bytes the view at [`heap_view_slot`] may show (`2^31 - 64 KiB`).
+pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
+
+static VIEW_TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`view_title_limit`].
+    pub(crate) static VIEW_TITLE_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the title's view-slot ceiling (`title_end`, the null slot ending title
+/// slots when `VICTORY_LS_STAGE=1`).
+pub fn set_view_title_limit(limit: u32) {
+    VIEW_TITLE_LIMIT.store(limit, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The title's view-slot ceiling (`title_end`, 0 if unset).
+pub fn view_title_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = VIEW_TITLE_LIMIT_HERE.get() {
+        return limit;
+    }
+    VIEW_TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The view-heap slot of the raw view of the fed graphics heap
+/// (`view_title_limit() + 1`, e.g. `606_783` on a 1,000,000-slot portable heap).
+pub fn heap_view_slot() -> u32 {
+    view_title_limit() + 1
+}
 /// Root SRV of guest buffer addresses by resource-heap slot. The first
 /// 64-bit entry holds the title slot count, followed by one address per
 /// title slot and a zero address for an out-of-range index.
@@ -37,8 +88,59 @@ pub const SLOT_VIEW_ADDRESSES: u8 = 250;
 /// code table moved out of DXIL private constant globals into a shared upload buffer
 /// (`VICTORY_CODE_TABLE_PRIVATE=1` restores inline DXIL globals).
 pub const SLOT_CODE_TABLE: u8 = 249;
-/// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
+/// Root SRV `t<SLOT_VIEW_REMAP>` in [`ROOT_CBV_SPACE`]: logical-to-physical
+/// view-heap descriptor index table (`SLOT_STRIDES_COUNT` `u32`s) when
+/// [`view_remap`] is active (`VICTORY_REMAP_VIEWS=1`).
+pub const SLOT_VIEW_REMAP: u8 = 248;
+/// The bits of a [`SLOT_STRIDES`] dword that hold the stride when
+/// [`view_start_remainder`] is off.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
+/// Byte remainder of a structured view made raw from the preceding 16-byte
+/// boundary (ported from upstream Darner / foxhound).
+pub const VIEW_START_SHIFT: u32 = 26;
+/// Bit mask of the 4-bit start remainder in [`SLOT_STRIDES`] / [`SLOT_TABLE_STRIDES`].
+pub const VIEW_START_MASK: u32 = 15 << VIEW_START_SHIFT;
+/// Outside every widened view, with space for a subword access's second dword.
+pub const VIEW_START_OUTSIDE: u32 = !15;
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`wd1_view_start`], for its thread only.
+    pub(crate) static TEST_WD1_VIEW_START: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`wd1_view_start`] overridden on the current test thread.
+#[cfg(test)]
+pub(crate) fn with_wd1_view_start<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WD1_VIEW_START.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_WD1_VIEW_START.replace(Some(on)));
+    f()
+}
+
+/// `VICTORY_WD1_VIEW_START=1` (off by default): structured views at dword-aligned
+/// starts between two multiples of 16 are raw on the original buffer, with the
+/// start remainder added and logically bounded by the shader (`lower/viewstart.rs`,
+/// ported from upstream Darner / foxhound). Part of the translation: the shader
+/// cache keys on it.
+pub fn wd1_view_start() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WD1_VIEW_START.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WD1_VIEW_START").is_some_and(|v| v == "1"))
+}
+
+/// Alias matching Darner's `view_start_remainder()` entry point, gated behind
+/// `VICTORY_WD1_VIEW_START=1` (default OFF).
+pub fn view_start_remainder() -> bool {
+    wd1_view_start()
+}
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
 /// (After VIctory 4243a96a.)
@@ -89,6 +191,18 @@ pub const SLOT_MEET: u8 = 252;
 /// `key % PAIR_MISS_ENTRIES`, then the number of waves that ran out. The host
 /// reads it back and names the programs in its frame log.
 pub const SLOT_PAIR_MISSES: u8 = 250;
+/// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
+/// acceleration structures (`VICTORY_HW_RT=1`, `rayquery.rs`): a console
+/// traversal loop lifted to a DXR 1.1 `RayQuery` reads its top-level
+/// structure through a root `RaytracingAccelerationStructure` SRV here, which
+/// the host binds to the host structure it built for the console one the
+/// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
+/// views (249 and up), above any title root parameter.
+/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by
+/// dakisback2/VIctory-Nvidia-Linux 85b0b11b, which used `t240..=t251`.)
+pub const SLOT_TLAS_BASE: u8 = 230;
+/// Last root SRV slot of [`SLOT_TLAS_BASE`]'s range.
+pub const SLOT_TLAS_MAX: u8 = 241;
 /// Entries of the [`SLOT_PAIR_MISSES`] buffer (two dwords each).
 pub const PAIR_MISS_ENTRIES: u32 = 256;
 
@@ -161,10 +275,56 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// DXR 1.1 inline ray tracing (`RayQuery`), `ShaderFlags` bit 25 (`SFI0` `0x10_0000`).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
     pub const SAMPLER_HEAP: u64 = 1 << 31;
+}
+
+/// DXIL `dx.op.rayQuery_*` opcodes (SM 6.5/6.6, DXR 1.1).
+/// (Ported from Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
+#[allow(dead_code)]
+pub(crate) mod rq_op {
+    pub const ALLOCATE: u32 = 178;
+    pub const TRACE_INLINE: u32 = 179;
+    pub const PROCEED: u32 = 180;
+    pub const ABORT: u32 = 181;
+    pub const COMMIT_NON_OPAQUE_TRIANGLE: u32 = 182;
+    pub const COMMITTED_STATUS: u32 = 184;
+    pub const CANDIDATE_TYPE: u32 = 185;
+    pub const CANDIDATE_OBJ_TO_WORLD_3X4: u32 = 186;
+    // DXIL.rst / DxilConstants.h: both candidate matrices (186, 187), then both committed
+    // ones (188, 189). These two were swapped, so a committed hit's object-to-world rows read
+    // the candidate's world-to-object matrix (interior light flicker with hardware RT, #214).
+    pub const CANDIDATE_WORLD_TO_OBJ_3X4: u32 = 187;
+    pub const COMMITTED_OBJ_TO_WORLD_3X4: u32 = 188;
+    pub const COMMITTED_WORLD_TO_OBJ_3X4: u32 = 189;
+    pub const CANDIDATE_TRIANGLE_FRONT_FACE: u32 = 191;
+    pub const COMMITTED_TRIANGLE_FRONT_FACE: u32 = 192;
+    pub const CANDIDATE_TRIANGLE_BARYCENTRICS: u32 = 193;
+    pub const COMMITTED_TRIANGLE_BARYCENTRICS: u32 = 194;
+    pub const RAY_FLAGS: u32 = 195;
+    pub const WORLD_RAY_ORIGIN: u32 = 196;
+    pub const WORLD_RAY_DIR: u32 = 197;
+    pub const RAY_T_MIN: u32 = 198;
+    pub const CANDIDATE_TRIANGLE_RAY_T: u32 = 199;
+    pub const COMMITTED_RAY_T: u32 = 200;
+    pub const CANDIDATE_INSTANCE_INDEX: u32 = 201;
+    pub const CANDIDATE_INSTANCE_ID: u32 = 202;
+    pub const CANDIDATE_GEOMETRY_INDEX: u32 = 203;
+    pub const CANDIDATE_PRIMITIVE_INDEX: u32 = 204;
+    pub const CANDIDATE_OBJECT_RAY_ORIGIN: u32 = 205;
+    pub const CANDIDATE_OBJECT_RAY_DIR: u32 = 206;
+    pub const COMMITTED_INSTANCE_INDEX: u32 = 207;
+    pub const COMMITTED_INSTANCE_ID: u32 = 208;
+    pub const COMMITTED_GEOMETRY_INDEX: u32 = 209;
+    pub const COMMITTED_PRIMITIVE_INDEX: u32 = 210;
+    pub const COMMITTED_OBJECT_RAY_ORIGIN: u32 = 211;
+    pub const COMMITTED_OBJECT_RAY_DIR: u32 = 212;
+    pub const CANDIDATE_INSTANCE_CONTRIBUTION: u32 = 214;
+    pub const COMMITTED_INSTANCE_CONTRIBUTION: u32 = 215;
 }
 
 pub(crate) struct Types {
@@ -210,6 +370,133 @@ pub fn set_view_heap_limit(null_slot: u32) {
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// End of RAGE 9's lower persistent bindless region (`0xB4000`, 64-KiB guest-page-aligned).
+pub const TAIL_REMAP_LOWER_END: u32 = 737_280;
+/// Start of RAGE 9's upper top-down persistent bindless region (`0x12E000`, 64-KiB guest-page-aligned).
+pub const TAIL_REMAP_UPPER_START: u32 = 1_236_992;
+/// Downward shift (`0x7A000 = 499,712`) mapping `[1,236,992 .. 1,499,711)` -> `[737,280 .. 999,999)`.
+pub const TAIL_REMAP_SHIFT: u32 = TAIL_REMAP_UPPER_START - TAIL_REMAP_LOWER_END;
+/// Null sentinel slot on `1,000,000`-view portable heaps (`PORTABLE_VIEWS - 1`).
+pub const TAIL_REMAP_NULL_SLOT: u32 = 999_999;
+/// End of RAGE 9's upper persistent bindless region (`0x130000 = 1,245,184`).
+pub const TAIL_REMAP_UPPER_END: u32 = 1_245_184;
+/// Start of the `65,536`-slot physical ring window for `ViewRemapMode::TailRing` (`737,280 + 8,192`).
+pub const TAIL_RING_PHYS_START: u32 = 745_472;
+/// Power-of-two physical window size (`65,536` slots, >1.5x per-frame ring writes) for middle-ring `[737,280..1,236,992)`.
+pub const TAIL_RING_WINDOW: u32 = 65_536;
+/// Bitmask for wrapping middle-ring offsets into `[0 .. 65,536)`.
+pub const TAIL_RING_MASK: u32 = TAIL_RING_WINDOW - 1;
+/// Downward shift for dynamic slots `[1,245,184 .. 1,434,175)` -> `[811,008 .. 999,999)`.
+pub const TAIL_RING_DYN_SHIFT: u32 = TAIL_REMAP_UPPER_END - (TAIL_RING_PHYS_START + TAIL_RING_WINDOW);
+
+/// Pure logical-to-physical slot mapping for [`ViewRemapMode::Tail`]:
+/// - `[0 .. 737,280)` -> `index` (`1:1` lower persistent allocator);
+/// - `[737,280 .. 1,236,992)` -> `999,999` (`null`, transient per-frame table ring);
+/// - `[1,236,992 .. 1,499,711)` -> `index - 499,712` (`[737,280 .. 999,999)` upper persistent + dynamic);
+/// - `>= 1,499,711` -> `999,999` (`null`).
+#[inline]
+pub const fn tail_remap_slot(index: u32) -> u32 {
+    if index < TAIL_REMAP_LOWER_END {
+        index
+    } else if index >= TAIL_REMAP_UPPER_START {
+        let shifted = index - TAIL_REMAP_SHIFT;
+        if shifted < TAIL_REMAP_NULL_SLOT {
+            shifted
+        } else {
+            TAIL_REMAP_NULL_SLOT
+        }
+    } else {
+        TAIL_REMAP_NULL_SLOT
+    }
+}
+
+/// Pure logical-to-physical slot mapping for [`ViewRemapMode::TailRing`] (`VICTORY_B5_RING_REMAP=1`):
+/// - `[0 .. 737,280)` -> `index` (`1:1` lower persistent);
+/// - `[737,280 .. 1,236,992)` -> `745,472 + ((index - 737,280) & 0xFFFF)` (`65,536`-slot active ring window, eliminating the `NULL` gap!);
+/// - `[1,236,992 .. 1,245,184)` -> `index - 499,712` (`[737,280 .. 745,472)` upper persistent);
+/// - `[1,245,184 .. 1,434,175)` -> `index - 434,176` (`[811,008 .. 999,999)` dynamic table slots);
+/// - `>= 1,434,175` -> `999,999` (`null`).
+#[inline]
+pub const fn tail_ring_remap_slot(index: u32) -> u32 {
+    if index < TAIL_REMAP_LOWER_END {
+        index
+    } else if index < TAIL_REMAP_UPPER_START {
+        TAIL_RING_PHYS_START + ((index - TAIL_REMAP_LOWER_END) & TAIL_RING_MASK)
+    } else if index < TAIL_REMAP_UPPER_END {
+        index - TAIL_REMAP_SHIFT
+    } else {
+        let shifted = index - TAIL_RING_DYN_SHIFT;
+        if shifted < TAIL_REMAP_NULL_SLOT {
+            shifted
+        } else {
+            TAIL_REMAP_NULL_SLOT
+        }
+    }
+}
+
+/// Logical-to-physical view-heap index remapping mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ViewRemapMode {
+    /// Disabled: view indices clamp directly to [`view_heap_limit`].
+    Off = 0,
+    /// Zero-load piecewise ALU tail compaction (`[1,236,992 .. 1,499,711)` -> `[737,280 .. 999,999)`).
+    Tail = 1,
+    /// Legacy full-table indirection through root SRV `t<SLOT_VIEW_REMAP>` (`t248`).
+    TableV3 = 2,
+    /// Zero-load piecewise ALU tail + 65,536-slot active middle-ring window (`VICTORY_B5_RING_REMAP=1`).
+    TailRing = 3,
+}
+
+impl ViewRemapMode {
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Tail,
+            2 => Self::TableV3,
+            3 => Self::TailRing,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Active view-heap remapping mode (`0` = `Off`, `1` = `Tail`, `2` = `TableV3`).
+static VIEW_REMAP_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// For a test's thread alone: [`view_remap_mode`].
+    pub(crate) static VIEW_REMAP_MODE_HERE: std::cell::Cell<Option<ViewRemapMode>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets the active logical-to-physical view-heap remapping mode.
+pub fn set_view_remap_mode(mode: ViewRemapMode) {
+    VIEW_REMAP_MODE.store(mode as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns the active logical-to-physical view-heap remapping mode.
+pub fn view_remap_mode() -> ViewRemapMode {
+    #[cfg(test)]
+    if let Some(mode) = VIEW_REMAP_MODE_HERE.get() {
+        return mode;
+    }
+    ViewRemapMode::from_u8(VIEW_REMAP_MODE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Enables or disables legacy `t<SLOT_VIEW_REMAP>` (`t248`) table remapping.
+pub fn set_view_remap(on: bool) {
+    set_view_remap_mode(if on {
+        ViewRemapMode::TableV3
+    } else {
+        ViewRemapMode::Off
+    });
+}
+
+/// Whether translated shaders remap view-heap indices via root SRV `t<SLOT_VIEW_REMAP>` (`TableV3`).
+pub fn view_remap() -> bool {
+    view_remap_mode() == ViewRemapMode::TableV3
 }
 
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
@@ -292,7 +579,12 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// Root `RaytracingAccelerationStructure` SRVs ([`SLOT_TLAS_BASE`]), likewise.
+    pub root_tlas: Vec<(u8, V)>,
     pub flags: u64,
+    /// Rasterizer-ordered views: every UAV handle this program makes is rasterizer ordered
+    /// (`by_hash::ORDERED_VIEWS`).
+    pub ordered_views: bool,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
     /// A compute shader with this thread-group size.
@@ -351,7 +643,9 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            root_tlas: Vec::new(),
             flags: 0,
+            ordered_views: false,
             nonuniform_handles: 0,
             threads: None,
             wave_size: None,
@@ -385,15 +679,20 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
-        let mut params = vec![self.t.i32];
-        params.extend(args.iter().map(|&a| self.m.type_of(a)));
-        let fty = self.m.func_ty(ret, params);
-        self.m.ptr(fty);
-        let f = self
-            .m
-            .function(&format!("dx.op.{name}"), fty, Some(attr), false);
-        let mut all = vec![self.m.i32(opcode)];
-        all.extend(args);
+        let f = if let Some(f) = self.m.existing_dx_op(name, ret, self.t.i32, args) {
+            f
+        } else {
+            let mut params = Vec::with_capacity(1 + args.len());
+            params.push(self.t.i32);
+            params.extend(args.iter().map(|&a| self.m.type_of(a)));
+            let fty = self.m.func_ty(ret, params);
+            self.m.ptr(fty);
+            self.m
+                .function(&format!("dx.op.{name}"), fty, Some(attr), false)
+        };
+        let mut all = Vec::with_capacity(1 + args.len());
+        all.push(self.m.i32(opcode));
+        all.extend_from_slice(args);
         self.m.call(block, f, all)
     }
 
@@ -466,6 +765,151 @@ impl Shader {
         self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h
+    }
+
+    /// The handle of a root `RaytracingAccelerationStructure` SRV at `t<slot>`
+    /// in [`ROOT_CBV_SPACE`], made in the entry block.
+    pub fn root_tlas_handle(&mut self, slot: u8) -> V {
+        if let Some(&(_, h)) = self.root_tlas.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(slot));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
+        let h = self.annotate(block, h, 16, 0);
+        self.root_tlas.push((slot, h));
+        h
+    }
+
+    /// Allocates a DXR 1.1 `RayQuery` handle (`dx.op.allocateRayQuery`).
+    pub fn allocate_ray_query(&mut self, block: usize, const_ray_flags: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f = self.m.i32(const_ray_flags);
+        let i32t = self.t.i32;
+        self.op(block, "allocateRayQuery", Attr::NoUnwind, i32t, rq_op::ALLOCATE, &[f])
+    }
+
+    /// Starts an inline ray traversal (`dx.op.rayQuery_TraceRayInline`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ray_query_trace_inline(
+        &mut self,
+        block: usize,
+        rq: V,
+        tlas: V,
+        ray_flags: V,
+        instance_mask: V,
+        origin: [V; 3],
+        tmin: V,
+        dir: [V; 3],
+        tmax: V,
+    ) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_TraceRayInline",
+            Attr::NoUnwind,
+            void,
+            rq_op::TRACE_INLINE,
+            &[
+                rq,
+                tlas,
+                ray_flags,
+                instance_mask,
+                origin[0],
+                origin[1],
+                origin[2],
+                tmin,
+                dir[0],
+                dir[1],
+                dir[2],
+                tmax,
+            ],
+        );
+    }
+
+    /// Advances an inline ray query (`dx.op.rayQuery_Proceed.i1`); returns `i1`.
+    pub fn ray_query_proceed(&mut self, block: usize, rq: V) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_Proceed.i1", Attr::NoUnwind, i1t, rq_op::PROCEED, &[rq])
+    }
+
+    /// Aborts traversal (`dx.op.rayQuery_Abort`).
+    pub fn ray_query_abort(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(block, "rayQuery_Abort", Attr::NoUnwind, void, rq_op::ABORT, &[rq]);
+    }
+
+    /// Commits the current non-opaque triangle candidate (`dx.op.rayQuery_CommitNonOpaqueTriangleHit`).
+    pub fn ray_query_commit_non_opaque(&mut self, block: usize, rq: V) {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let void = self.t.void;
+        self.op(
+            block,
+            "rayQuery_CommitNonOpaqueTriangleHit",
+            Attr::NoUnwind,
+            void,
+            rq_op::COMMIT_NON_OPAQUE_TRIANGLE,
+            &[rq],
+        );
+    }
+
+    /// Scalar `i32` state getter (`dx.op.rayQuery_StateScalar.i32`).
+    pub fn ray_query_state_i32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i32t = self.t.i32;
+        self.op(block, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, opcode, &[rq])
+    }
+
+    /// Scalar `i1` state getter (`dx.op.rayQuery_StateScalar.i1`).
+    pub fn ray_query_state_i1(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let i1t = self.t.i1;
+        self.op(block, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1t, opcode, &[rq])
+    }
+
+    /// Scalar `f32` state getter (`dx.op.rayQuery_StateScalar.f32`).
+    pub fn ray_query_state_f32(&mut self, block: usize, rq: V, opcode: u32) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        self.op(block, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, opcode, &[rq])
+    }
+
+    /// Vector `f32` component state getter (`dx.op.rayQuery_StateVector.f32`).
+    pub fn ray_query_state_vec_f32(&mut self, block: usize, rq: V, opcode: u32, comp: u8) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let c = self.m.i8(comp);
+        self.op(block, "rayQuery_StateVector.f32", Attr::ReadOnly, f32t, opcode, &[rq, c])
+    }
+
+    /// Matrix `f32` (3x4) element state getter (`dx.op.rayQuery_StateMatrix.f32`).
+    pub fn ray_query_state_matrix_f32(
+        &mut self,
+        block: usize,
+        rq: V,
+        opcode: u32,
+        row: u8,
+        col: u8,
+    ) -> V {
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        let f32t = self.t.f32;
+        let r = self.m.i32(u32::from(row));
+        let c = self.m.i8(col);
+        self.op(block, "rayQuery_StateMatrix.f32", Attr::ReadOnly, f32t, opcode, &[rq, r, c])
     }
 
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
@@ -557,29 +1001,144 @@ impl Shader {
         props: (u32, u32),
         bounded: bool,
     ) -> V {
-        // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
-        // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
-        // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
-            let null = self.m.i32(limit);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
-            self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
-        } else if sampler {
-            // A sampler heap has at most 2,048 samplers on any host: an
-            // index past that (a number read from memory the host has not
-            // got yet) stays inside the largest heap there is.
-            // shortcut: not the bound heap's own count, which a title
-            // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
-            let i32t = self.t.i32;
-            let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
-            self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
+        let remap_mode = if !sampler && !bounded {
+            view_remap_mode()
         } else {
-            index
+            ViewRemapMode::Off
+        };
+        let index = match remap_mode {
+            ViewRemapMode::TableV3 => {
+                let max_slot = self.m.i32(SLOT_STRIDES_COUNT - 1);
+                let i32t = self.t.i32;
+                let clamped = self.op(
+                    block,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[index, max_slot],
+                );
+                self.m.tag(clamped, super::bitcode::Tag::Clamp);
+                let two = self.m.i32(2);
+                let byte = self.m.bin(block, super::bitcode::Bin::Shl, clamped, two);
+                let remap_h = self.root_srv_handle(SLOT_VIEW_REMAP);
+                let (undef_i32, mask_1_i8, align_4_i32) =
+                    (self.m.undef(i32t), self.m.i8(1), self.m.i32(4));
+                let load = self.op(
+                    block,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.t.res_ret,
+                    139,
+                    &[remap_h, byte, undef_i32, mask_1_i8, align_4_i32],
+                );
+                let f = self.m.extract(block, load, 0);
+                self.m.cast(block, super::bitcode::Cast::Bitcast, f, i32t)
+            }
+            ViewRemapMode::Tail => {
+                use super::bitcode::{Bin, pred};
+                let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+                let null_slot = if limit == 0 {
+                    TAIL_REMAP_NULL_SLOT
+                } else {
+                    limit
+                };
+                let i32t = self.t.i32;
+                let k_lo = self.m.i32(TAIL_REMAP_LOWER_END);
+                let k_hi = self.m.i32(TAIL_REMAP_UPPER_START);
+                let k_shift = self.m.i32(TAIL_REMAP_SHIFT);
+                let k_null = self.m.i32(null_slot);
+                let lo_ok = self.m.cmp(block, pred::IULT, index, k_lo);
+                let hi_ok = self.m.cmp(block, pred::IUGE, index, k_hi);
+                let shifted = self.m.bin(block, Bin::Sub, index, k_shift);
+                let hi_clamped = self.op(
+                    block,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[shifted, k_null],
+                );
+                self.m.tag(hi_clamped, super::bitcode::Tag::Clamp);
+                let hi_or_null = self.m.select(block, hi_ok, hi_clamped, k_null);
+                self.m.select(block, lo_ok, index, hi_or_null)
+            }
+            ViewRemapMode::TailRing => {
+                use super::bitcode::{Bin, pred};
+                let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+                let null_slot = if limit == 0 {
+                    TAIL_REMAP_NULL_SLOT
+                } else {
+                    limit
+                };
+                let i32t = self.t.i32;
+                let k_lo = self.m.i32(TAIL_REMAP_LOWER_END);
+                let k_up_start = self.m.i32(TAIL_REMAP_UPPER_START);
+                let k_up_end = self.m.i32(TAIL_REMAP_UPPER_END);
+                let k_up_shift = self.m.i32(TAIL_REMAP_SHIFT);
+                let k_ring_phys = self.m.i32(TAIL_RING_PHYS_START);
+                let k_ring_mask = self.m.i32(TAIL_RING_MASK);
+                let k_dyn_shift = self.m.i32(TAIL_RING_DYN_SHIFT);
+                let k_null = self.m.i32(null_slot);
+
+                let lo_ok = self.m.cmp(block, pred::IULT, index, k_lo);
+                let mid_ok = self.m.cmp(block, pred::IULT, index, k_up_start);
+                let up_ok = self.m.cmp(block, pred::IULT, index, k_up_end);
+
+                // Middle ring: 745,472 + ((index - 737,280) & 0xFFFF)
+                let mid_rel = self.m.bin(block, Bin::Sub, index, k_lo);
+                let mid_wrap = self.m.bin(block, Bin::And, mid_rel, k_ring_mask);
+                let mid_phys = self.m.bin(block, Bin::Add, k_ring_phys, mid_wrap);
+
+                // Upper persistent: index - 499,712 -> [737,280 .. 745,472)
+                let up_phys = self.m.bin(block, Bin::Sub, index, k_up_shift);
+
+                // Dynamic slots: umin(index - 434,176, null_slot) -> [811,008 .. 999,999]
+                let dyn_raw = self.m.bin(block, Bin::Sub, index, k_dyn_shift);
+                let dyn_clamped = self.op(
+                    block,
+                    "binary.i32",
+                    Attr::ReadNone,
+                    i32t,
+                    40,
+                    &[dyn_raw, k_null],
+                );
+                self.m.tag(dyn_clamped, super::bitcode::Tag::Clamp);
+
+                let up_or_dyn = self.m.select(block, up_ok, up_phys, dyn_clamped);
+                let mid_or_rest = self.m.select(block, mid_ok, mid_phys, up_or_dyn);
+                self.m.select(block, lo_ok, index, mid_or_rest)
+            }
+            ViewRemapMode::Off => {
+                // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
+                // (the raw twins of buffer views lie past it: such an index comes bounded)
+                let limit = if bounded {
+                    0
+                } else {
+                    VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
+                if !sampler && limit != 0 {
+                    let null = self.m.i32(limit);
+                    let i32t = self.t.i32;
+                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
+                    self.m.tag(v, super::bitcode::Tag::Clamp);
+                    v
+                } else if sampler {
+                    // A sampler heap has at most 2,048 samplers on any host: an
+                    // index past that (a number read from memory the host has not
+                    // got yet) stays inside the largest heap there is.
+                    // shortcut: not the bound heap's own count, which a title
+                    // heap smaller than 2,048 would need.
+                    let last = self.m.i32(2047);
+                    let i32t = self.t.i32;
+                    let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
+                    self.m.tag(v, super::bitcode::Tag::Clamp);
+                    v
+                } else {
+                    index
+                }
+            }
         };
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
@@ -596,7 +1155,14 @@ impl Shader {
             218,
             &[index, s, n],
         );
-        self.annotate(block, h, props.0, props.1)
+        // a UAV (bit 12) of a program of ordered views: rasterizer ordered (bit 13)
+        let props0 = if self.ordered_views && props.0 & 0x1000 != 0 {
+            self.flags |= flags::ROVS;
+            props.0 | 0x2000
+        } else {
+            props.0
+        };
+        self.annotate(block, h, props0, props.1)
     }
 
     /// The finished container.
@@ -639,6 +1205,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::RAYTRACING_TIER_1_1, used.raytracing_tier_1_1),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -662,6 +1229,7 @@ impl Shader {
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
+            || !self.root_tlas.is_empty()
             || !self.root_uavs.is_empty()
         {
             let empty = self.m.md_str("");
@@ -717,13 +1285,13 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
+            let mut list = Vec::new();
             if !self.root_srvs.is_empty() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
                 let p = self.m.ptr(ty);
                 let u = self.m.undef(p);
-                let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
@@ -744,6 +1312,40 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+            }
+            if !self.root_tlas.is_empty() {
+                let ty = self
+                    .m
+                    .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                let p = self.m.ptr(ty);
+                let u = self.m.undef(p);
+                // Extra tag 0 (ElementType) = 4 (I32), as DXC writes it.
+                let e0 = Some(i32c(&mut self, 0));
+                let e4 = Some(i32c(&mut self, 4));
+                let elem_ty = self.m.md_node(vec![e0, e4]);
+                for (slot, _) in self.root_tlas.clone() {
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, ROOT_CBV_SPACE)),
+                        Some(i32c(&mut self, u32::from(slot))),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 16)),
+                        Some(i32c(&mut self, 0)),
+                        Some(elem_ty),
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: ROOT_CBV_SPACE,
+                        register: u32::from(slot),
+                        dxil_kind: 16,
+                    });
+                }
+            }
+            if !list.is_empty() {
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
@@ -998,6 +1600,9 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
+        }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;
         }
@@ -1158,5 +1763,274 @@ mod tests {
         assert_eq!(elems[1].interp, 1);
         assert_eq!(elems[2].interp, 3);
         assert_eq!(elems[3].interp, 3);
+    }
+
+    #[test]
+    fn heap_handle_at_remaps_unbound_views_via_t248_and_leaves_samplers_and_twins_alone() {
+        struct Reset(Option<ViewRemapMode>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                VIEW_REMAP_MODE_HERE.set(self.0);
+            }
+        }
+        let _reset = Reset(VIEW_REMAP_MODE_HERE.replace(Some(ViewRemapMode::TableV3)));
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let idx = s.m.i32(900_000);
+        // Sampler and bounded twin handles must NOT touch `SLOT_VIEW_REMAP`.
+        let _samp = s.heap_handle_at(entry, idx, true, false, (14, 0), false);
+        let _twin = s.heap_handle_at(entry, idx, false, false, (11, 0), true);
+        assert!(
+            !s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_VIEW_REMAP),
+            "sampler and bounded twin handles must not emit SLOT_VIEW_REMAP"
+        );
+
+        // Unbounded view handle emits `SLOT_VIEW_REMAP` (`t248`) once and loads a dword.
+        let view_h = s.heap_handle_at(entry, idx, false, false, (11 | 0x1000, 0), false);
+        let view_h2 = s.heap_handle_at(entry, idx, false, false, (11, 0), false);
+        assert_eq!(
+            s.root_srvs.iter().filter(|&&(slot, _)| slot == SLOT_VIEW_REMAP).count(),
+            1,
+            "SLOT_VIEW_REMAP root SRV must be declared once"
+        );
+        // Keep both handles live so DCE does not strip them before DXIL validation.
+        let (z, u, mask, align) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let loaded = s.op(
+            entry,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[view_h2, z, u, mask, align],
+        );
+        let val = s.m.extract(entry, loaded, 0);
+        let uf = s.m.undef(s.t.f32);
+        let _ = s.op(
+            entry,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[view_h, z, u, val, uf, uf, uf, mask, align],
+        );
+        s.m.terminate(entry, super::super::bitcode::Term::Ret);
+        let mut dxil = s.finish();
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(None) {
+            validator.validate(&mut dxil).expect("remapped view-heap DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn tail_remap_validates_dxil_without_t248_and_maps_exact_boundaries() {
+        assert_eq!(tail_remap_slot(0), 0);
+        assert_eq!(tail_remap_slot(737_279), 737_279);
+        assert_eq!(tail_remap_slot(737_280), 999_999);
+        assert_eq!(tail_remap_slot(999_999), 999_999);
+        assert_eq!(tail_remap_slot(1_236_991), 999_999);
+        assert_eq!(tail_remap_slot(1_236_992), 737_280);
+        assert_eq!(tail_remap_slot(1_241_085), 741_373);
+        assert_eq!(tail_remap_slot(1_245_183), 745_471);
+        assert_eq!(tail_remap_slot(1_245_184), 745_472);
+        assert_eq!(tail_remap_slot(1_499_710), 999_998);
+        assert_eq!(tail_remap_slot(1_499_711), 999_999);
+        assert_eq!(tail_remap_slot(u32::MAX), 999_999);
+
+        struct Reset(Option<ViewRemapMode>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                VIEW_REMAP_MODE_HERE.set(self.0);
+            }
+        }
+        let _reset = Reset(VIEW_REMAP_MODE_HERE.replace(Some(ViewRemapMode::Tail)));
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let ub = s.user_data_handle();
+        let row0 = s.m.i32(0);
+        let cb = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ub, row0]);
+        let dyn_idx = s.m.extract(entry, cb, 0);
+        s.user_data = 4;
+
+        let view_uav = s.heap_handle_at(entry, dyn_idx, false, false, (11 | 0x1000, 0), false);
+        let const_upper = s.m.i32(1_245_183);
+        let view_srv = s.heap_handle_at(entry, const_upper, false, false, (11, 0), false);
+        assert!(
+            !s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_VIEW_REMAP),
+            "Tail remap must never declare SLOT_VIEW_REMAP (t248)"
+        );
+        // Verify DXIL SSA evaluation matches `tail_remap_slot` for every region.
+        let heap_args: Vec<Vec<V>> = s
+            .m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|a| a.to_vec())
+            .collect();
+        assert_eq!(heap_args.len(), 2);
+        for &(input, expected) in &[
+            (0u32, 0u32),
+            (737_279, 737_279),
+            (737_280, 999_999),
+            (1_000_000, 999_999),
+            (1_236_991, 999_999),
+            (1_236_992, 737_280),
+            (1_245_183, 745_471),
+            (1_245_184, 745_472),
+            (1_499_710, 999_998),
+            (1_499_711, 999_999),
+            (u32::MAX, 999_999),
+        ] {
+            assert_eq!(
+                s.m.address_value(heap_args[0][1], &[input]),
+                Some(expected),
+                "mismatch for input {input}"
+            );
+        }
+
+        let (z, u, mask, align) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let loaded = s.op(
+            entry,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[view_srv, z, u, mask, align],
+        );
+        let val = s.m.extract(entry, loaded, 0);
+        let uf = s.m.undef(s.t.f32);
+        let _ = s.op(
+            entry,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[view_uav, z, u, val, uf, uf, uf, mask, align],
+        );
+        s.m.terminate(entry, super::super::bitcode::Term::Ret);
+        let mut dxil = s.finish();
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(None) {
+            validator.validate(&mut dxil).expect("Tail-remapped view-heap DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn tail_ring_remap_validates_dxil_and_maps_middle_ring_without_null_gap() {
+        assert_eq!(tail_ring_remap_slot(0), 0);
+        assert_eq!(tail_ring_remap_slot(737_279), 737_279);
+        // Middle ring maps into [745,472 .. 811,008) with 65,536-slot wrap instead of NULL 999,999!
+        assert_eq!(tail_ring_remap_slot(737_280), 745_472);
+        assert_eq!(tail_ring_remap_slot(737_280 + 65_535), 811_007);
+        assert_eq!(tail_ring_remap_slot(737_280 + 65_536), 745_472);
+        assert_eq!(tail_ring_remap_slot(1_236_991), 745_472 + ((1_236_991 - 737_280) & 0xFFFF));
+        // Upper persistent maps identically to [737,280 .. 745,472).
+        assert_eq!(tail_ring_remap_slot(1_236_992), 737_280);
+        assert_eq!(tail_ring_remap_slot(1_245_183), 745_471);
+        // Dynamic table slots start cleanly at 811,008 up to 999,998.
+        assert_eq!(tail_ring_remap_slot(1_245_184), 811_008);
+        assert_eq!(tail_ring_remap_slot(1_434_174), 999_998);
+        assert_eq!(tail_ring_remap_slot(1_434_175), 999_999);
+        assert_eq!(tail_ring_remap_slot(u32::MAX), 999_999);
+
+        struct Reset(Option<ViewRemapMode>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                VIEW_REMAP_MODE_HERE.set(self.0);
+            }
+        }
+        let _reset = Reset(VIEW_REMAP_MODE_HERE.replace(Some(ViewRemapMode::TailRing)));
+
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let entry = s.entry;
+        let ub = s.user_data_handle();
+        let row0 = s.m.i32(0);
+        let cb = s.op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, s.t.cbuf_ret, 59, &[ub, row0]);
+        let dyn_idx = s.m.extract(entry, cb, 0);
+        s.user_data = 4;
+
+        let view_uav = s.heap_handle_at(entry, dyn_idx, false, false, (11 | 0x1000, 0), false);
+        let const_mid = s.m.i32(800_000);
+        let view_srv = s.heap_handle_at(entry, const_mid, false, false, (11, 0), false);
+        assert!(!s.root_srvs.iter().any(|&(slot, _)| slot == SLOT_VIEW_REMAP));
+        let heap_args: Vec<Vec<V>> = s
+            .m
+            .call_args("dx.op.createHandleFromHeap")
+            .map(|a| a.to_vec())
+            .collect();
+        assert_eq!(heap_args.len(), 2);
+        for &(input, expected) in &[
+            (0u32, 0u32),
+            (737_279, 737_279),
+            (737_280, 745_472),
+            (802_815, 811_007),
+            (802_816, 745_472),
+            (1_236_992, 737_280),
+            (1_245_183, 745_471),
+            (1_245_184, 811_008),
+            (1_434_174, 999_998),
+            (1_434_175, 999_999),
+            (u32::MAX, 999_999),
+        ] {
+            assert_eq!(
+                s.m.address_value(heap_args[0][1], &[input]),
+                Some(expected),
+                "TailRing DXIL SSA mismatch for input {input}"
+            );
+        }
+
+        let (z, u, mask, align) = (s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let loaded = s.op(
+            entry,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[view_srv, z, u, mask, align],
+        );
+        let val = s.m.extract(entry, loaded, 0);
+        let uf = s.m.undef(s.t.f32);
+        let _ = s.op(
+            entry,
+            "rawBufferStore.f32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[view_uav, z, u, val, uf, uf, uf, mask, align],
+        );
+        s.m.terminate(entry, super::super::bitcode::Term::Ret);
+        let mut dxil = s.finish();
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(None) {
+            validator.validate(&mut dxil).expect("TailRing-remapped view-heap DXIL must validate");
+        }
+    }
+
+    #[test]
+    fn ordered_views_marks_uav_heap_handles_as_rov_only() {
+        // Without `ordered_views`, a UAV heap handle does not set ROVS.
+        let mut plain = Shader::new(true);
+        let entry = plain.entry;
+        let idx = plain.m.i32(42);
+        let _uav = plain.heap_handle(entry, idx, false, false, (2 | 0x1000, 0x409));
+        assert_eq!(plain.flags & flags::ROVS, 0);
+        assert!(!plain.m.usage().rovs);
+
+        // With `ordered_views`, SRVs and samplers stay unordered, while UAVs (bit 12) get
+        // bit 13 (0x2000) and `flags::ROVS`.
+        let mut rov = Shader::new(true);
+        rov.ordered_views = true;
+        let entry = rov.entry;
+        let idx = rov.m.i32(42);
+        let _srv = rov.heap_handle(entry, idx, false, false, (2, 0x409));
+        let _samp = rov.heap_handle(entry, idx, true, false, (14, 0));
+        assert_eq!(rov.flags & flags::ROVS, 0);
+        assert!(!rov.m.usage().rovs);
+
+        let _uav = rov.heap_handle(entry, idx, false, false, (2 | 0x1000, 0x409));
+        assert_ne!(rov.flags & flags::ROVS, 0);
+        assert!(rov.m.usage().rovs);
     }
 }

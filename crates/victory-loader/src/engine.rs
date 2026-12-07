@@ -31,21 +31,23 @@
 
 use crate::patch::{Change, Patched, Site};
 
-/// Shadow map resolution override requested via `VICTORY_LOW_SHADOWS`.
+/// Shadow map resolution override requested via `VICTORY_LOW_SHADOWS` or `VICTORY_FIX_SHADOW_MOSAIC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadowPreset {
     /// Custom micro-low (`512` px, `512x2048` 4-cascade atlas): 4x fewer shadow pixels for 8 GB GPUs.
     Micro512,
     /// Custom micro-low (`768` px, `768x3072` 4-cascade atlas): 1.78x fewer shadow pixels than 1024.
     Micro768,
-    /// Tier 1 (`1280` px, `1280x5120` 4-cascade atlas): exact PS5 `low_shadows=1`.
+    /// Tier 1 (`1280` px, `1280x5120` 4-cascade atlas): exact PS5 / Series X RT-paired default.
     Low1280,
     /// Engine fallback (`1024` px, `1024x4096` 4-cascade atlas): smallest native size.
     UltraLow1024,
     /// Tier 0 (`1536` px).
     Med1536,
-    /// Tier 2 (`2048` px).
+    /// Tier 2 (`2048` px, `2048x8192` primary + `1024x4096` secondary 4-cascade atlases).
     High2048,
+    /// Tier 3 (`4096` px, `4096x16384` primary + `2048x8192` secondary 4-cascade atlases).
+    Ultra4096,
 }
 
 impl ShadowPreset {
@@ -58,6 +60,7 @@ impl ShadowPreset {
             "2" | "ultra" | "ultralow" | "1024" => Some(Self::UltraLow1024),
             "med" | "medium" | "1536" => Some(Self::Med1536),
             "high" | "2048" => Some(Self::High2048),
+            "3" | "4096" | "ultra4096" => Some(Self::Ultra4096),
             _ => None,
         }
     }
@@ -70,8 +73,217 @@ impl ShadowPreset {
             Self::UltraLow1024 => "1024px (ultra-low)",
             Self::Med1536 => "1536px (tier 0)",
             Self::High2048 => "2048px (tier 2)",
+            Self::Ultra4096 => "4096px (tier 3)",
         }
     }
+
+    pub const fn width_px(self) -> u32 {
+        match self {
+            Self::Micro512 => 512,
+            Self::Micro768 => 768,
+            Self::UltraLow1024 => 1024,
+            Self::Low1280 => 1280,
+            Self::Med1536 => 1536,
+            Self::High2048 => 2048,
+            Self::Ultra4096 => 4096,
+        }
+    }
+}
+
+/// Parses `VICTORY_FIX_SHADOW_MOSAIC` (default OFF `0`/unset):
+/// - `"cheap"` / `"twins"` -> `Some((None, None))` (`0` shader diff, `0` atlas resize, `~0.0 ms` GPU / `~0 MB` Shared RAM)
+/// - `"cheap,soft7"` / `"soft7"` -> `Some((None, Some(7)))` (cheap mode + live `g_ShadowSoftFilterMode` switch)
+/// - `"1"` / `"on"` / `"true"` / `"2048"` / `"high"` -> `Some((Some(High2048), None))` (`2048x8192` primary + `1024x4096` secondary)
+/// - `"2"` / `"4096"` / `"ultra"` -> `Some((Some(Ultra4096), None))` (`4096x16384` primary + `2048x8192` secondary)
+/// - `"1536"` / `"med"` -> `Some((Some(Med1536), None))`
+/// - Optional `,soft2` / `,soft7` / `,soft11` / `,soft12` suffix overrides `g_ShadowSoftFilterMode` (`+0x84ddd54`).
+pub fn parse_fix_shadow_mosaic(spec: &str) -> Option<(Option<ShadowPreset>, Option<u32>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let mut preset: Option<ShadowPreset> = None;
+    let mut cheap = false;
+    let mut soft_mode: Option<u32> = None;
+    for tok in trimmed.split([',', '+']) {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        match t.as_str() {
+            "cheap" | "twin" | "twins" => cheap = true,
+            "shaders" | "lds" => {}
+            "1" | "on" | "true" | "2048" | "high" => preset = Some(ShadowPreset::High2048),
+            "2" | "4096" | "ultra" | "ultra4096" => preset = Some(ShadowPreset::Ultra4096),
+            "1536" | "med" | "medium" => preset = Some(ShadowPreset::Med1536),
+            "soft0" | "soft2" | "sharp" => soft_mode = Some(2),
+            "soft1" | "soft7" => soft_mode = Some(7),
+            "soft2_pcss" | "soft11" => soft_mode = Some(11),
+            "soft3" | "soft12" => soft_mode = Some(12),
+            _ => return None,
+        }
+    }
+    if cheap {
+        Some((None, soft_mode))
+    } else if preset.is_some() {
+        Some((preset, soft_mode))
+    } else if soft_mode.is_some() {
+        Some((None, soft_mode))
+    } else {
+        None
+    }
+}
+
+/// Parses `VICTORY_FIX_SHADOW_CHEAP` (`"1"`/`"on"`/`"true"`/`"cheap"` + optional `,soft2`/`,soft7`/`,soft11`/`,soft12`).
+pub fn parse_fix_shadow_cheap(spec: &str) -> Option<(Option<ShadowPreset>, Option<u32>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let mut soft_mode: Option<u32> = None;
+    for tok in trimmed.split([',', '+']) {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        match t.as_str() {
+            "1" | "on" | "true" | "cheap" | "twin" | "twins" => {}
+            "soft0" | "soft2" | "sharp" => soft_mode = Some(2),
+            "soft1" | "soft7" => soft_mode = Some(7),
+            "soft2_pcss" | "soft11" => soft_mode = Some(11),
+            "soft3" | "soft12" => soft_mode = Some(12),
+            _ => return None,
+        }
+    }
+    Some((None, soft_mode))
+}
+
+/// Parses `VICTORY_B4_SHADOW_FIX` (default OFF `0`/unset):
+/// - `"1"` / `"on"` / `"true"` / `"1536"` -> `Some((ShadowPreset::Med1536, 7))`:
+///   upgrades stock `1024`/`1280` raster cascade atlas to native Tier 0 (`1536x6144` primary +
+///   `768x3072` secondary, `2.25x` texels over Series S `1024` at ~56% of `2048` cost, `0` shader
+///   cache invalidation) and switches `g_ShadowSoftFilterMode` (`+0x84ddd54`) from `11` (coarse
+///   dithered PCSS) to `7` (smooth PCF) alongside full depth-twin reverse sync.
+/// - `"2048"` / `"high"` -> `Some((ShadowPreset::High2048, 7))`
+/// - `"4096"` / `"ultra"` -> `Some((ShadowPreset::Ultra4096, 7))`
+/// - Optional `,soft2`/`,soft7`/`,soft11`/`,soft12` suffix overrides soft filter mode.
+pub fn parse_b4_shadow_fix(spec: &str) -> Option<(ShadowPreset, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let mut preset = ShadowPreset::Med1536;
+    let mut soft_mode = 7u32;
+    let mut valid_any = false;
+    for tok in trimmed.split([',', '+']) {
+        let t = tok.trim().to_ascii_lowercase();
+        if t.is_empty() {
+            continue;
+        }
+        match t.as_str() {
+            "1" | "on" | "true" | "1536" | "med" | "medium" => {
+                preset = ShadowPreset::Med1536;
+                valid_any = true;
+            }
+            "2048" | "high" => {
+                preset = ShadowPreset::High2048;
+                valid_any = true;
+            }
+            "4096" | "ultra" | "ultra4096" => {
+                preset = ShadowPreset::Ultra4096;
+                valid_any = true;
+            }
+            "soft0" | "soft2" | "sharp" => {
+                soft_mode = 2;
+                valid_any = true;
+            }
+            "soft1" | "soft7" => {
+                soft_mode = 7;
+                valid_any = true;
+            }
+            "soft2_pcss" | "soft11" => {
+                soft_mode = 11;
+                valid_any = true;
+            }
+            "soft3" | "soft12" => {
+                soft_mode = 12;
+                valid_any = true;
+            }
+            _ => return None,
+        }
+    }
+    valid_any.then_some((preset, soft_mode))
+}
+
+/// Reads `VICTORY_B4_SHADOW_FIX` (default OFF `None`), logging once when enabled.
+pub fn asked_b4_shadow_fix() -> Option<(ShadowPreset, u32)> {
+    static CHOICE: std::sync::OnceLock<Option<(ShadowPreset, u32)>> = std::sync::OnceLock::new();
+    *CHOICE.get_or_init(|| {
+        let spec = std::env::var("VICTORY_B4_SHADOW_FIX").ok()?;
+        let res = parse_b4_shadow_fix(&spec);
+        if let Some((preset, soft_mode)) = res {
+            tracing::info!(
+                "VICTORY_B4_SHADOW_FIX on: upgrading shadow atlas to {} with smooth PCF soft_mode={}, depth-twin reverse sync, inv_res sync, and half-flag-aware shadow_res tracking",
+                preset.label(),
+                soft_mode
+            );
+        }
+        res
+    })
+}
+
+/// Reads `VICTORY_FIX_SHADOW_MOSAIC` (or `VICTORY_FIX_SHADOW_CHEAP` fallback; `None` when unset or `0`).
+pub fn asked_fix_shadow_mosaic() -> Option<(Option<ShadowPreset>, Option<u32>)> {
+    if let Ok(spec) = std::env::var("VICTORY_FIX_SHADOW_MOSAIC") {
+        let res = parse_fix_shadow_mosaic(&spec);
+        if res.is_some() {
+            return res;
+        }
+        let t = spec.trim();
+        if !t.is_empty()
+            && t != "0"
+            && !t.eq_ignore_ascii_case("off")
+            && !t.eq_ignore_ascii_case("false")
+            && !t.eq_ignore_ascii_case("stock")
+        {
+            eprintln!(
+                "VIctory: VICTORY_FIX_SHADOW_MOSAIC={spec}: expected 0 (off), cheap (0-cost twin sync), 1/2048 (tier 2), 2/4096 (tier 3), optionally +soft2/+soft7/+soft11/+soft12"
+            );
+        }
+    }
+    if let Ok(cheap_spec) = std::env::var("VICTORY_FIX_SHADOW_CHEAP") {
+        let res = parse_fix_shadow_cheap(&cheap_spec);
+        if res.is_none() {
+            let t = cheap_spec.trim();
+            if !t.is_empty()
+                && t != "0"
+                && !t.eq_ignore_ascii_case("off")
+                && !t.eq_ignore_ascii_case("false")
+                && !t.eq_ignore_ascii_case("stock")
+            {
+                eprintln!(
+                    "VIctory: VICTORY_FIX_SHADOW_CHEAP={cheap_spec}: expected 0 (off) or 1/cheap, optionally +soft2/+soft7/+soft11/+soft12"
+                );
+            }
+        }
+        return res;
+    }
+    None
 }
 
 /// Reads `VICTORY_LOW_SHADOWS`. `None` if unset, `0`, or unrecognized (logged).
@@ -266,21 +478,98 @@ pub fn asked_low_iter_tier() -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "low" | "off"))
 }
 
-/// Parses `VICTORY_STREAM_POOL_MB` (`1536..=6224` MiB, rounded to 16 MiB;
-/// stock Series S = `3977` MiB, stock Series X = `6236` MiB).
+/// Parses `VICTORY_STREAM_POOL_MB` (`1536..=6240` MiB, rounded down to 16 MiB;
+/// stock Series S = `3977` MiB, stock Series X = `6236` MiB -> `6224` MiB aligned).
 pub fn parse_stream_pool_mb(spec: &str) -> Option<u32> {
     let s = spec.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" {
         return None;
     }
     let mb = s.parse::<u32>().ok()?;
-    if !(1536..=6224).contains(&mb) {
+    if !(1536..=6240).contains(&mb) {
         return None;
     }
     Some(mb & !15)
 }
 
-/// Reads `VICTORY_STREAM_POOL_MB` (physical streaming pool budget in MiB, `1536..=6224`).
+/// Stock RAGE 9 physical streaming pool budgets (`sub_142479690`, `qword_149C3E060`).
+pub const STREAM_POOL_STOCK_SX_MB: u32 = 6236;
+pub const STREAM_POOL_STOCK_SS_MB: u32 = 3977;
+
+/// Resolved physical streaming-pool patch request from `VICTORY_STREAM_POOL_MB`
+/// and `VICTORY_W5_PC_POOLS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamPoolRequest {
+    /// Explicit `VICTORY_STREAM_POOL_MB` override (16 MiB-aligned).
+    Explicit {
+        requested_mb: u32,
+        aligned_mb: u32,
+        overrode_preset: Option<PcPoolsPreset>,
+    },
+    /// Preset selected via `VICTORY_W5_PC_POOLS`.
+    Preset(PcPoolsPreset),
+    /// Neither set (`0` / `stock` / unset): stock console budget kept untouched.
+    Skipped,
+}
+
+impl StreamPoolRequest {
+    /// Pure resolver for `VICTORY_STREAM_POOL_MB` (wins) over `VICTORY_W5_PC_POOLS`.
+    pub fn resolve(raw_pool_mb: Option<&str>, raw_w5_preset: Option<&str>) -> Self {
+        let preset = raw_w5_preset.and_then(PcPoolsPreset::parse);
+        if let Some(raw) = raw_pool_mb
+            && let Some(aligned_mb) = parse_stream_pool_mb(raw)
+        {
+            let requested_mb = raw.trim().parse::<u32>().unwrap_or(aligned_mb);
+            return Self::Explicit {
+                requested_mb,
+                aligned_mb,
+                overrode_preset: preset,
+            };
+        }
+        match preset {
+            Some(p) => Self::Preset(p),
+            None => Self::Skipped,
+        }
+    }
+
+    pub const fn target_mb(self) -> Option<u32> {
+        match self {
+            Self::Explicit { aligned_mb, .. } => Some(aligned_mb),
+            Self::Preset(p) => Some(p.stream_pool_mb()),
+            Self::Skipped => None,
+        }
+    }
+
+    /// Whether patching `STREAM_POOL_BUDGET_SS` uses the `cmovnz`-NOP path (`> 3968` MiB)
+    /// so Series S inherits the full 64-bit `r11` budget loaded at `STREAM_POOL_BUDGET_SX`.
+    pub const fn series_s_inherits_sx_r11(self) -> bool {
+        match self.target_mb() {
+            Some(mb) => (mb & !15) > STREAM_POOL_SS_MAX_MB,
+            None => false,
+        }
+    }
+}
+
+/// Mirrors `apps/victory/src/run.rs` effective console selection (`1920x1080` without
+/// `VICTORY_SERIES_X_1080P=1` runs as `series-s`) for clear streaming-pool patch diagnostics.
+pub fn stream_pool_target_profile(
+    menu_output: Option<&str>,
+    sx_1080: bool,
+    console_env: Option<&str>,
+) -> &'static str {
+    match menu_output.map(str::trim) {
+        Some("1280x720") => "series-s",
+        Some("1920x1080") if sx_1080 => "series-x",
+        Some("1920x1080") => "series-s",
+        Some("2560x1440" | "3840x2160") => "series-x",
+        _ => match console_env.map(str::trim) {
+            Some(c) if c.eq_ignore_ascii_case("series-s") => "series-s",
+            _ => "series-x",
+        },
+    }
+}
+
+/// Reads `VICTORY_STREAM_POOL_MB` (physical streaming pool budget in MiB, `1536..=6240`).
 pub fn asked_stream_pool_mb() -> Option<u32> {
     let spec = std::env::var("VICTORY_STREAM_POOL_MB").ok()?;
     let trimmed = spec.trim();
@@ -289,9 +578,77 @@ pub fn asked_stream_pool_mb() -> Option<u32> {
     }
     let val = parse_stream_pool_mb(trimmed);
     if val.is_none() {
-        eprintln!("VIctory: VICTORY_STREAM_POOL_MB={spec}: expected 0/stock or MiB 1536..=6224");
+        eprintln!("VIctory: VICTORY_STREAM_POOL_MB={spec}: expected 0/stock or MiB 1536..=6240");
     }
     val
+}
+
+/// Zero-visual-loss PC physical streaming pool preset (`VICTORY_W5_PC_POOLS`, default `0`/off).
+///
+/// Trims only the passive Xbox Series X unified-memory sector residency cache in
+/// `qword_149C3E060` (`sub_142479690` at `+0x24796bc`/`+0x24796d3`, stock SX = `6236` MiB)
+/// while keeping all nine per-module streaming sub-budgets (`+0x98d26e0..+0x98d2720`,
+/// `2618` MiB SX sum), `textureStreamingQuality`, LODs, shadows, cascades, reflections,
+/// and lighting untouched. Cold re-streamed sectors hit `BcpackCache` (`~99.99%` warm hit
+/// rate on PC SSD) instead of amplifying host RAM/views and 12 GB VRAM `Host::sweep` churn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcPoolsPreset {
+    /// `4608` MiB (`4.50` GiB): `-1628` MiB (`-26,048` 64 KiB pages) vs SX stock; `+631` MiB above SS (`3977` MiB).
+    Tight4608,
+    /// `4864` MiB (`4.75` GiB): `-1372` MiB (`-21,952` 64 KiB pages) vs SX stock; target for 12 GB VRAM + 32 GB RAM (`<= 9.2` GB VRAM).
+    Vram12Gb4864,
+    /// `5120` MiB (`5.00` GiB): `-1116` MiB (`-17,856` 64 KiB pages) vs SX stock; conservative trim for 12-16 GB VRAM.
+    Balanced5120,
+}
+
+impl PcPoolsPreset {
+    pub fn parse(spec: &str) -> Option<Self> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "" | "0" | "off" | "false" | "stock" => None,
+            "1" | "on" | "true" | "auto" | "12gb" | "4864" => Some(Self::Vram12Gb4864),
+            "2" | "tight" | "4608" | "4.5gb" => Some(Self::Tight4608),
+            "3" | "balanced" | "5120" | "5gb" => Some(Self::Balanced5120),
+            _ => None,
+        }
+    }
+
+    pub const fn stream_pool_mb(self) -> u32 {
+        match self {
+            Self::Tight4608 => 4608,
+            Self::Vram12Gb4864 => 4864,
+            Self::Balanced5120 => 5120,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tight4608 => "4608 MiB (4.50 GiB tight 12 GB VRAM)",
+            Self::Vram12Gb4864 => "4864 MiB (4.75 GiB 12 GB VRAM + 32 GB RAM)",
+            Self::Balanced5120 => "5120 MiB (5.00 GiB balanced)",
+        }
+    }
+}
+
+/// Reads `VICTORY_W5_PC_POOLS` (`0`/unset = off, `1`/`12gb` = `4864` MiB,
+/// `2`/`tight` = `4608` MiB, `3`/`balanced` = `5120` MiB).
+pub fn asked_w5_pc_pools() -> Option<PcPoolsPreset> {
+    let spec = std::env::var("VICTORY_W5_PC_POOLS").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let preset = PcPoolsPreset::parse(trimmed);
+    if preset.is_none() {
+        eprintln!(
+            "VIctory: VICTORY_W5_PC_POOLS={spec}: expected 0/off/stock, 1/12gb/4864, 2/tight/4608, or 3/balanced/5120"
+        );
+    }
+    preset
 }
 
 /// Parses `VICTORY_WORLD_DIST_SCALE` (`0.20..1.0`, stock = `1.0`; scales all 3 squared world LOD distances).
@@ -317,25 +674,31 @@ pub fn asked_world_dist_scale() -> Option<f32> {
     val
 }
 
-/// Parses `VICTORY_SHADOW_CASCADES` (`1..=3`, stock = `4`).
+/// Maximum Series S physical streaming pool budget representable directly by `mov r9d, imm32`
+/// (`+0x24796d3`, 16 MiB-aligned below 4 GiB; stock Series S = `3977` MiB). Above this threshold,
+/// [`stream_pool_budget_ss_code`] NOPs out `cmovne r11, r9` (`+0x24796e2`) so Series S inherits
+/// the full 64-bit `r11` loaded by [`STREAM_POOL_BUDGET_SX`] without clamping.
+pub const STREAM_POOL_SS_MAX_MB: u32 = 3968;
+
+/// Parses `VICTORY_SHADOW_CASCADES` (`1..=4`, stock = `4`; `0`/`off`/`stock` = unset).
 pub fn parse_shadow_cascades(spec: &str) -> Option<u32> {
     let s = spec.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" || s == "4" {
+    if s.is_empty() || s.eq_ignore_ascii_case("stock") || s.eq_ignore_ascii_case("off") || s == "0" {
         return None;
     }
-    s.parse::<u32>().ok().filter(|&v| (1..=3).contains(&v))
+    s.parse::<u32>().ok().filter(|&v| (1..=4).contains(&v))
 }
 
-/// Reads `VICTORY_SHADOW_CASCADES` (`1..=3`, caps active shadow cascades vs stock `4`).
+/// Reads `VICTORY_SHADOW_CASCADES` (`1..=4`, active shadow cascades; stock = `4`).
 pub fn asked_shadow_cascades() -> Option<u32> {
     let spec = std::env::var("VICTORY_SHADOW_CASCADES").ok()?;
     let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed == "0" || trimmed == "4" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("stock") {
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("stock") {
         return None;
     }
     let val = parse_shadow_cascades(trimmed);
     if val.is_none() {
-        eprintln!("VIctory: VICTORY_SHADOW_CASCADES={spec}: expected 0/4/stock or 1..=3");
+        eprintln!("VIctory: VICTORY_SHADOW_CASCADES={spec}: expected 0/stock or 1..=4");
     }
     val
 }
@@ -346,6 +709,110 @@ pub fn asked_rt_pool_low() -> bool {
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "low" | "true"))
 }
+
+/// Minimum & maximum worker counts for `sysTaskManager` Scheduler 0 (`[LIM-04]`, stock `8`).
+pub const TASKSCHED_0_MIN_WORKERS: u32 = 2;
+pub const TASKSCHED_0_MAX_WORKERS: u32 = 32;
+/// Minimum & maximum worker counts for `sysTaskManager` Scheduler 1 (`[LIM-04]`, stock `5`).
+pub const TASKSCHED_1_MIN_WORKERS: u32 = 1;
+pub const TASKSCHED_1_MAX_WORKERS: u32 = 32;
+
+/// Parses `VICTORY_TASKSCHED_WORKERS` (`[LIM-04]`):
+/// - `""`, `"0"`, `"0,0"`, `"off"`, `"false"`, `"stock"` -> `None` (default off; stock `8, 5` untouched).
+/// - `"<sched0>,<sched1>"` (e.g. `"4,2"` or `"10,4"`): hard-clamped to
+///   `sched0 in 2..=32` and `sched1 in 1..=32`.
+///
+/// Both `sysTaskManager` schedulers dynamically heap-allocate `(numQueues + 1) * 0x6008`
+/// and `workerCount * 0x40` inside `sub_141AD0D60` (`shl rbx, 6; call 0x144D9C160`),
+/// so `2..=32` / `1..=32` cannot overflow static `.bss`.
+pub fn parse_tasksched_workers(spec: &str) -> Option<(u32, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "0,0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let (s0_str, s1_str) = trimmed.split_once(',')?;
+    if s1_str.contains(',') {
+        return None;
+    }
+    let raw_s0 = s0_str.trim().parse::<u32>().ok()?;
+    let raw_s1 = s1_str.trim().parse::<u32>().ok()?;
+    if raw_s0 == 0 && raw_s1 == 0 {
+        return None;
+    }
+    let sched0 = raw_s0.clamp(TASKSCHED_0_MIN_WORKERS, TASKSCHED_0_MAX_WORKERS);
+    let sched1 = raw_s1.clamp(TASKSCHED_1_MIN_WORKERS, TASKSCHED_1_MAX_WORKERS);
+    Some((sched0, sched1))
+}
+
+/// Reads `VICTORY_TASKSCHED_WORKERS` (`0`/unset = stock `8, 5`; `"<sched0>,<sched1>"` clamped `2..=32`, `1..=32`).
+pub fn asked_tasksched_workers() -> Option<(u32, u32)> {
+    let spec = std::env::var("VICTORY_TASKSCHED_WORKERS").ok()?;
+    let trimmed = spec.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed == "0,0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("stock")
+    {
+        return None;
+    }
+    let Some((sched0, sched1)) = parse_tasksched_workers(trimmed) else {
+        eprintln!(
+            "VIctory: VICTORY_TASKSCHED_WORKERS={spec}: expected 0/off or <sched0>,<sched1> (clamped to 2..=32, 1..=32)"
+        );
+        return None;
+    };
+    if let Some((a, b)) = trimmed.split_once(',')
+        && let (Ok(raw0), Ok(raw1)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
+        && (raw0 != sched0 || raw1 != sched1)
+    {
+        eprintln!(
+            "VIctory: VICTORY_TASKSCHED_WORKERS={spec} clamped from ({raw0},{raw1}) to ({sched0},{sched1})"
+        );
+        tracing::warn!(
+            requested_sched0 = raw0,
+            requested_sched1 = raw1,
+            clamped_sched0 = sched0,
+            clamped_sched1 = sched1,
+            "engine: VICTORY_TASKSCHED_WORKERS clamped into safe bounds (2..=32, 1..=32)"
+        );
+    }
+    Some((sched0, sched1))
+}
+
+/// Parses `VICTORY_TASKSCHED_KEEP_LINKED` (`[LIM-04]`, `0`/unset = `false`; `1`/`on`/`true` = `true`).
+pub fn parse_tasksched_keep_linked(spec: &str) -> bool {
+    matches!(
+        spec.trim().to_ascii_lowercase().as_str(),
+        "1" | "on" | "true"
+    )
+}
+
+/// Reads `VICTORY_TASKSCHED_KEEP_LINKED` (`0`/unset = stock unlink; `1` = NOP `call +0x221c4f0` at `+0x21b78e8`).
+pub fn asked_tasksched_keep_linked() -> bool {
+    std::env::var("VICTORY_TASKSCHED_KEEP_LINKED")
+        .ok()
+        .is_some_and(|v| parse_tasksched_keep_linked(&v))
+}
+
+/// Re-exported `[LIM-09]` `VICTORY_CAP_FENCE_SPIN` parser (`0`/unset = OFF; `N` clamped `1..=1000`).
+///
+/// Ground truth (`dumpbin /DISASM:BYTES` of `0x144FB0AD0..0x144FB0E84`):
+/// native `WaitForQueueFence` has NO `0x000003E8` (`1000`) `.text` spin-count immediate —
+/// its `spin_only != 0` branch (`+0x4fb0bd0..+0x4fb0c2f`) loops infinitely over `monitorx`
+/// (`+0x4fb0bd7`), `mwaitx` (`+0x4fb0c00`, patched to `pause; nop` on Intel), and `Sleep(0)`
+/// (`+0x4fb0c22: E8 69 02 00 00 -> +0x4fb0e90`), while its `spin_only == 0` branch executes
+/// `+0x4fb0d89 = B9 01 00 00 00` (`mov ecx, 1`) and `+0x4fb0d8e = E8 0D DF 97 FB` (`Sleep(1)`).
+/// `VICTORY_CAP_FENCE_SPIN` is therefore enforced cleanly via the shared `+0x4fb0ad0`
+/// `FENCE_WAIT_HOOK` skip-detour in [`crate::rage_hook`] (zero duplicate hooks).
+pub use crate::rage_hook::parse_cap_fence_spin;
 
 /// Verified image RVA of the `u32[4]` shadow map resolution table
 /// `[1536, 1280, 2048, 4096]` in `game_scarlett_master.exe` `1.0.2.1`.
@@ -437,6 +904,9 @@ pub fn shadow_res_code(preset: ShadowPreset) -> Vec<u8> {
         }
         ShadowPreset::High2048 => {
             code[12..19].copy_from_slice(&[0xba, 0x02, 0x00, 0x00, 0x00, 0x89, 0xd0]);
+        }
+        ShadowPreset::Ultra4096 => {
+            code[12..19].copy_from_slice(&[0xba, 0x03, 0x00, 0x00, 0x00, 0x89, 0xd0]);
         }
         ShadowPreset::UltraLow1024 => {
             // mov edx, 1 ; jmp +0x0b (19 + 11 = 30 -> +0x1ce8bce)
@@ -728,6 +1198,52 @@ pub const RT_BVH_POOL_TIER: Site = Site {
     ],
 };
 
+/// `+0x6188d28`..`+0x6188d40` (`game_scarlett_master.exe` `1.0.2.1`, `.rdata`):
+/// `sysTaskManager` Scheduler 0 static init descriptor passed via `rdx` at `+0x221ee77`
+/// to `0x582cab0 -> 0x1ad0d60` (`numQueues = 6`, `workerCount = 8` at `+0x6188d2c`,
+/// `priority = 2`, `pad = 0`, `affinityTablePtr = NULL`).
+pub const TASKSCHED_DESC_0: Site = Site {
+    at: 0x6188d28,
+    what: "sysTaskManager Scheduler 0 worker descriptor",
+    bytes: &[
+        0x06, 0x00, 0x00, 0x00, // +0x00 (+0x6188d28): numQueues = 6
+        0x08, 0x00, 0x00, 0x00, // +0x04 (+0x6188d2c): workerCount = 8
+        0x02, 0x00, 0x00, 0x00, // +0x08 (+0x6188d30): priority = 2
+        0x00, 0x00, 0x00, 0x00, // +0x0c (+0x6188d34): pad = 0
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // +0x10 (+0x6188d38): affinityTablePtr = NULL
+    ],
+};
+
+/// `+0x6188d40`..`+0x6188d58` (`game_scarlett_master.exe` `1.0.2.1`, `.rdata`):
+/// `sysTaskManager` Scheduler 1 static init descriptor passed via `rdx` at `+0x221ee85`
+/// to `0x582cab0 -> 0x1ad0d60` (`numQueues = 6`, `workerCount = 5` at `+0x6188d44`,
+/// `priority = 2`, `pad = 0`, `affinityTablePtr = NULL`).
+pub const TASKSCHED_DESC_1: Site = Site {
+    at: 0x6188d40,
+    what: "sysTaskManager Scheduler 1 worker descriptor",
+    bytes: &[
+        0x06, 0x00, 0x00, 0x00, // +0x00 (+0x6188d40): numQueues = 6
+        0x05, 0x00, 0x00, 0x00, // +0x04 (+0x6188d44): workerCount = 5
+        0x02, 0x00, 0x00, 0x00, // +0x08 (+0x6188d48): priority = 2
+        0x00, 0x00, 0x00, 0x00, // +0x0c (+0x6188d4c): pad = 0
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // +0x10 (+0x6188d50): affinityTablePtr = NULL
+    ],
+};
+
+/// Verified image RVA of `sysTaskManager::UnlinkSchedulers` (`0x221c4f0`), called from `+0x21b78e8`.
+pub const TASKSCHED_UNLINK_CALL_TARGET_RVA: usize = 0x221c4f0;
+
+/// `+0x21b78e8`..`+0x21b78ed` (`game_scarlett_master.exe` `1.0.2.1`):
+/// 5-byte `call +0x221c4f0` (`0x21b78e8 + 5 + 0x00064c03 == 0x221c4f0`) that severs the
+/// bidirectional work-stealing link between `Scheduler 0` and `Scheduler 1` after boot.
+pub const TASKSCHED_UNLINK_CALL: Site = Site {
+    at: 0x21b78e8,
+    what: "sysTaskManager Scheduler 0<->1 work-stealing unlink call",
+    bytes: &[
+        0xe8, 0x03, 0x4c, 0x06, 0x00, // call +0x221c4f0
+    ],
+};
+
 /// Replacement bytes for [`RING_INIT_GUARD_CAVE`] (`26` bytes):
 /// skips `sub_140122190` on Frame 0 while `qword_1477AE318 == 0 || qword_1477AE348 == 0`,
 /// otherwise tail-calls directly into `sub_140122190` with zero register or stack overhead.
@@ -772,11 +1288,23 @@ pub fn stream_pool_budget_sx_code(mb: u32) -> Vec<u8> {
     code
 }
 
-/// Replacement bytes for [`STREAM_POOL_BUDGET_SS`]: sets `r9d = mb.min(3968) << 20` (16 MiB-aligned).
+/// Replacement bytes for [`STREAM_POOL_BUDGET_SS`] (`19` bytes):
+/// - For `(mb & !15) <= STREAM_POOL_SS_MAX_MB` (`<= 3968` MiB), writes `(mb & !15) << 20` into `mov r9d, imm32`
+///   and keeps `cmovne r11, r9`.
+/// - For `(mb & !15) > STREAM_POOL_SS_MAX_MB` (`>= 3984` MiB), replaces `cmovne r11, r9` (`[15..19]`) with a
+///   flag-preserving 4-byte NOP (`0f 1f 40 00`) so Series S inherits the full 64-bit `r11` loaded by
+///   [`STREAM_POOL_BUDGET_SX`] (`+0x24796bc`) without clamping (`R-b7` fix).
 pub fn stream_pool_budget_ss_code(mb: u32) -> Vec<u8> {
-    let bytes = (mb.min(3968) & !15) << 20;
+    let aligned_mb = mb & !15;
     let mut code = STREAM_POOL_BUDGET_SS.bytes.to_vec();
-    code[2..6].copy_from_slice(&bytes.to_le_bytes());
+    if aligned_mb <= STREAM_POOL_SS_MAX_MB {
+        let bytes = aligned_mb << 20;
+        code[2..6].copy_from_slice(&bytes.to_le_bytes());
+    } else {
+        let fallback = STREAM_POOL_SS_MAX_MB << 20;
+        code[2..6].copy_from_slice(&fallback.to_le_bytes());
+        code[15..19].copy_from_slice(&[0x0f, 0x1f, 0x40, 0x00]);
+    }
     code
 }
 
@@ -809,7 +1337,7 @@ fn world_lod_dist_scale_code_with_disp(scale: f32, table_disp: i32) -> Vec<u8> {
     code
 }
 
-/// Replacement bytes for [`SHADOW_CASCADE_COUNT`]: writes `count` (`1..=3`) instead of `4`.
+/// Replacement bytes for [`SHADOW_CASCADE_COUNT`]: writes `count` (`1..=4`, stock `4`).
 pub fn shadow_cascade_count_code(count: u32) -> Vec<u8> {
     let mut code = SHADOW_CASCADE_COUNT.bytes.to_vec();
     code[6..10].copy_from_slice(&count.to_le_bytes());
@@ -821,6 +1349,30 @@ pub fn rt_bvh_pool_low_code() -> Vec<u8> {
     let mut code = RT_BVH_POOL_TIER.bytes.to_vec();
     code[0..6].copy_from_slice(&[0x31, 0xc9, 0x90, 0x90, 0x90, 0x90]);
     code
+}
+
+/// Replacement bytes for [`TASKSCHED_DESC_0`] (`24` bytes): updates `workerCount` (`+0x6188d2c`),
+/// hard-clamped to `2..=32`, preserving all surrounding `.rdata` fields.
+pub fn tasksched_desc_0_code(sched0: u32) -> Vec<u8> {
+    let count = sched0.clamp(TASKSCHED_0_MIN_WORKERS, TASKSCHED_0_MAX_WORKERS);
+    let mut code = TASKSCHED_DESC_0.bytes.to_vec();
+    code[4..8].copy_from_slice(&count.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`TASKSCHED_DESC_1`] (`24` bytes): updates `workerCount` (`+0x6188d44`),
+/// hard-clamped to `1..=32`, preserving all surrounding `.rdata` fields.
+pub fn tasksched_desc_1_code(sched1: u32) -> Vec<u8> {
+    let count = sched1.clamp(TASKSCHED_1_MIN_WORKERS, TASKSCHED_1_MAX_WORKERS);
+    let mut code = TASKSCHED_DESC_1.bytes.to_vec();
+    code[4..8].copy_from_slice(&count.to_le_bytes());
+    code
+}
+
+/// Replacement bytes for [`TASKSCHED_UNLINK_CALL`] (`5` bytes): NOPs `call +0x221c4f0` (`void`, dead `rax`)
+/// at `+0x21b78e8` so `Scheduler 0` and `Scheduler 1` keep their bidirectional work-stealing link.
+pub fn tasksched_keep_linked_code() -> Vec<u8> {
+    vec![0x90; TASKSCHED_UNLINK_CALL.bytes.len()]
 }
 
 /// Replacement bytes for [`VOLUMETRIC_RES`]: NOPs out `setg al` (`+16..+19`)
@@ -942,6 +1494,65 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
             Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: low shadows not patched"),
         }
         println!("engine         {} ({}) at title+{offset}: {done:?}", SHADOW_RES.what, preset.label());
+    } else if let Some((preset_opt, soft_mode)) = asked_fix_shadow_mosaic() {
+        if let Some(preset) = preset_opt {
+            let changes = [Change {
+                site: &SHADOW_RES,
+                code: shadow_res_code(preset),
+            }];
+            // SAFETY: the caller's promise.
+            let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+            record_status("VICTORY_ENGINE_STATUS_FIX_SHADOW_MOSAIC", done);
+            let offset = format!("{:#x}", SHADOW_RES.at);
+            match done {
+                Patched::Done => tracing::info!(
+                    site = %offset,
+                    preset = preset.label(),
+                    width = preset.width_px(),
+                    soft_mode = ?soft_mode,
+                    "engine: [NIGHT:B4] shadow mosaic atlas resolution upgraded (VICTORY_FIX_SHADOW_MOSAIC)"
+                ),
+                Patched::Differs | Patched::Withheld => tracing::warn!(site = %offset, "engine: [NIGHT:B4] shadow mosaic patch skipped (bytes differ)"),
+                Patched::Failed(why) => tracing::warn!(site = %offset, why, "engine: [NIGHT:B4] shadow mosaic patch failed"),
+            }
+            println!("engine         [NIGHT:B4] {} ({}) at title+{offset}: {done:?}", SHADOW_RES.what, preset.label());
+        } else if let Some((preset, soft_mode)) = asked_b4_shadow_fix() {
+            let changes = [Change {
+                site: &SHADOW_RES,
+                code: shadow_res_code(preset),
+            }];
+            // SAFETY: the caller's promise.
+            let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+            record_status("VICTORY_ENGINE_STATUS_B4_SHADOW_FIX", done);
+            let offset = format!("{:#x}", SHADOW_RES.at);
+            println!(
+                "engine         [B4_SHADOW_FIX] {} ({}, soft_mode={soft_mode}) at title+{offset}: {done:?}",
+                SHADOW_RES.what,
+                preset.label()
+            );
+        } else {
+            tracing::info!(
+                soft_mode = ?soft_mode,
+                "engine: [NIGHT:B4] cheap depth-twin plane sync enabled (0 shader diff, 0 atlas resize)"
+            );
+            println!(
+                "engine         [NIGHT:B4] cheap depth-twin plane sync (0 shader diff, stock atlas, soft_mode={soft_mode:?})"
+            );
+        }
+    } else if let Some((preset, soft_mode)) = asked_b4_shadow_fix() {
+        let changes = [Change {
+            site: &SHADOW_RES,
+            code: shadow_res_code(preset),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_B4_SHADOW_FIX", done);
+        let offset = format!("{:#x}", SHADOW_RES.at);
+        println!(
+            "engine         [B4_SHADOW_FIX] {} ({}, soft_mode={soft_mode}) at title+{offset}: {done:?}",
+            SHADOW_RES.what,
+            preset.label()
+        );
     }
 
     if asked_low_volumetric() {
@@ -1144,7 +1755,98 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         println!("engine         {} (0/low) at title+{:#x}: {done:?}", SUBSYSTEM_ITER_TIER.what, SUBSYSTEM_ITER_TIER.at);
     }
 
-    if let Some(mb) = asked_stream_pool_mb() {
+    let raw_pool_env = std::env::var("VICTORY_STREAM_POOL_MB").ok();
+    let explicit_pool_mb = asked_stream_pool_mb();
+    let w5_pc_pools = asked_w5_pc_pools();
+    let sx_1080 = std::env::var_os("VICTORY_SERIES_X_1080P").is_some_and(|v| v == "1");
+    let menu_output = std::env::var("VICTORY_MENU_OUTPUT").ok();
+    let console_env = std::env::var("VICTORY_CONSOLE").ok();
+    let pool_profile = stream_pool_target_profile(
+        menu_output.as_deref(),
+        sx_1080,
+        console_env.as_deref(),
+    );
+    let stock_profile_mb = if pool_profile == "series-s" {
+        STREAM_POOL_STOCK_SS_MB
+    } else {
+        STREAM_POOL_STOCK_SX_MB
+    };
+    let patch_status_label = |done: Patched| -> &'static str {
+        match done {
+            Patched::Done => "Done",
+            Patched::Differs => "Differs",
+            Patched::Withheld => "Withheld",
+            Patched::Failed(_) => "Failed",
+        }
+    };
+    if let Some(mb) = explicit_pool_mb {
+        let aligned_mb = mb & !15;
+        let requested_mb = raw_pool_env
+            .as_deref()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(aligned_mb);
+        if let Some(preset) = w5_pc_pools {
+            tracing::info!(
+                explicit_mb = aligned_mb,
+                w5_preset = preset.label(),
+                "VICTORY_STREAM_POOL_MB overrides VICTORY_W5_PC_POOLS"
+            );
+        }
+        let changes = [
+            Change {
+                site: &STREAM_POOL_BUDGET_SX,
+                code: stream_pool_budget_sx_code(aligned_mb),
+            },
+            Change {
+                site: &STREAM_POOL_BUDGET_SS,
+                code: stream_pool_budget_ss_code(aligned_mb),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_STREAM_POOL_MB", done);
+        if w5_pc_pools.is_some() {
+            record_status("VICTORY_ENGINE_STATUS_W5_PC_POOLS", done);
+        }
+        let status = patch_status_label(done);
+        let ss_inherits_sx = aligned_mb > STREAM_POOL_SS_MAX_MB;
+        tracing::info!(
+            source = "VICTORY_STREAM_POOL_MB",
+            profile = pool_profile,
+            requested_mb,
+            old_mb = stock_profile_mb,
+            new_mb = aligned_mb,
+            old_sx_mb = STREAM_POOL_STOCK_SX_MB,
+            old_ss_mb = STREAM_POOL_STOCK_SS_MB,
+            ss_inherits_sx,
+            sx_rva = format_args!("{:#x}", STREAM_POOL_BUDGET_SX.at),
+            ss_rva = format_args!("{:#x}", STREAM_POOL_BUDGET_SS.at),
+            status,
+            "engine: physical streaming pool patch outcome"
+        );
+        match done {
+            Patched::Done => {}
+            Patched::Differs | Patched::Withheld => tracing::warn!(
+                profile = pool_profile,
+                requested_mb,
+                new_mb = aligned_mb,
+                status,
+                "engine: VICTORY_STREAM_POOL_MB not patched (bytes differ; another build?)"
+            ),
+            Patched::Failed(why) => tracing::warn!(
+                profile = pool_profile,
+                requested_mb,
+                new_mb = aligned_mb,
+                why,
+                "engine: VICTORY_STREAM_POOL_MB patch failed"
+            ),
+        }
+        println!(
+            "engine         Series X/S physical streaming pool budget ({aligned_mb} MiB, profile={pool_profile}, stock={stock_profile_mb} MiB) at title+{:#x}/{:#x}: {done:?}",
+            STREAM_POOL_BUDGET_SX.at, STREAM_POOL_BUDGET_SS.at
+        );
+    } else if let Some(preset) = w5_pc_pools {
+        let mb = preset.stream_pool_mb();
         let changes = [
             Change {
                 site: &STREAM_POOL_BUDGET_SX,
@@ -1157,10 +1859,58 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         ];
         // SAFETY: the caller's promise.
         let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_W5_PC_POOLS", done);
         record_status("VICTORY_ENGINE_STATUS_STREAM_POOL_MB", done);
+        let status = patch_status_label(done);
+        tracing::info!(
+            source = "VICTORY_W5_PC_POOLS",
+            preset = preset.label(),
+            profile = pool_profile,
+            requested_mb = mb,
+            old_mb = stock_profile_mb,
+            new_mb = mb,
+            old_sx_mb = STREAM_POOL_STOCK_SX_MB,
+            old_ss_mb = STREAM_POOL_STOCK_SS_MB,
+            ss_inherits_sx = mb > STREAM_POOL_SS_MAX_MB,
+            sx_rva = format_args!("{:#x}", STREAM_POOL_BUDGET_SX.at),
+            ss_rva = format_args!("{:#x}", STREAM_POOL_BUDGET_SS.at),
+            status,
+            "engine: physical streaming pool patch outcome"
+        );
+        match done {
+            Patched::Done => tracing::info!(
+                preset = preset.label(),
+                mb,
+                "engine: VICTORY_W5_PC_POOLS active (zero-visual-loss physical streaming cache cap)"
+            ),
+            Patched::Differs | Patched::Withheld => tracing::warn!(
+                preset = preset.label(),
+                "engine: VICTORY_W5_PC_POOLS not patched (bytes differ; another build?)"
+            ),
+            Patched::Failed(why) => tracing::warn!(
+                preset = preset.label(),
+                why,
+                "engine: VICTORY_W5_PC_POOLS failed"
+            ),
+        }
         println!(
-            "engine         Series X/S physical streaming pool budget ({mb} MiB) at title+{:#x}/{:#x}: {done:?}",
-            STREAM_POOL_BUDGET_SX.at, STREAM_POOL_BUDGET_SS.at
+            "engine         W5 PC physical streaming pool preset ({}) at title+{:#x}/{:#x}: {done:?}",
+            preset.label(),
+            STREAM_POOL_BUDGET_SX.at,
+            STREAM_POOL_BUDGET_SS.at
+        );
+    } else {
+        tracing::info!(
+            source = "stock",
+            raw_env = ?raw_pool_env,
+            profile = pool_profile,
+            requested_mb = 0u32,
+            old_mb = stock_profile_mb,
+            new_mb = stock_profile_mb,
+            old_sx_mb = STREAM_POOL_STOCK_SX_MB,
+            old_ss_mb = STREAM_POOL_STOCK_SS_MB,
+            status = "Skipped",
+            "engine: physical streaming pool patch outcome (using stock budget)"
         );
     }
 
@@ -1201,6 +1951,75 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
         record_status("VICTORY_ENGINE_STATUS_RT_POOL_LOW", done);
         println!("engine         {} (tier 0) at title+{:#x}: {done:?}", RT_BVH_POOL_TIER.what, RT_BVH_POOL_TIER.at);
     }
+
+    if let Some((sched0, sched1)) = asked_tasksched_workers() {
+        let changes = [
+            Change {
+                site: &TASKSCHED_DESC_0,
+                code: tasksched_desc_0_code(sched0),
+            },
+            Change {
+                site: &TASKSCHED_DESC_1,
+                code: tasksched_desc_1_code(sched1),
+            },
+        ];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_TASKSCHED_WORKERS", done);
+        match done {
+            Patched::Done => tracing::info!(
+                sched0,
+                sched1,
+                desc0_rva = format_args!("{:#x}", TASKSCHED_DESC_0.at),
+                desc1_rva = format_args!("{:#x}", TASKSCHED_DESC_1.at),
+                "engine: patched sysTaskManager Scheduler 0/1 worker counts"
+            ),
+            Patched::Differs | Patched::Withheld => tracing::warn!(
+                sched0,
+                sched1,
+                "engine: sysTaskManager Scheduler 0/1 descriptors not patched (bytes differ; another build?)"
+            ),
+            Patched::Failed(why) => tracing::warn!(
+                sched0,
+                sched1,
+                why,
+                "engine: sysTaskManager Scheduler 0/1 descriptors patch failed"
+            ),
+        }
+        println!(
+            "engine         sysTaskManager workers ({sched0},{sched1} vs stock 8,5) at title+{:#x}/{:#x}: {done:?}",
+            TASKSCHED_DESC_0.at, TASKSCHED_DESC_1.at
+        );
+    }
+
+    if asked_tasksched_keep_linked() {
+        let changes = [Change {
+            site: &TASKSCHED_UNLINK_CALL,
+            code: tasksched_keep_linked_code(),
+        }];
+        // SAFETY: the caller's promise.
+        let done = unsafe { crate::patch::apply_set(base, size, &changes) };
+        record_status("VICTORY_ENGINE_STATUS_TASKSCHED_KEEP_LINKED", done);
+        match done {
+            Patched::Done => tracing::info!(
+                site = format_args!("{:#x}", TASKSCHED_UNLINK_CALL.at),
+                "engine: NOPed sysTaskManager post-boot scheduler unlink call (keep work-stealing linked)"
+            ),
+            Patched::Differs | Patched::Withheld => tracing::warn!(
+                site = format_args!("{:#x}", TASKSCHED_UNLINK_CALL.at),
+                "engine: sysTaskManager keep-linked patch skipped (bytes differ; another build?)"
+            ),
+            Patched::Failed(why) => tracing::warn!(
+                site = format_args!("{:#x}", TASKSCHED_UNLINK_CALL.at),
+                why,
+                "engine: sysTaskManager keep-linked patch failed"
+            ),
+        }
+        println!(
+            "engine         {} (keep linked) at title+{:#x}: {done:?}",
+            TASKSCHED_UNLINK_CALL.what, TASKSCHED_UNLINK_CALL.at
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1222,7 +2041,59 @@ mod tests {
         assert_eq!(ShadowPreset::parse("1024"), Some(ShadowPreset::UltraLow1024));
         assert_eq!(ShadowPreset::parse("1536"), Some(ShadowPreset::Med1536));
         assert_eq!(ShadowPreset::parse("2048"), Some(ShadowPreset::High2048));
+        assert_eq!(ShadowPreset::parse("4096"), Some(ShadowPreset::Ultra4096));
+        assert_eq!(ShadowPreset::parse("3"), Some(ShadowPreset::Ultra4096));
         assert_eq!(ShadowPreset::parse("bogus"), None);
+
+        assert_eq!(parse_fix_shadow_mosaic(""), None);
+        assert_eq!(parse_fix_shadow_mosaic("0"), None);
+        assert_eq!(parse_fix_shadow_mosaic("off"), None);
+        assert_eq!(parse_fix_shadow_mosaic("cheap"), Some((None, None)));
+        assert_eq!(
+            parse_fix_shadow_mosaic("cheap,soft7"),
+            Some((None, Some(7)))
+        );
+        assert_eq!(parse_fix_shadow_mosaic("soft12"), Some((None, Some(12))));
+        assert_eq!(parse_fix_shadow_cheap("0"), None);
+        assert_eq!(parse_fix_shadow_cheap("1"), Some((None, None)));
+        assert_eq!(parse_fix_shadow_cheap("1,soft7"), Some((None, Some(7))));
+        assert_eq!(
+            parse_fix_shadow_mosaic("1"),
+            Some((Some(ShadowPreset::High2048), None))
+        );
+        assert_eq!(
+            parse_fix_shadow_mosaic("2048"),
+            Some((Some(ShadowPreset::High2048), None))
+        );
+        assert_eq!(
+            parse_fix_shadow_mosaic("2"),
+            Some((Some(ShadowPreset::Ultra4096), None))
+        );
+        assert_eq!(
+            parse_fix_shadow_mosaic("4096,soft7"),
+            Some((Some(ShadowPreset::Ultra4096), Some(7)))
+        );
+        assert_eq!(
+            parse_fix_shadow_mosaic("1+sharp"),
+            Some((Some(ShadowPreset::High2048), Some(2)))
+        );
+        assert_eq!(parse_fix_shadow_mosaic("bogus"), None);
+
+        assert_eq!(parse_b4_shadow_fix(""), None);
+        assert_eq!(parse_b4_shadow_fix("0"), None);
+        assert_eq!(parse_b4_shadow_fix("off"), None);
+        assert_eq!(parse_b4_shadow_fix("1"), Some((ShadowPreset::Med1536, 7)));
+        assert_eq!(parse_b4_shadow_fix("1536"), Some((ShadowPreset::Med1536, 7)));
+        assert_eq!(parse_b4_shadow_fix("2048"), Some((ShadowPreset::High2048, 7)));
+        assert_eq!(parse_b4_shadow_fix("1,soft12"), Some((ShadowPreset::Med1536, 12)));
+        assert_eq!(parse_b4_shadow_fix("2048+sharp"), Some((ShadowPreset::High2048, 2)));
+        assert_eq!(parse_b4_shadow_fix("bogus"), None);
+
+        let u4096 = shadow_res_code(ShadowPreset::Ultra4096);
+        assert_eq!(u4096.len(), SHADOW_RES.bytes.len());
+        assert_eq!(&u4096[..12], &SHADOW_RES.bytes[..12]);
+        assert_eq!(&u4096[12..19], &[0xba, 0x03, 0x00, 0x00, 0x00, 0x89, 0xd0]);
+        assert_eq!(&u4096[19..], &SHADOW_RES.bytes[19..]);
     }
 
     #[test]
@@ -1356,6 +2227,9 @@ mod tests {
             &WORLD_LOD_DIST_SCALE,
             &SHADOW_CASCADE_COUNT,
             &RT_BVH_POOL_TIER,
+            &TASKSCHED_DESC_0,
+            &TASKSCHED_DESC_1,
+            &TASKSCHED_UNLINK_CALL,
         ] {
             let off = rva_to_off(site.at);
             assert_eq!(
@@ -1467,7 +2341,9 @@ mod tests {
         assert_eq!(parse_world_dist_scale("0.60"), Some(0.60));
         assert_eq!(parse_world_dist_scale("1.0"), None);
         assert_eq!(parse_shadow_cascades("2"), Some(2));
-        assert_eq!(parse_shadow_cascades("4"), None);
+        assert_eq!(parse_shadow_cascades("4"), Some(4));
+        assert_eq!(parse_shadow_cascades("5"), None);
+        assert_eq!(parse_shadow_cascades("stock"), None);
 
         assert_eq!(STREAM_POOL_BUDGET_SX.bytes.len(), 10);
         assert_eq!(stream_pool_budget_sx_code(4608).len(), 10);
@@ -1531,5 +2407,290 @@ mod tests {
             assert_eq!(out[3], 0.0, "must not clobber past [rax+8]");
             VirtualFree(mem.cast(), 0, MEM_RELEASE);
         }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn w5_pc_pools_and_rb7_live_x64_exec() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        assert_eq!(PcPoolsPreset::parse(""), None);
+        assert_eq!(PcPoolsPreset::parse("0"), None);
+        assert_eq!(PcPoolsPreset::parse("off"), None);
+        assert_eq!(PcPoolsPreset::parse("false"), None);
+        assert_eq!(PcPoolsPreset::parse("stock"), None);
+        assert_eq!(PcPoolsPreset::parse("1"), Some(PcPoolsPreset::Vram12Gb4864));
+        assert_eq!(PcPoolsPreset::parse("12gb"), Some(PcPoolsPreset::Vram12Gb4864));
+        assert_eq!(PcPoolsPreset::parse("4864"), Some(PcPoolsPreset::Vram12Gb4864));
+        assert_eq!(PcPoolsPreset::parse("2"), Some(PcPoolsPreset::Tight4608));
+        assert_eq!(PcPoolsPreset::parse("tight"), Some(PcPoolsPreset::Tight4608));
+        assert_eq!(PcPoolsPreset::parse("4608"), Some(PcPoolsPreset::Tight4608));
+        assert_eq!(PcPoolsPreset::parse("3"), Some(PcPoolsPreset::Balanced5120));
+        assert_eq!(PcPoolsPreset::parse("balanced"), Some(PcPoolsPreset::Balanced5120));
+        assert_eq!(PcPoolsPreset::parse("5120"), Some(PcPoolsPreset::Balanced5120));
+        assert_eq!(PcPoolsPreset::parse("bogus"), None);
+
+        assert_eq!(PcPoolsPreset::Tight4608.stream_pool_mb(), 4608);
+        assert_eq!(PcPoolsPreset::Vram12Gb4864.stream_pool_mb(), 4864);
+        assert_eq!(PcPoolsPreset::Balanced5120.stream_pool_mb(), 5120);
+
+        // R-b7: stock Series X 6236 MiB parses and aligns cleanly; 1..=4 shadow cascades all encode cleanly.
+        assert_eq!(parse_stream_pool_mb("6236"), Some(6224));
+        assert_eq!(parse_stream_pool_mb("7000"), None);
+        assert_eq!(shadow_cascade_count_code(4), SHADOW_CASCADE_COUNT.bytes);
+        assert_eq!(shadow_cascade_count_code(1)[6..10], 1u32.to_le_bytes());
+
+        // R-b7: <= 3968 MiB keeps `cmovne r11, r9`; > 3968 MiB replaces it with 4-byte flag-preserving NOP.
+        assert_eq!(&stream_pool_budget_ss_code(2560)[15..19], &[0x4d, 0x0f, 0x45, 0xd9]);
+        assert_eq!(&stream_pool_budget_ss_code(4864)[15..19], &[0x0f, 0x1f, 0x40, 0x00]);
+
+        // Synthetic x64 harness authored for tests: loads synthetic sentinel constants,
+        // sets `RFLAGS.ZF` via `test cl, cl`, runs `stream_pool_budget_sx_code(mb)` +
+        // `stream_pool_budget_ss_code(mb)`, and runs a downstream `cmovne r8, r10` to prove
+        // `0f 1f 40 00` preserves `ZF` while leaving `r11` un-clamped on both `cl = 0` and `cl = 1`.
+        let synth_prologue: &[u8] = &[
+            0x57, // push rdi
+            0x48, 0x89, 0xd7, // mov rdi, rdx
+            0xba, 0x11, 0x11, 0x11, 0x11, // mov edx, 0x1111_1111
+            0xb8, 0x22, 0x22, 0x22, 0x22, // mov eax, 0x2222_2222
+            0x41, 0xb8, 0x33, 0x33, 0x33, 0x33, // mov r8d, 0x3333_3333
+            0x41, 0xba, 0x44, 0x44, 0x44, 0x44, // mov r10d, 0x4444_4444
+            0x84, 0xc9, // test cl, cl
+        ];
+        let synth_epilogue: &[u8] = &[
+            0x4d, 0x0f, 0x45, 0xc2, // cmovne r8, r10
+            0x4c, 0x89, 0x1f, // mov [rdi], r11
+            0x48, 0x89, 0x57, 0x08, // mov [rdi+8], rdx
+            0x4c, 0x89, 0x47, 0x10, // mov [rdi+10h], r8
+            0x4c, 0x89, 0xd8, // mov rax, r11
+            0x5f, // pop rdi
+            0xc3, // ret
+        ];
+
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            let f: extern "system" fn(u8, *mut u64) -> u64 = std::mem::transmute(mem);
+
+            for mb in [2560u32, 3968, 4096, 4608, 4864, 5120, 6224] {
+                let mut fn_bytes = Vec::with_capacity(96);
+                fn_bytes.extend_from_slice(synth_prologue);
+                fn_bytes.extend_from_slice(&stream_pool_budget_sx_code(mb));
+                fn_bytes.extend_from_slice(&stream_pool_budget_ss_code(mb));
+                fn_bytes.extend_from_slice(synth_epilogue);
+                std::ptr::copy_nonoverlapping(fn_bytes.as_ptr(), mem, fn_bytes.len());
+
+                let want = u64::from(mb & !15) << 20;
+                let mut out_primary = [0u64; 3];
+                let ret_primary = f(0, out_primary.as_mut_ptr());
+                assert_eq!(ret_primary, want, "primary path r11 mismatch for {mb} MiB");
+                assert_eq!(
+                    out_primary,
+                    [want, 0x1111_1111, 0x3333_3333],
+                    "primary path ZF/sentinel mismatch for {mb} MiB"
+                );
+
+                let mut out_alt = [0u64; 3];
+                let ret_alt = f(1, out_alt.as_mut_ptr());
+                assert_eq!(ret_alt, want, "alt path r11 must not clamp for {mb} MiB");
+                assert_eq!(
+                    out_alt,
+                    [want, 0x2222_2222, 0x4444_4444],
+                    "alt path ZF/sentinel mismatch for {mb} MiB"
+                );
+            }
+
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn lim04_tasksched_workers_and_keep_linked_parsers_clamps_and_sites() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        // Default = OFF (`None` / `false`) for unset, empty, 0, off, false, stock, and malformed inputs.
+        assert_eq!(parse_tasksched_workers(""), None);
+        assert_eq!(parse_tasksched_workers("0"), None);
+        assert_eq!(parse_tasksched_workers("0,0"), None);
+        assert_eq!(parse_tasksched_workers("off"), None);
+        assert_eq!(parse_tasksched_workers("OFF"), None);
+        assert_eq!(parse_tasksched_workers("false"), None);
+        assert_eq!(parse_tasksched_workers("stock"), None);
+        assert_eq!(parse_tasksched_workers("8"), None);
+        assert_eq!(parse_tasksched_workers("8,5,2"), None);
+        assert_eq!(parse_tasksched_workers("abc,def"), None);
+
+        // Valid specs and hard clamps (`sched0 in 2..=32`, `sched1 in 1..=32`).
+        assert_eq!(parse_tasksched_workers("4,2"), Some((4, 2)));
+        assert_eq!(parse_tasksched_workers(" 10 , 4 "), Some((10, 4)));
+        assert_eq!(parse_tasksched_workers("8,5"), Some((8, 5)));
+        assert_eq!(parse_tasksched_workers("1,0"), Some((2, 1)));
+        assert_eq!(parse_tasksched_workers("0,1"), Some((2, 1)));
+        assert_eq!(parse_tasksched_workers("64,99"), Some((32, 32)));
+
+        // `VICTORY_TASKSCHED_KEEP_LINKED` defaults to `false`.
+        assert!(!parse_tasksched_keep_linked(""));
+        assert!(!parse_tasksched_keep_linked("0"));
+        assert!(!parse_tasksched_keep_linked("off"));
+        assert!(!parse_tasksched_keep_linked("stock"));
+        assert!(parse_tasksched_keep_linked("1"));
+        assert!(parse_tasksched_keep_linked("on"));
+        assert!(parse_tasksched_keep_linked("TRUE"));
+
+        // Verify `.rdata` descriptor geometry (`+0x6188d28` and `+0x6188d40`) and clamp defense-in-depth.
+        assert_eq!(TASKSCHED_DESC_0.at, 0x6188d28);
+        assert_eq!(TASKSCHED_DESC_0.bytes.len(), 24);
+        assert_eq!(&TASKSCHED_DESC_0.bytes[4..8], &8u32.to_le_bytes());
+        assert_eq!(TASKSCHED_DESC_1.at, 0x6188d40);
+        assert_eq!(TASKSCHED_DESC_1.bytes.len(), 24);
+        assert_eq!(&TASKSCHED_DESC_1.bytes[4..8], &5u32.to_le_bytes());
+
+        let d0_low = tasksched_desc_0_code(0);
+        assert_eq!(&d0_low[..4], &TASKSCHED_DESC_0.bytes[..4]);
+        assert_eq!(&d0_low[4..8], &2u32.to_le_bytes());
+        assert_eq!(&d0_low[8..], &TASKSCHED_DESC_0.bytes[8..]);
+
+        let d0_high = tasksched_desc_0_code(99);
+        assert_eq!(&d0_high[4..8], &32u32.to_le_bytes());
+
+        let d1_low = tasksched_desc_1_code(0);
+        assert_eq!(&d1_low[..4], &TASKSCHED_DESC_1.bytes[..4]);
+        assert_eq!(&d1_low[4..8], &1u32.to_le_bytes());
+        assert_eq!(&d1_low[8..], &TASKSCHED_DESC_1.bytes[8..]);
+
+        let d1_high = tasksched_desc_1_code(99);
+        assert_eq!(&d1_high[4..8], &32u32.to_le_bytes());
+
+        // Verify `+0x21b78e8` (`E8 03 4C 06 00`) relative call target `0x21b78e8 + 5 + 0x00064c03 == 0x221c4f0`.
+        assert_eq!(TASKSCHED_UNLINK_CALL.at, 0x21b78e8);
+        assert_eq!(TASKSCHED_UNLINK_CALL.bytes, &[0xe8, 0x03, 0x4c, 0x06, 0x00]);
+        assert_eq!(rip_target(&TASKSCHED_UNLINK_CALL, 5), TASKSCHED_UNLINK_CALL_TARGET_RVA);
+        assert_eq!(tasksched_keep_linked_code(), vec![0x90; 5]);
+
+        // Re-exported `[LIM-09]` parser defaults off and clamps `1..=1000`.
+        assert_eq!(parse_cap_fence_spin(None), None);
+        assert_eq!(parse_cap_fence_spin(Some("0")), None);
+        assert_eq!(parse_cap_fence_spin(Some("64")), Some(64));
+        assert_eq!(parse_cap_fence_spin(Some("5000")), Some(1000));
+
+        // Transactional `apply_set` test on a read-only `.rdata`-like page (`PAGE_READONLY`).
+        static MOCK_DESC_0: Site = Site {
+            at: 0x100,
+            what: "mock sched0",
+            bytes: TASKSCHED_DESC_0.bytes,
+        };
+        static MOCK_DESC_1: Site = Site {
+            at: 0x118,
+            what: "mock sched1",
+            bytes: TASKSCHED_DESC_1.bytes,
+        };
+        // SAFETY: isolated 4 KiB test allocation freed at end of scope.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8;
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(MOCK_DESC_0.bytes.as_ptr(), mem.add(MOCK_DESC_0.at), 24);
+            std::ptr::copy_nonoverlapping(MOCK_DESC_1.bytes.as_ptr(), mem.add(MOCK_DESC_1.at), 24);
+            // Corrupt sched1 stock count (`5 -> 7`) first: `apply_set` must refuse and leave sched0 untouched!
+            *mem.add(MOCK_DESC_1.at + 4) = 7;
+            let mut old = 0u32;
+            VirtualProtect(mem.cast(), 0x1000, PAGE_READONLY, &mut old);
+
+            let changes = [
+                Change { site: &MOCK_DESC_0, code: tasksched_desc_0_code(6) },
+                Change { site: &MOCK_DESC_1, code: tasksched_desc_1_code(3) },
+            ];
+            assert_eq!(crate::patch::apply_set(mem as usize, 0x1000, &changes), Patched::Differs);
+            assert_eq!(
+                std::slice::from_raw_parts(mem.add(MOCK_DESC_0.at), 24),
+                MOCK_DESC_0.bytes,
+                "sched0 must stay untouched when sched1 bytes differ"
+            );
+
+            // Restore stock `5` on sched1 and re-protect `PAGE_READONLY`: both descriptors patch cleanly.
+            VirtualProtect(mem.cast(), 0x1000, PAGE_READWRITE, &mut old);
+            *mem.add(MOCK_DESC_1.at + 4) = 5;
+            VirtualProtect(mem.cast(), 0x1000, PAGE_READONLY, &mut old);
+            assert_eq!(crate::patch::apply_set(mem as usize, 0x1000, &changes), Patched::Done);
+            assert_eq!(&std::slice::from_raw_parts(mem.add(MOCK_DESC_0.at), 24)[4..8], &6u32.to_le_bytes());
+            assert_eq!(&std::slice::from_raw_parts(mem.add(MOCK_DESC_1.at), 24)[4..8], &3u32.to_le_bytes());
+
+            VirtualFree(mem.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn stream_pool_6224_resolution_profile_and_patch_selection() {
+        // Explicit `VICTORY_STREAM_POOL_MB=6224` resolves cleanly, overrides `VICTORY_W5_PC_POOLS`,
+        // and routes Series S through the `cmovnz`-NOP path (`0f 1f 40 00`) so it inherits the
+        // full 64-bit `r11 = 6224 MiB` budget loaded at `STREAM_POOL_BUDGET_SX`.
+        let req_6224 = StreamPoolRequest::resolve(Some("6224"), None);
+        assert_eq!(
+            req_6224,
+            StreamPoolRequest::Explicit {
+                requested_mb: 6224,
+                aligned_mb: 6224,
+                overrode_preset: None,
+            }
+        );
+        assert_eq!(req_6224.target_mb(), Some(6224));
+        assert!(req_6224.series_s_inherits_sx_r11());
+
+        let req_override = StreamPoolRequest::resolve(Some("6224"), Some("1"));
+        assert_eq!(
+            req_override,
+            StreamPoolRequest::Explicit {
+                requested_mb: 6224,
+                aligned_mb: 6224,
+                overrode_preset: Some(PcPoolsPreset::Vram12Gb4864),
+            }
+        );
+        assert_eq!(req_override.target_mb(), Some(6224));
+
+        // `"0"` (as Auto-Tune emits on 32GB+ RAM when not promoted by Play-VIctory-fps2.cmd)
+        // or unset resolves to `Skipped` (stock Series S 3977 MiB / Series X 6236 MiB).
+        assert_eq!(StreamPoolRequest::resolve(Some("0"), None), StreamPoolRequest::Skipped);
+        assert_eq!(StreamPoolRequest::resolve(Some("stock"), None), StreamPoolRequest::Skipped);
+        assert_eq!(StreamPoolRequest::resolve(None, None), StreamPoolRequest::Skipped);
+        assert!(!StreamPoolRequest::Skipped.series_s_inherits_sx_r11());
+
+        // `<= 3968` MiB keeps `cmovnz r11, r9`; `6224` MiB patches `mov r11, 0x185000000`
+        // AND NOPs `cmovnz r11, r9` with flag-preserving `0f 1f 40 00`.
+        assert!(!StreamPoolRequest::resolve(Some("3968"), None).series_s_inherits_sx_r11());
+        let sx_6224 = stream_pool_budget_sx_code(6224);
+        assert_eq!(
+            u64::from_le_bytes(sx_6224[2..10].try_into().unwrap()),
+            6224u64 << 20
+        );
+        let ss_6224 = stream_pool_budget_ss_code(6224);
+        assert_eq!(&ss_6224[15..19], &[0x0f, 0x1f, 0x40, 0x00]);
+
+        // Effective console profile mirrors `apps/victory/src/run.rs` (`1920x1080` without
+        // `VICTORY_SERIES_X_1080P=1` runs as Series S even when `--console series-x`).
+        assert_eq!(
+            stream_pool_target_profile(Some("1920x1080"), false, Some("series-x")),
+            "series-s"
+        );
+        assert_eq!(
+            stream_pool_target_profile(Some("1920x1080"), true, Some("series-x")),
+            "series-x"
+        );
+        assert_eq!(
+            stream_pool_target_profile(Some("2560x1440"), false, Some("series-s")),
+            "series-x"
+        );
+        assert_eq!(
+            stream_pool_target_profile(None, false, Some("series-s")),
+            "series-s"
+        );
+        assert_eq!(
+            stream_pool_target_profile(None, false, Some("series-x")),
+            "series-x"
+        );
     }
 }

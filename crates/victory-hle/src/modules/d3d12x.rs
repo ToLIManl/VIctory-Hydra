@@ -184,6 +184,30 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Feeds the title's watchdog heartbeat at `at` while pipelines compile (`VICTORY_LS_PIPELINES=1`).
+pub fn feed_watchdog_at(at: usize) {
+    #[cfg(windows)]
+    victory_gpu::pipeline::feed_watchdog_at(at);
+    #[cfg(not(windows))]
+    let _ = at;
+}
+
+/// Blocks until queued pipelines are made (`VICTORY_LS_PIPELINES=1`).
+pub fn wait_until_all_made() {
+    #[cfg(windows)]
+    victory_gpu::pipeline::wait_until_all_made();
+}
+
+/// Whether input is held at the menu during pipeline pre-creation (`VICTORY_LS_PIPELINES=1`).
+pub fn holding_input() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::pipeline::holding_input()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 pub(crate) fn module() -> HleModule {
     let function = |name, address: *const ()| HleExport {
         name,

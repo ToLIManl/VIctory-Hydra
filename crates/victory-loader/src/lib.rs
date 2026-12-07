@@ -22,15 +22,51 @@
 //!    on, pass every thread start and end on to the attached images.
 
 #[cfg(windows)]
+pub mod after;
+#[cfg(windows)]
 pub mod callhook;
 #[cfg(windows)]
-mod console_insn;
+pub mod cbv_align;
+#[cfg(windows)]
+pub mod console_insn;
 #[cfg(windows)]
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;
 #[cfg(windows)]
+pub mod detour;
+#[cfg(windows)]
 pub mod engine;
+#[cfg(windows)]
+pub mod fed_heap_hooks;
+#[cfg(windows)]
+pub mod larp_hooks;
+#[cfg(windows)]
+pub mod ls_buf_hooks;
+#[cfg(windows)]
+pub mod ls_copyback;
+#[cfg(windows)]
+pub mod ls_fixes;
+#[cfg(windows)]
+pub mod ls_heap_events;
+#[cfg(windows)]
+pub mod ls_mips;
+#[cfg(windows)]
+pub mod ls_streaming_hooks;
+#[cfg(windows)]
+pub mod ls_subrender;
+#[cfg(windows)]
+pub mod ls_tex_hooks;
+#[cfg(windows)]
+pub mod rage_hook;
+#[cfg(windows)]
+pub mod relocate;
+#[cfg(windows)]
+pub mod replay;
+#[cfg(windows)]
+pub mod subrender_8t;
+#[cfg(windows)]
+pub mod subrender_8t_tables;
 #[cfg(windows)]
 pub mod submit_merge;
 #[cfg(windows)]
@@ -59,12 +95,22 @@ pub mod write_sites;
 mod windows;
 
 #[cfg(windows)]
+pub use after::call_after;
+#[cfg(windows)]
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
+#[cfg(windows)]
+pub use relocate::{MoveError, Moved, function_ends, move_data};
+#[cfg(windows)]
+pub use replay::{
+    MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed,
+};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
@@ -76,6 +122,8 @@ pub use threads::disable_thread_calls;
 pub use threads::exit_notices;
 #[cfg(windows)]
 pub use thunks::{UnimplementedPolicy, unimplemented_call_count};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(windows)]
 pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,

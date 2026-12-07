@@ -58,6 +58,9 @@ const TEMP_VGPRS: u16 = 2;
 /// play fell to a few frames a second, and foliage flickered. Part of the
 /// translation: the shader cache keys on it.
 pub fn enabled() -> bool {
+    if crate::emit::nvidia_heavy::override_fold_disabled() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_some_and(|v| v == "1"))
 }
@@ -66,6 +69,9 @@ pub fn enabled() -> bool {
 /// be one that costs group barriers (deep skips, wave-wide branches), an approximate
 /// one, or none: yes unless `VICTORY_WAVE_FOLDED=0`.
 pub fn last_resort() -> bool {
+    if crate::emit::nvidia_heavy::override_fold_disabled() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_FOLDED").is_none_or(|v| v != "0"))
 }

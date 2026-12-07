@@ -6,7 +6,7 @@
 //! logged at its end (the frames of its first second left out). A switch
 //! named here does not go by its own variable any more.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 struct Asked {
@@ -30,18 +30,18 @@ fn asked() -> Option<&'static Asked> {
 static BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Whether `switch` is on now, if it is one of those that change.
-pub(crate) fn pick(switch: &str) -> Option<bool> {
+pub fn pick(switch: &str) -> Option<bool> {
     bit(switch).map(on)
 }
 
 /// The number of `switch` among those that change.
-pub(crate) fn bit(switch: &str) -> Option<u32> {
+pub fn bit(switch: &str) -> Option<u32> {
     Some(asked()?.switches.iter().position(|s| s == switch)? as u32)
 }
 
 /// Whether the switch of that number is on now.
-pub(crate) fn on(bit: u32) -> bool {
-    BITS.load(Relaxed) >> bit & 1 != 0
+pub fn on(bit: u32) -> bool {
+    BITS.load(Ordering::Acquire) >> bit & 1 != 0
 }
 
 /// What the run has seen of the phase under way.
@@ -109,7 +109,13 @@ pub(crate) fn presented(change: impl Fn(&str, bool, bool)) {
     for (n, switch) in asked.switches.iter().enumerate() {
         change(switch, was >> n & 1 != 0, will >> n & 1 != 0);
     }
-    BITS.store(will, Relaxed);
+    for (n, switch) in asked.switches.iter().enumerate() {
+        let (was_on, will_on) = (was >> n & 1 != 0, will >> n & 1 != 0);
+        if was_on != will_on && switch == "VICTORY_W4_SCHED_RELIEF" {
+            crate::cores::reconcile_w4_sched_relief(will_on);
+        }
+    }
+    BITS.store(will, Ordering::Release);
     (p.number, p.began, p.draws) = (number, now, 0);
     p.frames.clear();
 }
@@ -128,5 +134,24 @@ mod tests {
         assert_eq!(summary(&mut [30.0, 10.0, 20.0]), (20.0, 20.0, 30.0));
         assert_eq!(summary(&mut []), (0.0, 0.0, 0.0));
         assert_eq!(pick("VICTORY_NONE_SUCH"), None);
+    }
+
+    #[test]
+    fn live_bit_flips_zero_to_one_to_zero_and_parse_limits_hold() {
+        let w4 = parse("15, VICTORY_W4_SCHED_RELIEF").unwrap();
+        assert_eq!((w4.seconds, w4.switches), (15.0, vec!["VICTORY_W4_SCHED_RELIEF".to_string()]));
+        assert!(parse("1.0, VICTORY_W4_SCHED_RELIEF").is_none());
+        assert!(parse("5, S1, S2, S3, S4, S5, S6, S7, S8").is_some());
+        assert!(parse("5, S1, S2, S3, S4, S5, S6, S7, S8, S9").is_none());
+
+        // Bit 31 is outside `parse`'s `<= 8` switch range, so toggling it `0 -> 1 -> 0`
+        // cannot race any switch index `0..=7`.
+        const TEST_BIT: u32 = 31;
+        BITS.fetch_and(!(1 << TEST_BIT), Ordering::Release);
+        assert!(!on(TEST_BIT));
+        BITS.fetch_or(1 << TEST_BIT, Ordering::Release);
+        assert!(on(TEST_BIT));
+        BITS.fetch_and(!(1 << TEST_BIT), Ordering::Release);
+        assert!(!on(TEST_BIT));
     }
 }

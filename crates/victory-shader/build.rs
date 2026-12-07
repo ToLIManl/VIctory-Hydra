@@ -4,6 +4,9 @@
 //! switch the translator reads, whose values join the key at run time.
 //! Reads only this crate's `src` folder; writes nothing but cargo directives.
 
+#[path = "src/src_hash.rs"]
+mod src_hash;
+
 use std::path::{Path, PathBuf};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -16,6 +19,27 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
             files(&p, out);
         } else if p.extension().is_some_and(|x| x == "rs") {
             out.push(p);
+        }
+    }
+}
+
+/// The sources under `dir` (relative to `root`), sorted, excluding the rules'
+/// data files (`src/emit/by_hash/*.rs`).
+fn keyed_sources(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(root.join(dir))
+        .expect("victory-shader sources")
+        .map(|e| e.expect("victory-shader source entry").path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        let rel = path.strip_prefix(root).expect("under the root").to_path_buf();
+        let name = rel.to_string_lossy().replace('\\', "/");
+        if path.is_dir() {
+            if name != "src/emit/by_hash" {
+                keyed_sources(root, &rel, out);
+            }
+        } else if name.ends_with(".rs") {
+            out.push(rel);
         }
     }
 }
@@ -59,6 +83,12 @@ fn main() {
             rest = &tail[end..];
         }
     }
+    let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let mut keyed = Vec::new();
+    keyed_sources(&root, Path::new("src"), &mut keyed);
+    let canonical_digest = src_hash::digest(&root, &keyed).expect("victory-shader sources read");
+    println!("cargo:rustc-env=VICTORY_SHADER_SOURCES={canonical_digest}");
+    println!("cargo:rustc-env=VICTORY_SHADER_SOURCE_FILES={}", keyed.len());
     println!("cargo:rustc-env=VICTORY_SHADER_SOURCE_HASH={:016x}{:016x}", state[0], state[1]);
     let joined: Vec<_> = switches.into_iter().collect();
     println!("cargo:rustc-env=VICTORY_SHADER_SWITCHES={}", joined.join(","));

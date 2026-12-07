@@ -66,6 +66,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             if !evicted.is_empty() {
                 batch.push(evicted);
             }
+        } else {
+            crate::host::sweeper::skipped();
         }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
@@ -73,6 +75,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         if !evicted.is_empty() {
             batch.push(evicted);
         }
+    } else {
+        crate::host::sweeper::skipped();
     }
     for buffers in [&UPLOADS, &SHARED] {
         if let Ok(mut pool) = buffers.try_lock() {
@@ -80,6 +84,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             if !evicted.is_empty() {
                 batch.push(evicted);
             }
+        } else {
+            crate::host::sweeper::skipped();
         }
     }
     batch.dispatch();
@@ -1218,6 +1224,8 @@ pub(crate) unsafe fn texture(
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
+        } else {
+            crate::made::at("heap of textures", BLOCK);
         }
         if let Some(h) = &heap
             && let Err(e) = crate::host::resident_soon(device, h, true)
@@ -1362,6 +1370,7 @@ pub(crate) fn cpu_buffer(device: &ID3D12Device, kind: CpuBuffer, size: u64) -> O
             tracing::warn!(error = %e, ?kind, "no block of buffers");
             return None;
         }
+        crate::made::at("heap of placed buffers", BLOCK);
         let heap = heap?;
         let waited = crate::host::resident(device, &heap).and_then(|()| match kind {
             CpuBuffer::Upload => Ok(()),

@@ -135,16 +135,19 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+const TWIN_REFUSED: usize = 8;
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// memory, or in the graphics heap's twin / fed DEFAULT heap (`crate::heap_twin`
+/// or `crate::fed_heap`, whether or not the port is on).
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
     on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+        || len > 0 && (crate::heap_twin::contains(at, len) || crate::fed_heap::contains(at, len))
 }
 
-/// Title memory `[start, start + len)` in place, if [`wanted`] and the
-/// memory is one stretch of a section: a buffer placed in the region's
-/// heap. `None` leaves the caller to do what it did before.
+/// A buffer for `[start, start + len)` placed in the graphics heap's twin,
+/// or over one stretch of a title section. `None` leaves the caller to make
+/// a regular copy.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
@@ -153,21 +156,32 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
-            let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            static TWIN_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+            let (count, message) = match placed.backing {
+                crate::inplace::PlacementBacking::TitleMemory => (&STATS[2], "renderer port 1: title memory in place, read and written by the card where the title has it"),
+                crate::inplace::PlacementBacking::HeapTwin if crate::fed_heap::contains(start, len) => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the DEFAULT fed graphics heap, updated via COPY queue"),
+                crate::inplace::PlacementBacking::HeapTwin => (&TWIN_PLACEMENTS, "renderer port 1: buffer placed in the GPU_UPLOAD graphics heap twin, updated by CPU copies"),
+            };
+            let n = count.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
                     start = format_args!("{start:#x}"),
                     len,
                     window,
-                    "renderer port 1: title memory in place, read and written by the card where the title has it"
+                    "{message}"
                 );
             }
             Some(placed)
         }
         Err((at, why)) => {
+            let message = if at == TWIN_REFUSED {
+                "renderer port 1: GPU_UPLOAD graphics heap twin refused a buffer, a regular copy instead"
+            } else {
+                "renderer port 1: title memory not in place, a copy as before"
+            };
             let n = STATS[at].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
-                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "renderer port 1: title memory not in place, a copy as before");
+                tracing::warn!(start = format_args!("{start:#x}"), len, window, why, "{message}");
             }
             None
         }
@@ -180,6 +194,14 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, (usize, String)> {
     let at = start & !(K64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64);
+    // In the fed DEFAULT graphics heap (`crate::fed_heap`) or graphics heap twin
+    // (`crate::heap_twin`): placed there.
+    if crate::fed_heap::contains(at, end - at) {
+        return crate::fed_heap::place(device, at, end, start).map_err(|e| (TWIN_REFUSED, e.to_string()));
+    }
+    if crate::heap_twin::contains(at, end - at) {
+        return crate::heap_twin::place(device, at, end, start).map_err(|e| (TWIN_REFUSED, e.to_string()));
+    }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
     let i = match regions.iter().position(|r| r.start <= at && end <= r.end) {
         Some(i) => i,
@@ -198,7 +220,7 @@ pub(crate) fn place_in(device: &ID3D12Device, start: u64, len: u64) -> Result<Pl
     let buffer = crate::inplace::place(device, &region.heap, at - region.start, end - at).map_err(|e| (6, format!("no buffer placed in the region: {e}")))?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap: region.heap.clone(), gpu, bias: start - at, _view: None })
+    Ok(Placed { buffer, heap: region.heap.clone(), backing: crate::inplace::PlacementBacking::TitleMemory, gpu, bias: start - at, _view: None })
 }
 
 /// Opens the stretch around `[at, end)` (64 KiB aligned) as a heap through
@@ -325,6 +347,7 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
+    crate::heap_twin::log(frames);
     if !on() {
         return;
     }

@@ -593,7 +593,7 @@ fn log_format_query(q: &[u32; 3], hr: HRESULT) {
 
 /// `D3D12_FEATURE_DATA_FORMAT_INFO`'s plane count: two for depth with
 /// stencil and the two-plane video formats, one for any other format.
-fn planes(format: u32) -> Option<u32> {
+pub(crate) fn planes(format: u32) -> Option<u32> {
     match format {
         0 => None,
         // R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS,
@@ -720,7 +720,12 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     let make = SLOT == 0x218
-        && *MAKE.get_or_init(|| std::env::var("VICTORY_LOOSE_PIPELINES").as_deref() == Ok("1"));
+        && *MAKE.get_or_init(|| {
+            should_make_loose_compute(
+                std::env::var("VICTORY_LOOSE_PIPELINES").ok().as_deref(),
+                victory_shader::native::loose_meta_403_on(),
+            )
+        });
     // The opt-in trace (`pipeline::loose_trace`) takes the place of the
     // lines below.
     #[cfg(windows)]
@@ -805,6 +810,17 @@ pub(crate) extern "system" fn unknown_pipeline<const SLOT: usize>(
             pipeline::create_compute(this, (&raw const head).cast(), iid, out)
         }
         _ => E_NOTIMPL,
+    }
+}
+
+/// Decides whether `DeserializeComputePipelineStateX` (`SLOT == 0x218`) builds
+/// a host compute pipeline: explicit `VICTORY_LOOSE_PIPELINES=1|0` wins; when
+/// unset, `VICTORY_LOOSE_META_403=1` enables it.
+fn should_make_loose_compute(loose_pipelines: Option<&str>, loose_meta_403: bool) -> bool {
+    match loose_pipelines {
+        Some("1") => true,
+        Some("0") => false,
+        _ => loose_meta_403,
     }
 }
 
@@ -1357,5 +1373,13 @@ mod tests {
         assert_eq!(query(&levels, 0x18), (S_OK, 0xc100));
         assert_eq!(query(&levels, 0x10).0, E_INVALIDARG);
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
+    }
+
+    #[test]
+    fn loose_compute_gate_follows_explicit_override_or_loose_meta_403() {
+        assert!(!should_make_loose_compute(None, false));
+        assert!(should_make_loose_compute(None, true));
+        assert!(!should_make_loose_compute(Some("0"), true));
+        assert!(should_make_loose_compute(Some("1"), false));
     }
 }

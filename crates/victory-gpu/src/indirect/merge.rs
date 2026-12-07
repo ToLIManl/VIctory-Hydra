@@ -52,6 +52,43 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_MERGE").is_some_and(|v| v == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    static V2_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether V2 multi-argument indirect merging is enabled (`VICTORY_W3_INDIRECT_MERGE_V2=1`,
+/// default OFF; supports live `VICTORY_AB`, and short-circuits to `false` whenever
+/// `VICTORY_W3_INDIRECT_LITE=1` or `VICTORY_W6_SHADOW_MDI=1` is active so callers
+/// never enter legacy V2 signature/capture paths).
+pub(crate) fn v2_on() -> bool {
+    if super::lite_on() || super::w6_shadow_mdi_on() {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(override_v2) = V2_FOR_TEST.with(std::cell::Cell::get) {
+        return override_v2;
+    }
+    crate::asked_for!("VICTORY_W3_INDIRECT_MERGE_V2")
+}
+
+#[cfg(test)]
+pub(crate) fn with_v2_for_test<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<bool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            V2_FOR_TEST.with(|c| c.set(self.0));
+        }
+    }
+    let prev = V2_FOR_TEST.with(|c| {
+        let old = c.get();
+        c.set(Some(enabled));
+        old
+    });
+    let _guard = Guard(prev);
+    f()
+}
+
 /// An indirect execution as the joining weighs it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Call {
@@ -81,6 +118,10 @@ pub(crate) struct Call {
     pub(crate) buffer: usize,
     pub(crate) at: u64,
     pub(crate) step: u32,
+    /// True when the record uses a V2 multi-argument command signature (`VICTORY_W3_INDIRECT_MERGE_V2=1`).
+    pub(crate) v2: bool,
+    /// True when managed by W6 shadow/MDI coalescing (`VICTORY_W6_SHADOW_MDI=1`).
+    pub(crate) w6: bool,
 }
 
 /// Executions recorded as one, or that could have been: the joining's
@@ -91,6 +132,8 @@ pub(crate) struct Run {
     pub(crate) pipeline: usize,
     pub(crate) single: bool,
     pub(crate) alone: bool,
+    pub(crate) v2: bool,
+    pub(crate) w6: bool,
     pub(crate) buffer: usize,
     /// The first record's offset, the step between records, and the
     /// records.
@@ -114,6 +157,8 @@ impl Run {
             pipeline: call.pipeline,
             single: call.single,
             alone: call.alone,
+            v2: call.v2,
+            w6: call.w6,
             buffer: call.buffer,
             at: call.at,
             step: call.step,
@@ -123,6 +168,12 @@ impl Run {
             epoch,
             settled: epoch == call.epoch,
         }
+    }
+
+    /// Re-anchors a 1-record solo W6 run to `base_at` with `stride` upon lazy `1 -> 2` promotion.
+    pub(crate) fn promote_to_w6(&mut self, base_at: u64, stride: u32) {
+        self.at = base_at;
+        self.step = stride;
     }
 
     /// `call` (which [`Verdict::Joins`] it) is the run's last execution
@@ -185,13 +236,93 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
         Verdict::Counted
     } else if call.alone || run.alone {
         Verdict::Alone
-    } else if call.kind != run.kind || call.pipeline != run.pipeline {
+    } else if call.kind != run.kind
+        || call.pipeline != run.pipeline
+        || run.v2
+        || call.v2
+        || run.w6
+        || call.w6
+    {
         Verdict::Differs
     } else if call.clamped {
         Verdict::Clamped
     } else if call.rebinds[1] != run.rebinds[1] {
         Verdict::Rebound
     } else if call.rebinds[0] != run.rebinds[0] {
+        Verdict::Constants
+    } else if !run.settled || call.epoch != run.epoch {
+        Verdict::Unsettled
+    } else if call.buffer != run.buffer || call.step != run.step || call.at != run.next() {
+        Verdict::Apart
+    } else {
+        Verdict::Joins
+    }
+}
+
+/// As [`verdict`], for V2 multi-argument command signatures (`VICTORY_W3_INDIRECT_MERGE_V2=1`):
+/// when `compatible_rebind` is true, changes to per-record root constants,
+/// descriptor-table offsets, root CBVs, or vertex/index buffer views are
+/// carried in the generated command signature's argument buffer instead of
+/// breaking the run.
+pub(crate) fn verdict_v2(run: Option<&Run>, call: &Call, compatible_rebind: bool) -> Verdict {
+    let Some(run) = run else {
+        return Verdict::First;
+    };
+    if call.calls != run.calls {
+        Verdict::Between
+    } else if !call.single || !run.single {
+        Verdict::Counted
+    } else if call.alone || run.alone {
+        Verdict::Alone
+    } else if call.kind != run.kind
+        || call.pipeline != run.pipeline
+        || !run.v2
+        || !call.v2
+        || run.w6
+        || call.w6
+    {
+        Verdict::Differs
+    } else if call.clamped {
+        Verdict::Clamped
+    } else if !compatible_rebind && call.rebinds[1] != run.rebinds[1] {
+        Verdict::Rebound
+    } else if !compatible_rebind && call.rebinds[0] != run.rebinds[0] {
+        Verdict::Constants
+    } else if !run.settled || call.epoch != run.epoch {
+        Verdict::Unsettled
+    } else if call.buffer != run.buffer || call.step != run.step || call.at != run.next() {
+        Verdict::Apart
+    } else {
+        Verdict::Joins
+    }
+}
+
+/// As [`verdict`], for W6 lazy `run_len >= 2` indirect coalescing (`VICTORY_W6_SHADOW_MDI=1`):
+/// solo `records == 1` calls stay on hardware-fast V1 (`pRootSignature == NULL`), while
+/// compatible rebinds (`W6Guard` match) coalesce cleanly without per-draw heap allocations.
+pub(crate) fn verdict_w6(run: Option<&Run>, call: &Call, compatible_rebind: bool) -> Verdict {
+    let Some(run) = run else {
+        return Verdict::First;
+    };
+    if call.calls != run.calls {
+        Verdict::Between
+    } else if !call.single || !run.single {
+        Verdict::Counted
+    } else if call.alone || run.alone {
+        Verdict::Alone
+    } else if call.kind != run.kind
+        || call.pipeline != run.pipeline
+        || !run.w6
+        || !call.w6
+        || run.v2
+        || call.v2
+    {
+        Verdict::Differs
+    } else if call.clamped {
+        Verdict::Clamped
+    } else if !compatible_rebind && call.rebinds[1] != run.rebinds[1] {
+        Verdict::Rebound
+    } else if !compatible_rebind && call.rebinds[0] != run.rebinds[0] {
         Verdict::Constants
     } else if !run.settled || call.epoch != run.epoch {
         Verdict::Unsettled
@@ -225,6 +356,25 @@ impl Held {
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const JOINED: usize = 11;
 
+/// W6 telemetry: `[solo_v1_starts, promoted_runs, coalesced_joins, w6_batches_opened]`.
+static W6_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(crate) fn note_w6_solo_v1() {
+    W6_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_w6_promoted_run() {
+    W6_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_w6_coalesced_join() {
+    W6_COUNTS[2].fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn note_w6_batch_opened() {
+    W6_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+}
+
 /// An execution ran with `verdict`; `joined` if it was recorded with the
 /// run before it.
 pub(crate) fn count(verdict: Verdict, joined: bool) {
@@ -238,19 +388,30 @@ pub(crate) fn count(verdict: Verdict, joined: bool) {
 pub(crate) fn line(frames: f64) {
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    let [w6_starts, w6_promoted, w6_joined, w6_batches] =
+        std::array::from_fn::<f64, 4, _>(|i| W6_COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;
     if all == 0.0 {
         return;
     }
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
-         (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
+         (VICTORY_INDIRECT_MERGE=1 joins them: now {}, v2 {}, w6 {}), {joined:.0} joined; of the others {first:.0} first on their \
          list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
          or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
          by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
          root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
-        if on() { "on" } else { "off" }
+        if on() { "on" } else { "off" },
+        if v2_on() { "on" } else { "off" },
+        if super::w6_shadow_mdi_on() { "on" } else { "off" },
     );
+    if w6_starts + w6_promoted + w6_joined + w6_batches > 0.0 {
+        let kept_v1 = (w6_starts - w6_promoted).max(0.0);
+        tracing::info!(
+            "w6_shadow_mdi per frame: {kept_v1:.0} solo kept on V1 (null rootsig), {w6_promoted:.0} promoted runs, \
+             {w6_joined:.0} coalesced joins, {w6_batches:.1} wide 64KiB batches opened",
+        );
+    }
 }
 
 #[cfg(test)]
@@ -275,6 +436,8 @@ mod tests {
             buffer: 0x100,
             at: 64 + slot * 32,
             step: 32,
+            v2: false,
+            w6: false,
         }
     }
 
@@ -384,5 +547,90 @@ mod tests {
         let run = Run::of(&call(3, 0), 8);
         let other = Call { kind: DRAW, clamped: true, single: false, epoch: 9, buffer: 0x200, ..call(4, 5) };
         assert_eq!(verdict(Some(&run), &other), Verdict::Between);
+    }
+
+    #[test]
+    fn v2_default_off_and_joins_compatible_rebinds_only() {
+        assert!(!v2_on());
+        with_v2_for_test(true, || {
+            assert!(v2_on());
+            // Live `0 -> 1 -> 0` toggle of `VICTORY_W3_INDIRECT_LITE` must short-circuit `v2_on()`!
+            super::super::with_lite_for_test(true, || assert!(!v2_on()));
+            assert!(v2_on());
+            super::super::with_lite_for_test(false, || assert!(v2_on()));
+        });
+        assert!(!v2_on());
+
+        let mut run = Run::of(&Call { v2: true, ..call(3, 0) }, 7);
+        let rebound_consts_and_table = Call { v2: true, rebinds: [9, 14], ..call(3, 1) };
+        assert_eq!(verdict(Some(&run), &Call { rebinds: [9, 14], ..call(3, 1) }), Verdict::Differs);
+        assert_eq!(verdict_v2(Some(&run), &rebound_consts_and_table, false), Verdict::Rebound);
+        assert_eq!(verdict_v2(Some(&run), &rebound_consts_and_table, true), Verdict::Joins);
+        run.join(&rebound_consts_and_table, 7);
+        // V1 calls (e.g. sample-masked draw falling out of V2 with matching stride 32)
+        // must NEVER cross-join a V2 run, and V2 calls must NEVER join a V1 run.
+        assert_eq!(verdict(Some(&run), &call(3, 2)), Verdict::Differs);
+        assert_eq!(verdict_v2(Some(&run), &call(3, 2), true), Verdict::Differs);
+        let v1_run = Run::of(&call(3, 0), 7);
+        assert_eq!(
+            verdict_v2(Some(&v1_run), &Call { v2: true, ..call(3, 1) }, true),
+            Verdict::Differs
+        );
+        // Barriers (`epoch` change), intervening title calls, or apart offsets still break V2 runs.
+        assert_eq!(
+            verdict_v2(Some(&run), &Call { v2: true, epoch: 8, rebinds: [10, 15], ..call(3, 2) }, true),
+            Verdict::Unsettled
+        );
+        assert_eq!(
+            verdict_v2(Some(&run), &Call { v2: true, rebinds: [10, 15], ..call(4, 2) }, true),
+            Verdict::Between
+        );
+        assert_eq!(
+            verdict_v2(Some(&run), &Call { v2: true, rebinds: [10, 15], ..call(3, 3) }, true),
+            Verdict::Apart
+        );
+    }
+
+    #[test]
+    fn w6_default_off_promotes_cleanly_and_isolates_from_v1_v2() {
+        assert!(!super::super::w6_shadow_mdi_on());
+        with_v2_for_test(true, || {
+            assert!(v2_on());
+            // Enabling `VICTORY_W6_SHADOW_MDI` short-circuits legacy `v2_on()` while staying
+            // independent of `VICTORY_W3_INDIRECT_LITE`.
+            super::super::with_w6_for_test(true, || {
+                assert!(super::super::w6_shadow_mdi_on());
+                assert!(!v2_on());
+                super::super::with_lite_for_test(true, || {
+                    assert!(super::super::w6_shadow_mdi_on());
+                    assert!(!v2_on());
+                });
+            });
+            assert!(v2_on());
+        });
+
+        // Solo Call #0 starts with `step = 32` (`w6 = true`), then promotes `1 -> 2` to `step = 64`.
+        let mut run = Run::of(&Call { w6: true, at: 128, step: 32, ..call(3, 0) }, 7);
+        assert_eq!(run.records, 1);
+        run.promote_to_w6(128, 64);
+        let second = Call {
+            w6: true,
+            at: 128 + 64,
+            step: 64,
+            rebinds: [9, 14],
+            ..call(3, 1)
+        };
+        assert_eq!(verdict_w6(Some(&run), &second, false), Verdict::Rebound);
+        assert_eq!(verdict_w6(Some(&run), &second, true), Verdict::Joins);
+        run.join(&second, 7);
+        assert_eq!((run.records, run.next()), (2, 128 + 128));
+
+        // Plain V1 and V2 calls NEVER cross-join a W6 run, and vice versa.
+        assert_eq!(verdict(Some(&run), &Call { at: 256, step: 64, ..call(3, 2) }), Verdict::Differs);
+        assert_eq!(verdict_w6(Some(&run), &Call { at: 256, step: 64, ..call(3, 2) }, true), Verdict::Differs);
+        assert_eq!(
+            verdict_w6(Some(&run), &Call { v2: true, w6: true, at: 256, step: 64, ..call(3, 2) }, true),
+            Verdict::Differs
+        );
     }
 }

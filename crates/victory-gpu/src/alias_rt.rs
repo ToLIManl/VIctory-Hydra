@@ -48,9 +48,33 @@ const ST_FALLBACK: usize = 4;
 /// the water's edges, worse pictures once play began (players' runs on an
 /// RTX 5070 and a 5090, 2026-11-29, all gone with it off; asdaasdsaddf's
 /// launcher 1.2.3).
+/// Pure mutual-exclusion predicate for legacy `VICTORY_ALIAS_TARGETS=1`.
+#[inline]
+pub(crate) const fn effective_on(env_on: bool, enhanced_barriers: bool, poolheap: bool) -> bool {
+    env_on && !enhanced_barriers && !poolheap
+}
+
 pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"))
+    static ENV_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env_on = *ENV_ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_TARGETS").is_some_and(|v| v == "1"));
+    let poolheap_on = crate::poolheap::active_or_pending();
+    let barriers_on = crate::barriers::active_or_pending();
+    if env_on && poolheap_on {
+        static WARNED_POOLHEAP: std::sync::Once = std::sync::Once::new();
+        WARNED_POOLHEAP.call_once(|| {
+            tracing::error!(
+                "VICTORY_LS_POOLHEAP=1 conflicts with legacy VICTORY_ALIAS_TARGETS=1 (alias_rt): disabling legacy alias_rt"
+            );
+        });
+    } else if env_on && barriers_on {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::error!(
+                "VICTORY_LS_ENHANCED_BARRIERS=1 conflicts with legacy VICTORY_ALIAS_TARGETS=1 (alias_rt): disabling legacy alias_rt"
+            );
+        });
+    }
+    effective_on(env_on, barriers_on, poolheap_on)
 }
 
 /// Physical local VRAM bytes currently held by aliased RT heap chunks.
@@ -417,6 +441,7 @@ fn create_tier2_heap(device: &ID3D12Device, size: u64) -> Option<ID3D12Heap> {
         return None;
     }
     let heap = heap?;
+    crate::made::at("alias rt heap", size);
     if let Err(e) = crate::host::resident(device, &heap).and_then(|()| crate::host::mapped(device)) {
         tracing::warn!(error = %e, "alias_rt: heap chunk failed residency");
         return None;
@@ -1146,5 +1171,14 @@ mod tests {
 
             let _ = CloseHandle(event);
         }
+    }
+
+    #[test]
+    fn alias_rt_disabled_when_poolheap_or_enhanced_barriers_active() {
+        assert!(!effective_on(false, false, false));
+        assert!(effective_on(true, false, false));
+        assert!(!effective_on(true, true, false));
+        assert!(!effective_on(true, false, true));
+        assert!(!effective_on(true, true, true));
     }
 }

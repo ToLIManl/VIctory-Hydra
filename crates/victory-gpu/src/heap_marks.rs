@@ -45,16 +45,110 @@ pub(crate) fn round_after(asked: u64, done: u64) -> (u64, bool) {
     if asked >= done + 2 { (asked, false) } else { (asked + 1, true) }
 }
 
+#[inline]
+fn w4_prep_coherency() -> bool {
+    crate::asked_for!("VICTORY_W4_PREP_COHERENCY") && !crate::host::upcheck::on()
+}
+
+#[inline]
+fn w4_coherency_verify() -> bool {
+    crate::asked_for!("VICTORY_W4_COHERENCY_VERIFY")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MarkOutcome {
+    Explicit,
+    NoMark,
+    ReusedPostRun,
+}
+
+/// Per-thread state on `victory-submit` (`crate::queue::behind`):
+/// - `mark`: active mark for the current `Job::Run` / `Job::Joined` (`0` outside a marked run).
+/// - `last_run_mark`: highest non-zero mark set by a `Job::Run` / `Job::Joined` on this lane
+///   thread during the current `VICTORY_W4_PREP_COHERENCY=1` phase (`0` on non-lane threads, at
+///   startup before the first marked run, or right after any `0 -> 1` / `1 -> 0` live toggle).
+/// - `was_coherency_on`: last observed `VICTORY_W4_PREP_COHERENCY` value on this thread.
+///
+/// Why reusing `last_run_mark.max(PREP_FLOOR)` on an unmarked `victory-submit` submission is
+/// sound: `queue::behind` sets `mark > 0` before every `Job::Run` / `Job::Joined` and clears it to
+/// `0` after `Job::go`. The only unmarked `late` submission on `victory-submit` is `Job::Present`
+/// (`Host::present_planes` -> `Host::execute_own`, `publish = false`), which runs our internal
+/// present-composite list after `wait_sent()` has already drained all prior published title
+/// submissions (and their `SyncedHeaps` rounds up to `last_run_mark`). Reusing
+/// `last_run_mark.max(PREP_FLOOR)` avoids launching and synchronously waiting 3.6-9.3 ms on a
+/// redundant `sync_heaps` round at every Present while still honouring `PREP_FLOOR` and
+/// `waited_for_flights`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LaneMarkState {
+    mark: u64,
+    last_run_mark: u64,
+    was_coherency_on: bool,
+}
+
+impl LaneMarkState {
+    #[inline]
+    fn sync_switch(&mut self, coherency_on: bool) {
+        if self.was_coherency_on != coherency_on {
+            // Conservatively drop cached state across both 0 -> 1 and 1 -> 0 live transitions:
+            // after 0 -> 1, any unmarked submission before the next marked `Job::Run` asks a
+            // fresh round (`NoMark`), and after 1 -> 0 stock behaviour resumes immediately.
+            self.last_run_mark = 0;
+            self.was_coherency_on = coherency_on;
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, mark: u64, coherency_on: bool) {
+        self.sync_switch(coherency_on);
+        self.mark = mark;
+        if coherency_on && mark != 0 {
+            self.last_run_mark = self.last_run_mark.max(mark);
+        }
+    }
+
+    #[inline]
+    fn resolve(&mut self, prep_floor: u64, coherency_on: bool) -> (u64, MarkOutcome) {
+        self.sync_switch(coherency_on);
+        if self.mark != 0 {
+            return (self.mark.max(prep_floor), MarkOutcome::Explicit);
+        }
+        if coherency_on && self.last_run_mark != 0 {
+            return (self.last_run_mark.max(prep_floor), MarkOutcome::ReusedPostRun);
+        }
+        (0, MarkOutcome::NoMark)
+    }
+}
+
+#[inline]
+fn verify_reused_mark_ok(reused: u64, last_run_mark: u64, prep_floor: u64, next_round_mark: u64) -> bool {
+    reused != 0
+        && last_run_mark != 0
+        && reused >= last_run_mark
+        && reused >= prep_floor
+        && next_round_mark > 1
+        && reused <= next_round_mark
+}
+
 thread_local! {
-    /// On the submitting thread: the round of the heaps' records the
-    /// submission being prepared needs (0: none known, a round is asked for
-    /// at the preparing, as without the switch).
-    static MARK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// On the submitting thread: the current submission's mark and the last
+    /// marked run's round under `VICTORY_W4_PREP_COHERENCY=1`.
+    static LANE_MARK: std::cell::Cell<LaneMarkState> = const {
+        std::cell::Cell::new(LaneMarkState {
+            mark: 0,
+            last_run_mark: 0,
+            was_coherency_on: false,
+        })
+    };
 }
 
 /// The line is about to do a submission that needs round `mark`.
 pub(crate) fn set_mark(mark: u64) {
-    MARK.set(mark);
+    let coherency_on = w4_prep_coherency();
+    LANE_MARK.with(|cell| {
+        let mut state = cell.get();
+        state.set(mark, coherency_on);
+        cell.set(state);
+    });
 }
 
 /// The round every submission prepared from now on needs at least: one that
@@ -76,12 +170,41 @@ pub(crate) fn needed() -> u64 {
     if !on() {
         return 0;
     }
-    match MARK.get() {
-        0 => {
+    let coherency_on = w4_prep_coherency();
+    let floor = PREP_FLOOR.load(Relaxed);
+    let (resolved, outcome, last_run) = LANE_MARK.with(|cell| {
+        let mut state = cell.get();
+        let (resolved, outcome) = state.resolve(floor, coherency_on);
+        cell.set(state);
+        (resolved, outcome, state.last_run_mark)
+    });
+    match outcome {
+        MarkOutcome::Explicit => resolved,
+        MarkOutcome::NoMark => {
             STATS[NO_MARK].fetch_add(1, Relaxed);
             0
         }
-        m => m.max(PREP_FLOOR.load(Relaxed)),
+        MarkOutcome::ReusedPostRun => {
+            W4_STATS[W4_REUSED_POST_RUN].fetch_add(1, Relaxed);
+            if w4_coherency_verify() {
+                W4_STATS[W4_VERIFY_CHECKS].fetch_add(1, Relaxed);
+                let next_round = crate::descriptor::round_mark();
+                if !verify_reused_mark_ok(resolved, last_run, floor, next_round) {
+                    let mismatches = W4_STATS[W4_VERIFY_MISMATCHES].fetch_add(1, Relaxed) + 1;
+                    tracing::warn!(
+                        resolved,
+                        last_run,
+                        floor,
+                        next_round,
+                        mismatches,
+                        "VICTORY_W4_COHERENCY_VERIFY: heap_marks post-run mark failed audit; falling back to fresh round"
+                    );
+                    STATS[NO_MARK].fetch_add(1, Relaxed);
+                    return 0;
+                }
+            }
+            resolved
+        }
     }
 }
 
@@ -99,6 +222,11 @@ const HEAPS: usize = 4;
 const NO_MARK: usize = 5;
 pub(crate) const LATE_ROUNDS: usize = 6;
 
+static W4_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+const W4_REUSED_POST_RUN: usize = 0;
+const W4_VERIFY_CHECKS: usize = 1;
+const W4_VERIFY_MISMATCHES: usize = 2;
+
 /// The submitting thread waited `ns` for the heaps' records.
 pub(crate) fn heaps_waited(ns: u64) {
     STATS[HEAPS_NS].fetch_add(ns, Relaxed);
@@ -108,6 +236,9 @@ pub(crate) fn heaps_waited(ns: u64) {
 /// The frame line's, per frame.
 pub(crate) fn line(frames: f64) {
     let s: [f64; 7] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed) as f64);
+    let w4_reused = W4_STATS[W4_REUSED_POST_RUN].swap(0, Relaxed) as f64;
+    let w4_checks = W4_STATS[W4_VERIFY_CHECKS].swap(0, Relaxed) as f64;
+    let w4_mismatches = W4_STATS[W4_VERIFY_MISMATCHES].load(Relaxed);
     if !on() {
         return;
     }
@@ -124,6 +255,15 @@ pub(crate) fn line(frames: f64) {
         s[NO_MARK] / f,
         s[PREP_WRITES] / f,
     );
+    if w4_prep_coherency() || w4_coherency_verify() || w4_reused > 0.0 || w4_checks > 0.0 {
+        tracing::info!(
+            "the heaps' records post-run coherency fast-path, per frame (VICTORY_W4_PREP_COHERENCY): {:.1} unmarked present \
+             preparings reused settled lane mark, {:.1} audit checks, {} total audit mismatches",
+            w4_reused / f,
+            w4_checks / f,
+            w4_mismatches,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -186,5 +326,70 @@ mod tests {
                 assert!(at > call, "round {round} began at {at}, before the call at {call}");
             }
         }
+    }
+
+    #[test]
+    fn post_run_unmarked_submission_reuses_last_mark_only_when_coherency_is_on() {
+        let mut off = LaneMarkState::default();
+        off.set(42, false);
+        assert_eq!(off.resolve(10, false), (42, MarkOutcome::Explicit));
+        off.set(0, false);
+        assert_eq!(off.resolve(10, false), (0, MarkOutcome::NoMark));
+
+        let mut on = LaneMarkState::default();
+        // Non-lane thread or startup before the first marked run: must ask a fresh round (0).
+        assert_eq!(on.resolve(0, true), (0, MarkOutcome::NoMark));
+        on.set(0, true);
+        assert_eq!(on.resolve(5, true), (0, MarkOutcome::NoMark));
+
+        // Normal `Job::Run` with mark 42 followed by `set_mark(0)` and `Job::Present` (`execute_own`).
+        on.set(42, true);
+        assert_eq!(on.resolve(10, true), (42, MarkOutcome::Explicit));
+        on.set(0, true);
+        assert_eq!(on.resolve(10, true), (42, MarkOutcome::ReusedPostRun));
+        // If `prep_wrote` raised `PREP_FLOOR` above `last_run_mark`, the reused mark advances to the floor.
+        assert_eq!(on.resolve(55, true), (55, MarkOutcome::ReusedPostRun));
+    }
+
+    #[test]
+    fn live_toggle_zero_one_zero_discards_cached_mark_at_both_boundaries() {
+        let mut state = LaneMarkState::default();
+        // Phase 0 (OFF): runs with mark 30, then clears to 0.
+        state.set(30, false);
+        assert_eq!(state.resolve(0, false), (30, MarkOutcome::Explicit));
+        state.set(0, false);
+        assert_eq!(state.resolve(0, false), (0, MarkOutcome::NoMark));
+
+        // Transition 0 -> 1 before any marked `Job::Run`: conservatively asks a fresh round (0).
+        assert_eq!(state.resolve(0, true), (0, MarkOutcome::NoMark));
+
+        // First marked `Job::Run` in ON phase establishes ground truth (mark 35).
+        state.set(35, true);
+        assert_eq!(state.resolve(0, true), (35, MarkOutcome::Explicit));
+        state.set(0, true);
+        assert_eq!(state.resolve(0, true), (35, MarkOutcome::ReusedPostRun));
+
+        // Transition 1 -> 0: immediately drops `last_run_mark` and returns `NoMark`.
+        assert_eq!(state.resolve(0, false), (0, MarkOutcome::NoMark));
+
+        // Transition 0 -> 1 again: still `NoMark` until a new marked `Job::Run` in the new ON phase.
+        assert_eq!(state.resolve(0, true), (0, MarkOutcome::NoMark));
+        state.set(40, true);
+        state.set(0, true);
+        assert_eq!(state.resolve(0, true), (40, MarkOutcome::ReusedPostRun));
+    }
+
+    #[test]
+    fn audit_verification_accepts_valid_marks_and_flags_stale_or_unstarted_rounds() {
+        assert!(verify_reused_mark_ok(42, 42, 10, 43));
+        assert!(verify_reused_mark_ok(55, 42, 55, 55));
+        // Unstarted heap-sync thread (`round_mark` == 0 or 1) must fail verification.
+        assert!(!verify_reused_mark_ok(42, 42, 0, 0));
+        assert!(!verify_reused_mark_ok(42, 42, 0, 1));
+        // Zero or below `last_run_mark` / `prep_floor` / above `next_round_mark` must fail.
+        assert!(!verify_reused_mark_ok(0, 42, 0, 43));
+        assert!(!verify_reused_mark_ok(41, 42, 0, 43));
+        assert!(!verify_reused_mark_ok(42, 42, 50, 51));
+        assert!(!verify_reused_mark_ok(44, 42, 0, 43));
     }
 }

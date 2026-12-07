@@ -32,8 +32,14 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
+#[path = "ls_make.rs"]
+pub(crate) mod ls;
+
 /// What a host pipeline is made from, and the host pipeline once made.
 pub(crate) struct Pending {
+    /// When `VICTORY_LS_PIPELINES=1`, this entry delegates to the larp
+    /// three-lane pre-creation / unasked-release / budgeted-wait queue (`ls`).
+    ls: Option<Arc<ls::Pending>>,
     shaders: Vec<Arc<Shader>>,
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
@@ -144,31 +150,42 @@ fn dead_rt_kind(container: &[u8]) -> Option<DeadRtKind> {
 /// so miss-only shaders and skipped producers can be A/B compared separately
 /// against the same baseline; always off when `VICTORY_BVH_BUILDER=1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DeadRtPolicy {
+pub(super) struct DeadRtPolicy {
     skip_dead: bool,
     skip_gather_copy: bool,
 }
 
 impl DeadRtPolicy {
+    #[cfg(test)]
     fn from_env(
         builder_env: Option<&std::ffi::OsStr>,
         skip_dead_env: Option<&std::ffi::OsStr>,
         skip_gather_copy_env: Option<&std::ffi::OsStr>,
     ) -> Self {
-        let builder_on = builder_env.is_some_and(|v| v == "1");
-        let skip_dead = !builder_on && skip_dead_env.is_some_and(|v| v == "1");
-        let skip_gather_copy = !builder_on && skip_gather_copy_env.is_some_and(|v| v == "1");
+        Self::from_env_with_hw_rt(builder_env, false, skip_dead_env, skip_gather_copy_env)
+    }
+
+    fn from_env_with_hw_rt(
+        builder_env: Option<&std::ffi::OsStr>,
+        hw_rt_on: bool,
+        skip_dead_env: Option<&std::ffi::OsStr>,
+        skip_gather_copy_env: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let rt_on = builder_env.is_some_and(|v| v == "1") || hw_rt_on;
+        let skip_dead = !rt_on && skip_dead_env.is_some_and(|v| v == "1");
+        let skip_gather_copy = !rt_on && skip_gather_copy_env.is_some_and(|v| v == "1");
         Self {
             skip_dead,
             skip_gather_copy,
         }
     }
 
-    fn current() -> Self {
+    pub(super) fn current() -> Self {
         static POLICY: OnceLock<DeadRtPolicy> = OnceLock::new();
         *POLICY.get_or_init(|| {
-            let policy = Self::from_env(
+            let policy = Self::from_env_with_hw_rt(
                 std::env::var_os("VICTORY_BVH_BUILDER").as_deref(),
+                crate::hwrt::requested(),
                 std::env::var_os("VICTORY_RT_SKIP_DEAD").as_deref(),
                 std::env::var_os("VICTORY_RT_SKIP_GATHER_COPY").as_deref(),
             );
@@ -252,17 +269,48 @@ fn water_light_left_out(shaders: &[Arc<Shader>]) -> bool {
         && shaders.iter().any(|s| WATER_LIGHT.contains(&s.hash.as_str()))
 }
 
-fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
+/// The title's motion-blur first downsample pass (`CS_MotionBlurDownSample*`, four
+/// variants, title 1.0.2.1): kept ON by default (`VICTORY_SKIP_MOTION_BLUR=0`,
+/// matching console visuals). When `VICTORY_SKIP_MOTION_BLUR=1`, leaving out this
+/// downsample pass causes subsequent motion-blur passes to see zero motion vectors
+/// and blur nothing without pasting stale tiles.
+const MOTION_BLUR: [&str; 4] = [
+    "51e19585b4753814",
+    "aaabcd7a8ec90db8",
+    "9f3ecb8d133084bf",
+    "2a00e6082220d9a5",
+];
+
+fn skip_motion_blur_from_env(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_some_and(|v| v == "1")
+}
+
+fn motion_blur_left_out_with(shaders: &[Arc<Shader>], skip: bool) -> bool {
+    skip && shaders.iter().any(|s| MOTION_BLUR.contains(&s.hash.as_str()))
+}
+
+fn motion_blur_left_out(shaders: &[Arc<Shader>]) -> bool {
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip = *SKIP.get_or_init(|| {
+        skip_motion_blur_from_env(std::env::var_os("VICTORY_SKIP_MOTION_BLUR").as_deref())
+    });
+    motion_blur_left_out_with(shaders, skip)
+}
+
+pub(super) fn left_out(shaders: &[Arc<Shader>], dead_rt: DeadRtPolicy) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
     }
     if water_light_left_out(shaders) {
         return Some("the water's tiled light on a host of 32-lane waves, left out (VICTORY_WATER_LIGHT=0)");
     }
+    if motion_blur_left_out(shaders) {
+        return Some("the title's motion blur downsample, left out (VICTORY_SKIP_MOTION_BLUR=1)");
+    }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
         let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
-        if builder {
+        if builder || crate::hwrt::requested() {
             return false;
         }
         // Without BVH, ~1,000 CS_RaytracingResolve shaders shade no hits while
@@ -353,6 +401,7 @@ impl Pending {
         let left_out = left_out(&shaders, dead_rt);
         let long = long_compute(&shaders);
         Pending {
+            ls: None,
             screen,
             character,
             scene_input,
@@ -378,8 +427,50 @@ impl Pending {
         }
     }
 
+    /// Wraps a `VICTORY_LS_PIPELINES=1` [`ls::Pending`] handle so `Pipeline`
+    /// and `nvidia_override` share one `Arc<make::Pending>` type across both
+    /// modes.
+    pub(crate) fn from_ls(ls_pending: Arc<ls::Pending>) -> Arc<Pending> {
+        let key = ls_pending.key().to_owned();
+        Arc::new(Pending {
+            ls: Some(ls_pending),
+            shaders: Vec::new(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            was_slow: AtomicBool::new(false),
+            was_unasked: AtomicBool::new(false),
+            was_early_compute: AtomicBool::new(false),
+            made: OnceLock::new(),
+            key,
+            used: AtomicBool::new(false),
+            screen: false,
+            character: false,
+            scene_input: false,
+            left_out: None,
+            long: false,
+            asked_frame: AtomicU64::new(0),
+            maker: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
+            building: Mutex::new(()),
+            retry_at: AtomicU64::new(0),
+            screen_dropped: AtomicU64::new(u64::MAX),
+            dropped_draws: AtomicU64::new(0),
+            ran_out: AtomicBool::new(false),
+        })
+    }
+
+    pub(super) fn graphics_ref(&self) -> Option<&GraphicsState> {
+        match &self.ls {
+            Some(ls_p) => ls_p.graphics.as_deref(),
+            None => self.graphics.as_deref(),
+        }
+    }
+
     pub(super) fn key(&self) -> &str {
-        &self.key
+        match &self.ls {
+            Some(ls_p) => ls_p.key(),
+            None => &self.key,
+        }
     }
 
     /// Whether it goes to the screen list and waits up to the screen's
@@ -470,6 +561,9 @@ impl Pending {
 /// ray-tracing resolves a frame in gameplay, while no pipeline was queued.)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn missing(p: &Pending) -> Option<String> {
+    if let Some(ls_p) = &p.ls {
+        return ls::missing(ls_p);
+    }
     if let Some(why) = p.left_out {
         return Some(format!("left out on purpose: {why}"));
     }
@@ -494,6 +588,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 
 /// The hashes of the shaders `p` is made of.
 pub(crate) fn hashes(p: &Pending) -> String {
+    if let Some(ls_p) = &p.ls {
+        return ls::hashes(ls_p);
+    }
     let hashes: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
     hashes.join("+")
 }
@@ -562,17 +659,26 @@ static LEFT_OUT: AtomicU64 = AtomicU64::new(0);
 
 /// See [`LEFT_OUT`] (for the frame line).
 pub(crate) fn take_left_out() -> u64 {
+    if super::ls_pipelines_on() {
+        return ls::take_left_out();
+    }
     LEFT_OUT.swap(0, Ordering::Relaxed)
 }
 
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
+    if super::ls_pipelines_on() {
+        return ls::waiting();
+    }
     WAITING.load(Ordering::Relaxed)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(ls_p) = &p.ls {
+        return ls::ready(ls_p);
+    }
     if p.left_out.is_some() {
         LEFT_OUT.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -616,6 +722,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// returns `None` at once, for a draw that has another pipeline to fall back
 /// on meanwhile.
 pub(crate) fn made_or_start(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if let Some(ls_p) = &p.ls {
+        return ls::made_or_start(ls_p);
+    }
     if p.left_out.is_some() {
         return None;
     }
@@ -754,11 +863,29 @@ fn compute_waits() -> bool {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if let Some(ls_p) = &p.ls {
+        return ls::now(ls_p);
+    }
     if p.left_out.is_some() {
         return false;
     }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
+}
+
+/// Creates/shares and queues a `VICTORY_LS_PIPELINES=1` pipeline via [`ls::created`].
+pub(crate) fn created_ls(
+    shaders: Vec<Arc<Shader>>,
+    graphics: Option<Box<GraphicsState>>,
+) -> Arc<Pending> {
+    Pending::from_ls(ls::created(ls::Pending::new(shaders, graphics)))
+}
+
+/// Creates/shares a `VICTORY_LS_PIPELINES=1` masked quad variant linked to `base`.
+pub(crate) fn quad_of_ls(base: &Pending) -> Option<Arc<Pending>> {
+    let base_ls = base.ls.as_ref()?;
+    let quad = ls::Pending::quad_of(base_ls)?;
+    Some(Pending::from_ls(ls::shared(quad)))
 }
 
 /// `VICTORY_PIPELINE_PREFETCH=0`: the early list's pipelines are started only
@@ -1313,6 +1440,7 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
+    #[allow(dead_code)]
     fn pop(&mut self, screens_only: bool, slow_limit: usize) -> Option<Arc<Pending>> {
         self.pop_in(screens_only, false, slow_limit)
     }
@@ -2036,6 +2164,20 @@ mod tests {
         };
         let head = Pending::new(vec![shader(HEAD_BLEND_SHAPE_MAP)], None);
         assert!(head.scene_input && head.screen, "made at creation, with the screen passes' budget");
+        for lut in [
+            "a467d848ace5810d",
+            "8992ac65c3b6b5eb",
+            "f9b6e2728e0628b0",
+            "1b86ffadd1d70850",
+            "8919e24c5ce2816a",
+            "2a0d503ba0532798",
+        ] {
+            let p = Pending::new(vec![shader(lut)], None);
+            assert!(
+                p.scene_input && p.screen,
+                "one-time LUT shader {lut} must be prepared at creation and waited for"
+            );
+        }
         let other = Pending::new(vec![shader("0123456789abcdef")], None);
         assert!(!other.scene_input && !other.screen);
     }
@@ -2403,6 +2545,13 @@ mod tests {
                 skip_gather_copy: false,
             }
         );
+        assert_eq!(
+            DeadRtPolicy::from_env_with_hw_rt(None, true, Some(s("1")), Some(s("1"))),
+            DeadRtPolicy {
+                skip_dead: false,
+                skip_gather_copy: false,
+            }
+        );
     }
 
     #[test]
@@ -2480,5 +2629,51 @@ mod tests {
             default_off,
         );
         assert_eq!(rt_skin_default.left_out, None);
+    }
+
+    #[test]
+    fn skip_motion_blur_defaults_off_and_matches_all_four_hashes_when_enabled() {
+        use std::ffi::OsStr;
+
+        assert!(!skip_motion_blur_from_env(None));
+        assert!(!skip_motion_blur_from_env(Some(OsStr::new(""))));
+        assert!(!skip_motion_blur_from_env(Some(OsStr::new("0"))));
+        assert!(skip_motion_blur_from_env(Some(OsStr::new("1"))));
+
+        let make_shader = |hash: &str| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: hash.to_owned(),
+                container: b"CS_MotionBlurDownSample".to_vec(),
+                ambient: None,
+                mirror: None,
+                translated: OnceLock::from(None),
+                masked: false,
+                masked_twin: OnceLock::new(),
+            })
+        };
+        let default_off = DeadRtPolicy {
+            skip_dead: false,
+            skip_gather_copy: false,
+        };
+
+        for hash in MOTION_BLUR {
+            let shaders = [make_shader(hash)];
+            assert!(
+                !motion_blur_left_out_with(&shaders, false),
+                "default =0 must keep motion blur pipeline {hash}"
+            );
+            assert!(
+                motion_blur_left_out_with(&shaders, true),
+                "VICTORY_SKIP_MOTION_BLUR=1 must match motion blur pipeline {hash}"
+            );
+            if !skip_motion_blur_from_env(std::env::var_os("VICTORY_SKIP_MOTION_BLUR").as_deref()) {
+                let pending = Pending::new_with(shaders.to_vec(), None, default_off);
+                assert_eq!(pending.left_out, None, "default =0 must not leave out {hash}");
+            }
+        }
+
+        let unrelated = [make_shader("1122334455667788")];
+        assert!(!motion_blur_left_out_with(&unrelated, true));
     }
 }

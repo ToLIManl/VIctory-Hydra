@@ -1,23 +1,29 @@
-//! Hands the redrawn icon movie to the title.
+//! Hands the redrawn icon movie to the title when keyboard/mouse is active,
+//! and keeps the title's original Xbox icon movie untouched when a gamepad is active.
 //!
 //! The UI runtime asks one title function, through a pointer, for the address
 //! of every movie it loads. [`install`] puts [`movie_address`] in that
 //! pointer. The streaming store hands a movie over as an address in memory;
-//! when that movie is the icon movie, a redrawn copy is kept. A movie that
-//! later loads the icon movie by name is answered with the copy's address;
-//! one that asks while the copy is still being drawn gets the original.
-//! Nothing else about a request changes.
+//! when that movie is the icon movie, its original bytes are retained without
+//! mutating them. A movie that later loads the icon movie by name checks the
+//! live [`victory_core::input_prompts::last_input_device`] and
+//! [`victory_core::input_prompts::active_prompt_bindings`]: on
+//! [`InputDevice::Gamepad`] the original Xbox movie stands untouched; on
+//! [`InputDevice::KeyboardMouse`] it is answered with a cached redrawn copy for
+//! the current bindings (redrawn on demand after live F1 rebinds or device
+//! switches). Nothing else about a request changes.
 
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
+use victory_core::input_prompts::{self, InputDevice, PromptBindings};
 use victory_formats::gfx;
 use victory_loader::{LoadedImage, SlotError};
 
-use super::{HookOffsets, Refusal, font::Fonts, key_caps};
+use super::{HookOffsets, Refusal, font::Fonts, key_caps_for_bindings, validate_icon_movie};
 
 /// The size of the buffer a string's text is read into: text of 511 bytes
 /// and its NUL at most.
@@ -25,8 +31,9 @@ const TEXT_BUFFER_BYTES: usize = 512;
 /// The largest movie copied: the icon movie is 28 KB (Series 1.0.2.1), and
 /// a larger one costs a copy and a parse on the loading thread for nothing.
 const LARGEST_MOVIE_BYTES: usize = 256 << 10;
-/// The most distinct icon movies redrawn in one run; the title has one.
-const MOST_DRAWN: usize = 8;
+/// The most distinct `(original, bindings)` icon movies redrawn in one run;
+/// room for live preset switches and F1 Controls rebinds without unbounded leaks.
+const MOST_DRAWN: usize = 32;
 /// The most places in the store remembered at once; the oldest go first.
 const MOST_STORED: usize = 64;
 /// A UI runtime string is a pointer to a block, with flags in these bits
@@ -85,9 +92,9 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// Whether a movie has been answered with a copy yet, so that the first
-/// answer is logged.
-static SERVED: AtomicBool = AtomicBool::new(false);
+/// Last device mode logged on serve (`0` = none yet, `1` = KB/M, `2` = Gamepad),
+/// so mode transitions are logged cleanly without per-load spam.
+static LAST_LOGGED_DEVICE: AtomicU8 = AtomicU8::new(0);
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -109,24 +116,27 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over, the bindings it was drawn for, and our redrawn copy of it.
 struct Drawn {
     original: Box<[u8]>,
+    bindings: PromptBindings,
     redrawn: &'static [u8],
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+/// Where the store keeps a verified icon movie, retaining its untouched original
+/// Xbox bytes so KB/M copies can be drawn/switched live on demand.
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    original: Box<[u8]>,
 }
 
-/// The redrawn movies, one per distinct original; icon movies that could
-/// not be redrawn; and where the store keeps each original. A redrawn movie
-/// is never freed: the title may read it for as long as it runs.
+/// Verified icon movies, redrawn copies cached per `(original, bindings)`,
+/// structurally unreadable icon movies, and where the store keeps each original.
+/// A redrawn movie is never freed: the title may read it for as long as it runs.
 struct Kept {
+    verified: Vec<Box<[u8]>>,
     drawn: Vec<Drawn>,
     refused: Vec<Box<[u8]>>,
     stored: Vec<Stored>,
@@ -135,6 +145,7 @@ struct Kept {
 /// Held only to look up or change an entry: never across a call into the
 /// title, a redraw or a log line.
 static KEPT: Mutex<Kept> = Mutex::new(Kept {
+    verified: Vec::new(),
     drawn: Vec::new(),
     refused: Vec::new(),
     stored: Vec::new(),
@@ -296,14 +307,54 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+/// Validates that `original` is a structurally readable icon movie once per
+/// distinct original without mutating it.
+fn verify_icon_movie(original: &[u8]) -> bool {
+    {
+        let kept = kept();
+        if kept.verified.iter().any(|m| m.as_ref() == original) {
+            return true;
+        }
+        if kept.refused.iter().any(|m| m.as_ref() == original) {
+            return false;
+        }
+    }
+    match validate_icon_movie(original) {
+        Ok(()) => {
+            let mut kept = kept();
+            if kept.verified.len() < MOST_DRAWN
+                && !kept.verified.iter().any(|m| m.as_ref() == original)
+            {
+                kept.verified.push(original.to_vec().into_boxed_slice());
+            }
+            true
+        }
+        Err(Refusal::NotIconMovie) => false,
+        Err(Refusal::Unreadable) => {
+            let mut kept = kept();
+            if kept.refused.len() < MOST_DRAWN
+                && !kept.refused.iter().any(|m| m.as_ref() == original)
+            {
+                kept.refused.push(original.to_vec().into_boxed_slice());
+            }
+            drop(kept);
+            warn_once(Warning::Unreadable);
+            false
+        }
+        Err(Refusal::NothingDrawn) => {
+            warn_once(Warning::NothingDrawn);
+            false
+        }
+    }
+}
+
+/// The redrawn copy of `original` for `bindings`, drawn once for each distinct
+/// `(original, bindings)` pair. `None` when it cannot be drawn.
+fn redrawn_for(original: &[u8], bindings: PromptBindings) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
-            .find(|drawn| drawn.original == original)
+            .find(|drawn| drawn.bindings == bindings && drawn.original.as_ref() == original)
             .map(|drawn| drawn.redrawn)
     };
     {
@@ -311,7 +362,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         if let Some(redrawn) = drawn_before(&kept) {
             return Some(redrawn);
         }
-        if kept.refused.contains(&original) {
+        if kept.refused.iter().any(|m| m.as_ref() == original) {
             return None;
         }
         if kept.drawn.len() >= MOST_DRAWN {
@@ -322,15 +373,24 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     }
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let warning = match key_caps(&original, &glyph) {
+    let warning = match key_caps_for_bindings(original, &bindings, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
+            if kept.drawn.len() >= MOST_DRAWN {
+                drop(kept);
+                warn_once(Warning::TooManyMovies);
+                return None;
+            }
             let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
+            kept.drawn.push(Drawn {
+                original: original.to_vec().into_boxed_slice(),
+                bindings,
+                redrawn,
+            });
             drop(kept);
             tracing::info!(
                 bytes = redrawn.len(),
@@ -342,16 +402,20 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
         Err(Refusal::Unreadable) => Warning::Unreadable,
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };
-    let mut kept = kept();
-    if kept.refused.len() < MOST_DRAWN && !kept.refused.contains(&original) {
-        kept.refused.push(original);
+    if matches!(warning, Warning::Unreadable) {
+        let mut kept = kept();
+        if kept.refused.len() < MOST_DRAWN
+            && !kept.refused.iter().any(|m| m.as_ref() == original)
+        {
+            kept.refused.push(original.to_vec().into_boxed_slice());
+        }
     }
-    drop(kept);
     warn_once(warning);
     None
 }
 
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
+/// Remembers the untouched original bytes of the movie at `memory` when it is
+/// the icon movie, warms the KBM cache if keyboard/mouse is currently active,
 /// and forgets what the store kept under its tag before.
 ///
 /// # Safety
@@ -359,10 +423,16 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let original = unsafe { copy_of(memory) };
+    let verified = original.filter(|bytes| verify_icon_movie(bytes));
+    if let Some(ref bytes) = verified
+        && input_prompts::last_input_device() == InputDevice::KeyboardMouse
+    {
+        let _ = redrawn_for(bytes, input_prompts::active_prompt_bindings());
+    }
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(original) = verified else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -372,37 +442,56 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        original,
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
+/// The untouched original icon movie kept by the store at `memory`.
+fn stored_original(memory: &InMemory) -> Option<Box<[u8]>> {
     kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| stored.original.clone())
 }
 
-/// Answers a movie that loads the icon movie by name with our copy.
+/// Answers a movie that loads the icon movie by name:
+/// - On [`InputDevice::Gamepad`], leaves `out` untouched so the title loads its
+///   original Xbox controller icons without clobbering them.
+/// - On [`InputDevice::KeyboardMouse`], substitutes the cached/redrawn copy for
+///   the live [`input_prompts::active_prompt_bindings`].
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some(original) = stored_original(memory) else {
         return;
     };
-    // SAFETY: the name in the caller's record, owned by the caller.
-    let Some(text) =
-        unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
-    else {
-        return;
-    };
-    // SAFETY: the title's own string assignment on the answer string, the
-    // way the title's function has just assigned it; the text is copied.
-    unsafe { (title.assign_string)(out, text.as_ptr()) };
-    if !SERVED.swap(true, Ordering::Relaxed) {
-        tracing::info!("prompts: the title loads the icon movie with key caps");
+    match input_prompts::last_input_device() {
+        InputDevice::Gamepad => {
+            if LAST_LOGGED_DEVICE.swap(2, Ordering::Relaxed) != 2 {
+                tracing::info!(
+                    "prompts: Gamepad active; serving title's original Xbox icon movie"
+                );
+            }
+        }
+        InputDevice::KeyboardMouse => {
+            let bindings = input_prompts::active_prompt_bindings();
+            let Some(movie) = redrawn_for(&original, bindings) else {
+                return;
+            };
+            // SAFETY: the name in the caller's record, owned by the caller.
+            let Some(text) =
+                unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
+            else {
+                return;
+            };
+            // SAFETY: the title's own string assignment on the answer string, the
+            // way the title's function has just assigned it; the text is copied.
+            unsafe { (title.assign_string)(out, text.as_ptr()) };
+            if LAST_LOGGED_DEVICE.swap(1, Ordering::Relaxed) != 1 {
+                tracing::info!("prompts: Keyboard/Mouse active; serving key-cap icon movie");
+            }
+        }
     }
 }
 
@@ -447,7 +536,10 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
-    use super::super::fixtures::{icon_movie, known_icons};
+    use victory_core::input_prompts::{self, InputDevice, PromptBindings};
+    use victory_core::pad::PadControl;
+
+    use super::super::fixtures::{LIVE_BUS_TEST_LOCK, icon_movie, known_icons};
     use super::{
         InMemory, LARGEST_MOVIE_BYTES, Location, Request, TEXT_BUFFER_BYTES, TITLE, Title,
         UiString, UiText, address_text, movie_address,
@@ -606,14 +698,14 @@ mod tests {
 
     #[test]
     fn a_movie_loaded_by_name_is_answered_with_the_redrawn_copy_of_what_the_store_holds() {
-        assert!(
-            TITLE
-                .set(Title {
-                    build_address,
-                    assign_string,
-                })
-                .is_ok()
-        );
+        let _guard = LIVE_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = TITLE.set(Title {
+            build_address,
+            assign_string,
+        });
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        input_prompts::publish_prompt_bindings(PromptBindings::gta_default());
+
         let name = block(b"our.movie");
         let icons = icon_movie(&known_icons());
         let again = icons.clone();
@@ -645,5 +737,64 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+
+        input_prompts::reset_last_input_device();
+        input_prompts::reset_prompt_bindings();
+    }
+
+    #[test]
+    fn hook_switches_live_between_gamepad_kbm_and_rebinds() {
+        let _guard = LIVE_BUS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = TITLE.set(Title {
+            build_address,
+            assign_string,
+        });
+        let name = block(b"icons.gfx");
+        let icons = icon_movie(&known_icons());
+        let snapshot = icons.clone();
+        let entry = in_memory(&icons, "live-switch-tag");
+
+        // Start on Gamepad: HandedOver remembers the icon movie, LoadedByAMovie keeps original Xbox movie.
+        input_prompts::set_last_input_device(InputDevice::Gamepad);
+        input_prompts::publish_prompt_bindings(PromptBindings::gta_default());
+        assert_eq!(ask(0, &name, &entry), [""; 0]);
+        assert_eq!(ask(3, &name, &entry), [""; 0]);
+        assert_eq!(icons, snapshot, "original Xbox bytes must never be mutated");
+
+        // Switch live to KeyboardMouse: lazily draws and serves GTA KBM key-cap movie.
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        let kbm_gta = ask(3, &name, &entry);
+        assert_eq!(kbm_gta.len(), 1);
+        let gta_mem = InMemory::parse(&kbm_gta[0]).unwrap();
+        assert_ne!(gta_mem.address, icons.as_ptr().addr());
+
+        // Switch live back to Gamepad: title's original Xbox icon movie stands untouched.
+        input_prompts::set_last_input_device(InputDevice::Gamepad);
+        assert_eq!(ask(3, &name, &entry), [""; 0]);
+
+        // Switch live back to KeyboardMouse: reuses exact cached GTA key-cap movie.
+        input_prompts::set_last_input_device(InputDevice::KeyboardMouse);
+        assert_eq!(ask(3, &name, &entry), kbm_gta);
+
+        // Live F1 Controls rebind (Interact -> H): serves freshly redrawn movie at a distinct address.
+        let mut rebound = PromptBindings::gta_default();
+        rebound.set_key(PadControl::Right, b'H');
+        input_prompts::publish_prompt_bindings(rebound);
+        let kbm_rebound = ask(3, &name, &entry);
+        assert_eq!(kbm_rebound.len(), 1);
+        let rebound_mem = InMemory::parse(&kbm_rebound[0]).unwrap();
+        assert_ne!(rebound_mem.address, gta_mem.address);
+        assert_ne!(rebound_mem.address, icons.as_ptr().addr());
+
+        // Switch live to Stock KBM preset: serves distinct stock key-cap movie.
+        input_prompts::publish_prompt_bindings(PromptBindings::stock());
+        let kbm_stock = ask(3, &name, &entry);
+        assert_eq!(kbm_stock.len(), 1);
+        let stock_mem = InMemory::parse(&kbm_stock[0]).unwrap();
+        assert_ne!(stock_mem.address, gta_mem.address);
+        assert_ne!(stock_mem.address, rebound_mem.address);
+
+        input_prompts::reset_last_input_device();
+        input_prompts::reset_prompt_bindings();
     }
 }

@@ -94,14 +94,15 @@ impl HostPolicy {
             let ours = victory_gpu::titlewrite::import(name, address);
             // Descriptor heap hooks: copies into the hooked view heap go through our view.
             let ours = victory_gpu::heap_hooks::import(name, ours);
-            if ours != address {
-                return Some(ours);
-            }
-        }
-        // With a timeline asked for, what threads wait with is wrapped.
-        #[cfg(all(windows, feature = "diagnostics"))]
-        if let ImportSymbol::Name { name, .. } = symbol {
-            return Some(victory_gpu::timeline::import(name, address));
+            // With a timeline asked for, what threads wait with is wrapped.
+            #[cfg(feature = "diagnostics")]
+            let ours = victory_gpu::timeline::import(name, ours);
+            let ours = if victory_gpu::trace_log::enabled() {
+                crate::modules::dstorage::trace_wait_import(name, ours)
+            } else {
+                ours
+            };
+            return Some(ours);
         }
         Some(address)
     }

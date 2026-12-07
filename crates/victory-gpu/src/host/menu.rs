@@ -12,6 +12,8 @@
 //! (default `victory-settings.txt` next to the runner) and apply on restart.
 //! Key bindings save to `victory-controls.txt`.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -110,6 +112,7 @@ struct Item {
     var: &'static str,
     label: &'static str,
     values: &'static [(&'static str, &'static str)],
+    #[allow(dead_code)]
     live: bool,
 }
 
@@ -284,23 +287,473 @@ const ITEMS: &[Item] = &[
     },
     Item { var: "VICTORY_RT_SKIP_DEAD", label: "SKIP DEAD RT PASSES", values: ON_OFF, live: false },
     Item { var: "VICTORY_EARLY_DEPTH", label: "EARLY DEPTH TEST", values: ON_OFF, live: false },
+    Item { var: "VICTORY_HW_RT", label: "RAY TRACING (DXR 1.1)", values: OFF_ON, live: false },
 ];
+
+const EXPERIMENTAL_SECTION: &str = "EXPERIMENTAL";
+const HW_RT_ROW_DETAIL: &str = "EXP: ~-3..4 FPS, +1 GB VRAM (RTX 3060) | 1ST RUN ~2.5M CACHE";
+const HW_RT_PENDING_DETAIL: &str = "(PENDING RESTART) ~-3..4 FPS, +1 GB VRAM | ~2.5M CACHE";
+const HW_RT_HINT: &str =
+    "FIRST LAUNCH WITH RT TAKES ~2.5 MIN SHADER COMPILE, THEN LOADS FROM CACHE";
+const HW_RT_UNSUPPORTED_ROW: &str = "NOT SUPPORTED (DXR 1.1 TIER 1.1 REQUIRED)";
+const HW_RT_UNSUPPORTED_NOTE: &str =
+    "NOT SUPPORTED: ADAPTER LACKS D3D12 DXR 1.1 (RAYTRACING TIER 1.1)";
 
 fn get(var: &str) -> String {
     std::env::var(var).unwrap_or_default()
 }
 
-fn new_console(command_line: &str) -> std::io::Result<()> {
+fn hw_rt_item_index() -> usize {
+    ITEMS
+        .iter()
+        .position(|it| it.var == "VICTORY_HW_RT")
+        .expect("VICTORY_HW_RT in ITEMS")
+}
+
+fn is_experimental(item: &Item) -> bool {
+    matches!(item.var, "VICTORY_HW_RT")
+}
+
+/// Validates a `VICTORY_*` environment variable name so corrupted files can never panic `set_var`.
+pub fn is_valid_victory_key(k: &str) -> bool {
+    k.starts_with("VICTORY_")
+        && k.len() <= 64
+        && k.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Rejects NULs and control characters in values read from `victory-settings.txt`.
+pub fn is_valid_victory_val(v: &str) -> bool {
+    v.len() <= 512 && !v.bytes().any(|b| b < 0x20 || b == 0x7F)
+}
+
+/// Canonicalises `VICTORY_HW_RT`: ONLY exact `"1"` enables hardware RT; everything else is `"0"`.
+pub fn normalize_hw_rt(raw: Option<&str>) -> &'static str {
+    if raw.is_some_and(|v| v.trim() == "1") {
+        "1"
+    } else {
+        "0"
+    }
+}
+
+fn normalize_item_value(var: &str, raw: &str) -> String {
+    if var == "VICTORY_HW_RT" {
+        normalize_hw_rt(Some(raw)).to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Safely parses `victory-settings.txt` bytes, ignoring binary/UTF-8 corruption, comments, and
+/// malformed lines while normalising invalid `VICTORY_HW_RT` values to `"0"`.
+pub fn parse_settings_file_bytes(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw_line in bytes.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if raw_line
+            .iter()
+            .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)
+        {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(raw_line) else {
+            continue;
+        };
+        let line = text.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let k = k.trim();
+        let v = v.trim();
+        if !is_valid_victory_key(k) || !is_valid_victory_val(v) {
+            continue;
+        }
+        if k == "VICTORY_HW_RT" {
+            out.push((k.to_owned(), normalize_hw_rt(Some(v)).to_owned()));
+        } else {
+            out.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    out
+}
+
+const EXACT64_NON_RT_DEFAULT: &str = "71883e40620a567a+7168dd781ca7efb9";
+const EXACT64_HW_RT_HASH: &str = "34992f2b65a789a5";
+const EXACT64_HW_RT_DEFAULT: &str = "71883e40620a567a+7168dd781ca7efb9+34992f2b65a789a5";
+const HW_RT_INTERLOCK_ZERO_VARS: [&str; 9] = [
+    "VICTORY_RAGE_BVH_SKIP",
+    "VICTORY_RAGE_BVH_JOB_SKIP",
+    "VICTORY_RAGE_SR_FALLBACK",
+    "VICTORY_BVH_STUB",
+    "VICTORY_BVH_MISS",
+    "VICTORY_BVH_BUILDER",
+    "VICTORY_RT_SKIP_DEAD",
+    "VICTORY_RT_SKIP_GATHER_COPY",
+    "VICTORY_SKIP_BVH",
+];
+
+/// Non-RT reflection/BVH tuning vars where non-empty launcher env takes precedence over
+/// stale entries in `victory-settings.txt`, and which must be stripped when restarting out
+/// of a live `RT=ON` session where RT interlocks previously forced them.
+const LAUNCHER_PRECEDENCE_NON_RT_VARS: [&str; 3] = [
+    "VICTORY_SKIP_BVH",
+    "VICTORY_RAGE_SR_FALLBACK",
+    "VICTORY_RAYMISS_KEEP",
+];
+
+/// Returns `true` when the raw candidate `VICTORY_HW_RT` (from `saved`, else `env`) is `"1"`,
+/// allowing callers (`run.rs`) to probe D3D12 DXR 1.1 support lazily only when RT was requested.
+pub fn wants_hw_rt_candidate(
+    env: &BTreeMap<String, String>,
+    saved: &[(String, String)],
+) -> bool {
+    let saved_hw_rt = saved
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "VICTORY_HW_RT")
+        .map(|(_, v)| v.as_str());
+    match saved_hw_rt {
+        Some(v) => normalize_hw_rt(Some(v)) == "1",
+        None => normalize_hw_rt(env.get("VICTORY_HW_RT").map(String::as_str)) == "1",
+    }
+}
+
+fn strip_hw_rt_exact64(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "0" || trimmed == "1" {
+        return Some(trimmed.to_owned());
+    }
+    let sep = if trimmed.contains(',') && !trimmed.contains('+') {
+        ","
+    } else {
+        "+"
+    };
+    let kept: Vec<&str> = trimmed
+        .split([',', '+'])
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !h.eq_ignore_ascii_case(EXACT64_HW_RT_HASH))
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(sep))
+    }
+}
+
+/// Applies parsed `victory-settings.txt` entries onto `env` so `victory-settings.txt` ALWAYS
+/// beats `Play-VIctory.cmd`'s default `0` (and beats an inherited parent `1` when saved as `0`),
+/// clamps `VICTORY_HW_RT` to `"0"` when `!dxr11_supported`, preserves non-empty launcher-supplied
+/// `VICTORY_SKIP_BVH` / `VICTORY_RAGE_SR_FALLBACK` / `VICTORY_RAYMISS_KEEP` in non-RT mode, and
+/// enforces symmetric RT interlocks.
+pub fn apply_hw_rt_startup_map(
+    env: &mut BTreeMap<String, String>,
+    saved: &[(String, String)],
+    dxr11_supported: bool,
+) -> &'static str {
+    let prev_hw_rt = env.get("VICTORY_HW_RT").cloned();
+    let wanted_hw_rt = wants_hw_rt_candidate(env, saved);
+    let forced_off_no_dxr = wanted_hw_rt && !dxr11_supported;
+    let hw_rt = if wanted_hw_rt && dxr11_supported {
+        "1"
+    } else {
+        "0"
+    };
+    let rolling_back_from_rt =
+        forced_off_no_dxr || prev_hw_rt.as_deref().map(str::trim) == Some("1");
+    let launcher_non_empty: [(&str, bool); 3] = LAUNCHER_PRECEDENCE_NON_RT_VARS
+        .map(|k| (k, env.get(k).is_some_and(|v| !v.trim().is_empty())));
+    let launcher_supplied = |key: &str| {
+        launcher_non_empty
+            .iter()
+            .any(|&(k, present)| k == key && present)
+    };
+    for (k, v) in saved {
+        if k.starts_with("VICTORY_MENU_") {
+            continue;
+        }
+        if hw_rt == "0" && launcher_supplied(k) {
+            continue;
+        }
+        if v.is_empty() && k != "VICTORY_HW_RT" {
+            env.remove(k);
+        } else {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let saved_hw_rt = saved
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "VICTORY_HW_RT")
+        .map(|(_, v)| v.as_str());
+    env.insert("VICTORY_HW_RT".to_owned(), hw_rt.to_owned());
+
+    let restore_non_rt = rolling_back_from_rt
+        || saved_hw_rt.is_some_and(|v| normalize_hw_rt(Some(v)) == "0");
+
+    if hw_rt == "1" {
+        let has_saved = |key: &str| saved.iter().any(|(k, v)| k == key && !v.is_empty());
+        for var in HW_RT_INTERLOCK_ZERO_VARS {
+            env.insert(var.to_owned(), "0".to_owned());
+        }
+        if !has_saved("VICTORY_RAYMISS_KEEP")
+            && env
+                .get("VICTORY_RAYMISS_KEEP")
+                .is_some_and(|v| v.trim() == "0")
+        {
+            env.insert("VICTORY_RAYMISS_KEEP".to_owned(), "1".to_owned());
+        }
+        let cur = env
+            .get("VICTORY_EXACT64")
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        if cur.is_empty() {
+            env.insert("VICTORY_EXACT64".to_owned(), EXACT64_HW_RT_DEFAULT.to_owned());
+        } else if cur != "0"
+            && cur != "1"
+            && !cur
+                .split([',', '+'])
+                .any(|h| h.trim().eq_ignore_ascii_case(EXACT64_HW_RT_HASH))
+        {
+            env.insert(
+                "VICTORY_EXACT64".to_owned(),
+                format!("{cur}+{EXACT64_HW_RT_HASH}"),
+            );
+        }
+    } else if restore_non_rt {
+        let has_saved = |key: &str| saved.iter().any(|(k, v)| k == key && !v.is_empty());
+        let w0 = env.get("VICTORY_W0_PACK").is_none_or(|v| v.trim() == "1");
+        let ls_base = env
+            .get("VICTORY_LS_MEM_BASE")
+            .is_some_and(|v| v.trim() == "1");
+        let bvh_skip_default = w0 || ls_base;
+        if !has_saved("VICTORY_RAGE_BVH_SKIP") {
+            let keep_one = bvh_skip_default
+                || env
+                    .get("VICTORY_RAGE_BVH_SKIP")
+                    .is_some_and(|v| v.trim() == "1");
+            env.insert(
+                "VICTORY_RAGE_BVH_SKIP".to_owned(),
+                if keep_one { "1" } else { "0" }.to_owned(),
+            );
+        }
+        if !has_saved("VICTORY_RAGE_BVH_JOB_SKIP") {
+            let keep_one = bvh_skip_default
+                || env
+                    .get("VICTORY_RAGE_BVH_JOB_SKIP")
+                    .is_some_and(|v| v.trim() == "1");
+            env.insert(
+                "VICTORY_RAGE_BVH_JOB_SKIP".to_owned(),
+                if keep_one { "1" } else { "0" }.to_owned(),
+            );
+        }
+        if !has_saved("VICTORY_BVH_MISS") {
+            env.insert("VICTORY_BVH_MISS".to_owned(), "1".to_owned());
+        }
+        if ls_base {
+            if rolling_back_from_rt {
+                let keep_skip = env
+                    .get("VICTORY_SKIP_BVH")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty() && *v != "0")
+                    .unwrap_or("3")
+                    .to_owned();
+                env.insert("VICTORY_SKIP_BVH".to_owned(), keep_skip);
+
+                let keep_sr = env
+                    .get("VICTORY_RAGE_SR_FALLBACK")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty() && *v != "0")
+                    .unwrap_or("1")
+                    .to_owned();
+                env.insert("VICTORY_RAGE_SR_FALLBACK".to_owned(), keep_sr);
+
+                env.insert("VICTORY_RAYMISS_KEEP".to_owned(), "0".to_owned());
+            } else {
+                // Non-RT startup (not rolling back from RT=ON): never overwrite non-empty
+                // launcher-supplied values (including `0`, e.g. `-reflA` with
+                // `VICTORY_RAGE_SR_FALLBACK=0`); only populate wave-2 defaults when absent/empty
+                // (e.g. direct `victory.exe` restart after `build_restart_env` stripped RT=ON vars).
+                if env
+                    .get("VICTORY_SKIP_BVH")
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    env.insert("VICTORY_SKIP_BVH".to_owned(), "3".to_owned());
+                }
+                if env
+                    .get("VICTORY_RAGE_SR_FALLBACK")
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    env.insert("VICTORY_RAGE_SR_FALLBACK".to_owned(), "1".to_owned());
+                }
+                if env
+                    .get("VICTORY_RAYMISS_KEEP")
+                    .is_none_or(|v| v.trim().is_empty())
+                {
+                    env.insert("VICTORY_RAYMISS_KEEP".to_owned(), "0".to_owned());
+                }
+            }
+            if !has_saved("VICTORY_KEEP_ALPHA_RAYMISS") {
+                let keep_alpha = env
+                    .get("VICTORY_KEEP_ALPHA_RAYMISS")
+                    .map(|v| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("1")
+                    .to_owned();
+                env.insert("VICTORY_KEEP_ALPHA_RAYMISS".to_owned(), keep_alpha);
+            }
+        }
+        if !has_saved("VICTORY_EXACT64")
+            && let Some(cur) = env.get("VICTORY_EXACT64").cloned()
+        {
+            match strip_hw_rt_exact64(&cur) {
+                Some(cleaned) => {
+                    env.insert("VICTORY_EXACT64".to_owned(), cleaned);
+                }
+                None => {
+                    env.remove("VICTORY_EXACT64");
+                }
+            }
+        }
+    } else if prev_hw_rt.as_deref().map(str::trim) == Some("0") {
+        let has_saved = |key: &str| saved.iter().any(|(k, v)| k == key && !v.is_empty());
+        let w0 = env.get("VICTORY_W0_PACK").is_some_and(|v| v.trim() == "1");
+        if w0 {
+            if !has_saved("VICTORY_RAGE_BVH_SKIP") && !env.contains_key("VICTORY_RAGE_BVH_SKIP") {
+                env.insert("VICTORY_RAGE_BVH_SKIP".to_owned(), "1".to_owned());
+            }
+            if !has_saved("VICTORY_RAGE_BVH_JOB_SKIP")
+                && !env.contains_key("VICTORY_RAGE_BVH_JOB_SKIP")
+            {
+                env.insert("VICTORY_RAGE_BVH_JOB_SKIP".to_owned(), "1".to_owned());
+            }
+        }
+        if !has_saved("VICTORY_BVH_MISS") && !env.contains_key("VICTORY_BVH_MISS") {
+            env.insert("VICTORY_BVH_MISS".to_owned(), "1".to_owned());
+        }
+    }
+    // Frame Generation (DLSS FG / FSR 3 FG) requires the submission line
+    // (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`). When FG is enabled via
+    // `victory-settings.txt` (`VICTORY_MENU_FRAMEGEN != "0"`) or env while
+    // `VICTORY_THIN=0`, auto-enable `VICTORY_ASYNC_SUBMIT=1` unless opted out
+    // with `VICTORY_FG_AUTO_ASYNC=0`. When FG is off, preserve exact behavior.
+    let saved_menu_fg = saved
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "VICTORY_MENU_FRAMEGEN")
+        .map(|(_, v)| v.as_str());
+    let menu_fg = saved_menu_fg.or_else(|| env.get("VICTORY_MENU_FRAMEGEN").map(String::as_str));
+    let prev_auto_async = env
+        .get("VICTORY_ASYNC_SUBMIT_AUTO")
+        .is_some_and(|v| v.trim() == "1");
+    let effective_async_submit = if prev_auto_async {
+        None
+    } else {
+        env.get("VICTORY_ASYNC_SUBMIT").map(String::as_str)
+    };
+    match crate::streamline::decide_fg_auto_async(
+        env.get("VICTORY_THIN").map(String::as_str),
+        effective_async_submit,
+        env.get("VICTORY_FG_AUTO_ASYNC").map(String::as_str),
+        env.get("VICTORY_FRAMEGEN").map(String::as_str),
+        env.get("VICTORY_FSR_FRAMEGEN").map(String::as_str),
+        env.get("VICTORY_FRAMEGEN_X").map(String::as_str),
+        menu_fg,
+    ) {
+        crate::streamline::FgAsyncDecision::AutoEnable { reason } => {
+            env.insert("VICTORY_ASYNC_SUBMIT".to_owned(), "1".to_owned());
+            env.insert("VICTORY_ASYNC_SUBMIT_AUTO".to_owned(), "1".to_owned());
+            tracing::info!(
+                trigger = reason,
+                "Frame Generation enabled with VICTORY_THIN=0: auto-enabling VICTORY_ASYNC_SUBMIT=1 (submission line required for DLSS FG / FSR 3 FG; set VICTORY_FG_AUTO_ASYNC=0 to opt out)"
+            );
+        }
+        crate::streamline::FgAsyncDecision::OptedOut => {
+            if prev_auto_async {
+                env.remove("VICTORY_ASYNC_SUBMIT");
+                env.remove("VICTORY_ASYNC_SUBMIT_AUTO");
+            }
+            tracing::info!(
+                "Frame Generation enabled without submission line, but VICTORY_FG_AUTO_ASYNC=0 opted out of auto-enabling VICTORY_ASYNC_SUBMIT=1"
+            );
+        }
+        crate::streamline::FgAsyncDecision::Preserve => {
+            if prev_auto_async {
+                env.remove("VICTORY_ASYNC_SUBMIT");
+                env.remove("VICTORY_ASYNC_SUBMIT_AUTO");
+            }
+        }
+    }
+    hw_rt
+}
+
+fn encode_unicode_env_block(vars: &[(OsString, OsString)]) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut pairs: Vec<(Vec<u16>, Vec<u16>, Vec<u16>)> = vars
+        .iter()
+        .filter_map(|(k, v)| {
+            let kw: Vec<u16> = k.encode_wide().collect();
+            let vw: Vec<u16> = v.encode_wide().collect();
+            if kw.is_empty()
+                || kw.contains(&0)
+                || kw[1..].contains(&(b'=' as u16))
+                || vw.contains(&0)
+            {
+                return None;
+            }
+            let sort_key: Vec<u16> = kw
+                .iter()
+                .map(|&u| {
+                    if u < 128 {
+                        u16::from((u as u8).to_ascii_uppercase())
+                    } else {
+                        u
+                    }
+                })
+                .collect();
+            Some((sort_key, kw, vw))
+        })
+        .collect();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut block = Vec::new();
+    for (_, kw, vw) in pairs {
+        block.extend_from_slice(&kw);
+        block.push(u16::from(b'='));
+        block.extend_from_slice(&vw);
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+fn new_console(command_line: &str, env_block: Option<&[u16]>) -> std::io::Result<()> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
+        CREATE_NEW_CONSOLE, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_INFORMATION,
+        STARTUPINFOW,
     };
     let mut line: Vec<u16> = command_line.encode_utf16().chain(Some(0)).collect();
     // SAFETY: plain structs, zero is their empty value.
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: `line` is a writable, terminated UTF-16 string; no handles inherited.
+    let (flags, env_ptr) = match env_block {
+        Some(block) => (
+            CREATE_NEW_CONSOLE | CREATE_UNICODE_ENVIRONMENT,
+            block.as_ptr().cast(),
+        ),
+        None => (CREATE_NEW_CONSOLE, std::ptr::null()),
+    };
+    // SAFETY: `line` is a writable, terminated UTF-16 string; `env_ptr` is null or a valid
+    // double-NUL-terminated UTF-16 environment block outliving `CreateProcessW`.
     let made = unsafe {
         CreateProcessW(
             std::ptr::null(),
@@ -308,8 +761,8 @@ fn new_console(command_line: &str) -> std::io::Result<()> {
             std::ptr::null(),
             std::ptr::null(),
             0,
-            CREATE_NEW_CONSOLE,
-            std::ptr::null(),
+            flags,
+            env_ptr,
             std::ptr::null(),
             &startup,
             &mut process,
@@ -363,7 +816,9 @@ fn live(item: &Item) -> bool {
             | "VICTORY_WC_NO_BACK"
             | "VICTORY_TEXTURE_NO_WAIT"
             | "VICTORY_GPU_DETILE"
-    ) || (item.var == "VICTORY_MENU_FRAMEGEN" && crate::streamline::framegen_live())
+    ) || (item.var == "VICTORY_MENU_FRAMEGEN"
+        && crate::streamline::framegen_live()
+        && crate::queue::line_on())
         || (item.var == "VICTORY_MENU_DLSS" && crate::streamline::dlss_live())
         || (item.var == "VICTORY_DLSS_PRESET" && crate::streamline::dlss_live())
         || (item.var == "VICTORY_REFLEX" && crate::streamline::reflex_live())
@@ -782,21 +1237,41 @@ enum Foot {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Row {
+    Section(&'static str),
     Item(usize),
     Preset(usize),
     Action(usize),
 }
 
 fn rows(tab: Tab) -> Vec<Row> {
-    let items = ITEMS
-        .iter()
-        .enumerate()
-        .filter(move |(_, it)| on_controls_tab(it) == (tab == Tab::Controls))
-        .map(|(i, _)| Row::Item(i));
     match tab {
-        Tab::Graphics => items.collect(),
+        Tab::Graphics => {
+            let mut out: Vec<Row> = ITEMS
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| !on_controls_tab(it) && !is_experimental(it))
+                .map(|(i, _)| Row::Item(i))
+                .collect();
+            let exp: Vec<Row> = ITEMS
+                .iter()
+                .enumerate()
+                .filter(|(_, it)| !on_controls_tab(it) && is_experimental(it))
+                .map(|(i, _)| Row::Item(i))
+                .collect();
+            if !exp.is_empty() {
+                out.push(Row::Section(EXPERIMENTAL_SECTION));
+                out.extend(exp);
+            }
+            out
+        }
         Tab::Presets => (0..PRESETS.len()).map(Row::Preset).collect(),
-        Tab::Controls => items.chain((0..Action::COUNT).map(Row::Action)).collect(),
+        Tab::Controls => ITEMS
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| on_controls_tab(it))
+            .map(|(i, _)| Row::Item(i))
+            .chain((0..Action::COUNT).map(Row::Action))
+            .collect(),
     }
 }
 
@@ -1314,6 +1789,11 @@ fn line_canvas(text: &str) -> Canvas {
 pub(super) struct Menu {
     values: Vec<String>,
     started: Vec<String>,
+    /// Startup `VICTORY_HW_RT` value of this process (`"0"` or `"1"`), kept across saves to flag pending restart.
+    hw_rt_boot: String,
+    dxr11_supported: bool,
+    dxr11_override_for_test: bool,
+    reset_applied: bool,
     /// Snapshot of `values` saved right before applying a Graphics Preset so `[ UNDO PRESET ]` restores them.
     preset_backup: Option<Vec<String>>,
     unlocker: bool,
@@ -1351,15 +1831,27 @@ impl Menu {
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
         }
-        Menu::blank()
+        let mut m = Menu::blank();
+        if let Some(h) = super::host() {
+            m.sync_dxr11_from_device(&h.device);
+        }
+        m
     }
 
     fn blank() -> Menu {
-        let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
+        let values: Vec<String> = ITEMS
+            .iter()
+            .map(|i| normalize_item_value(i.var, &get(i.var)))
+            .collect();
+        let hw_rt_boot = values[hw_rt_item_index()].clone();
         let unlocker = get("VICTORY_DLSS_UNLOCKER").trim() == "1";
         Menu {
             started: values.clone(),
             values,
+            hw_rt_boot,
+            dxr11_supported: true,
+            dxr11_override_for_test: false,
+            reset_applied: false,
             preset_backup: None,
             unlocker,
             unlocker_started: unlocker,
@@ -1383,6 +1875,64 @@ impl Menu {
             failed: false,
             dir: None,
         }
+    }
+
+    fn sync_dxr11_from_device(&mut self, device: &ID3D12Device) {
+        if self.dxr11_override_for_test {
+            return;
+        }
+        let sup = crate::hwrt::supported(device);
+        if self.dxr11_supported != sup {
+            self.apply_dxr11_support(sup);
+        }
+    }
+
+    fn apply_dxr11_support(&mut self, supported: bool) {
+        self.dxr11_supported = supported;
+        if !supported {
+            let idx = hw_rt_item_index();
+            self.values[idx] = "0".to_owned();
+            self.started[idx] = "0".to_owned();
+            self.hw_rt_boot = "0".to_owned();
+        }
+        self.changed = true;
+    }
+
+    #[cfg(test)]
+    fn set_dxr11_supported(&mut self, supported: bool) {
+        self.dxr11_override_for_test = true;
+        self.apply_dxr11_support(supported);
+    }
+
+    fn item_disabled(&self, item: &Item) -> bool {
+        item.var == "VICTORY_HW_RT" && !self.dxr11_supported
+    }
+
+    fn hw_rt_value(&self) -> &'static str {
+        normalize_hw_rt(Some(&self.values[hw_rt_item_index()]))
+    }
+
+    #[cfg(test)]
+    fn load_startup_from_dir(
+        &mut self,
+        base_env: &BTreeMap<String, String>,
+    ) -> BTreeMap<String, String> {
+        let saved = self
+            .settings_file()
+            .and_then(|p| std::fs::read(p).ok())
+            .map(|b| parse_settings_file_bytes(&b))
+            .unwrap_or_default();
+        let mut env = base_env.clone();
+        apply_hw_rt_startup_map(&mut env, &saved, self.dxr11_supported);
+        for (i, item) in ITEMS.iter().enumerate() {
+            let raw = env.get(item.var).map(String::as_str).unwrap_or("");
+            self.values[i] = normalize_item_value(item.var, raw);
+        }
+        self.started = self.values.clone();
+        self.hw_rt_boot = self.values[hw_rt_item_index()].clone();
+        self.reset_applied = false;
+        self.changed = true;
+        env
     }
 
     fn open() -> bool {
@@ -1459,6 +2009,12 @@ impl Menu {
 
     fn set_index(&mut self, i: usize, idx: usize) {
         let item = &ITEMS[i];
+        if self.item_disabled(item) {
+            self.values[i] = "0".to_owned();
+            self.note = HW_RT_UNSUPPORTED_NOTE.to_owned();
+            self.changed = true;
+            return;
+        }
         let idx = idx.min(item.values.len() - 1);
         if index_of(item, &self.values[i]) == Some(idx) {
             return;
@@ -1467,6 +2023,15 @@ impl Menu {
         if live(item) {
             self.apply_live(i);
             self.note = "APPLIED LIVE (APPLY SAVES FOR NEXT START)".to_owned();
+        } else if item.var == "VICTORY_HW_RT" {
+            self.note = if self.values[i] == "1" {
+                "RAY TRACING ON (NEEDS RESTART) - 1ST RUN ~2.5 MIN SHADER COMPILE, THEN CACHED"
+            } else {
+                "RAY TRACING OFF (NEEDS RESTART) - SHADER CACHE KEPT ON DISK"
+            }
+            .to_owned();
+        } else if item.var == "VICTORY_MENU_FRAMEGEN" {
+            self.note = "FRAME GEN CHANGE NEEDS RESTART - CLICK [ APPLY & RESTART ]".to_owned();
         } else {
             self.note.clear();
         }
@@ -1513,6 +2078,10 @@ impl Menu {
     }
 
     fn apply_recommended(&mut self) {
+        let hw_rt_idx = hw_rt_item_index();
+        self.values[hw_rt_idx] = "0".to_owned();
+        self.unlocker = false;
+        self.reset_applied = true;
         for (var, value) in self.rec.clone() {
             if let Some(i) = ITEMS.iter().position(|it| it.var == var)
                 && let Some(idx) = index_of(&ITEMS[i], value)
@@ -1521,6 +2090,7 @@ impl Menu {
             }
         }
         self.note = "APPLIED RECOMMENDED PROFILE FOR YOUR PC - CLICK APPLY TO SAVE".to_owned();
+        self.changed = true;
     }
 
     fn apply_preset(&mut self, p: usize) {
@@ -1546,8 +2116,8 @@ impl Menu {
             return;
         };
         for (i, val) in prev.into_iter().enumerate() {
-            if i < self.values.len() && self.values[i] != val {
-                self.values[i] = val;
+            if i < self.values.len() && !self.item_disabled(&ITEMS[i]) && self.values[i] != val {
+                self.values[i] = normalize_item_value(ITEMS[i].var, &val);
                 if live(&ITEMS[i]) {
                     self.apply_live(i);
                 }
@@ -1593,13 +2163,30 @@ impl Menu {
             self.note = "NO SETTINGS FILE PATH".to_owned();
             return false;
         };
-        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let hw_rt_idx = hw_rt_item_index();
+        if !self.dxr11_supported {
+            self.values[hw_rt_idx] = "0".to_owned();
+        } else {
+            self.values[hw_rt_idx] = normalize_hw_rt(Some(&self.values[hw_rt_idx])).to_owned();
+        }
+
+        let existing_bytes = std::fs::read(&path).unwrap_or_default();
         let mut preserved_lines: Vec<String> = Vec::new();
         let mut kept: Vec<(String, String)> = Vec::new();
-        for raw in existing.lines() {
+        for raw_line in existing_bytes.split(|&b| b == b'\n') {
+            let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            if raw_line
+                .iter()
+                .any(|&b| (b < 0x20 && b != b'\t') || b == 0x7F)
+            {
+                continue;
+            }
+            let Ok(raw) = std::str::from_utf8(raw_line) else {
+                continue;
+            };
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
-                if !trimmed.starts_with("# Saved by the VIctory-Hydra F1 menu") {
+                if !trimmed.is_empty() && !trimmed.starts_with("# Saved by the VIctory-Hydra F1 menu") {
                     preserved_lines.push(raw.to_owned());
                 }
                 continue;
@@ -1608,16 +2195,24 @@ impl Menu {
                 let k = k.trim();
                 let v = v.trim();
                 if k.starts_with("VICTORY_") {
-                    if !v.is_empty() {
+                    if is_valid_victory_key(k) && is_valid_victory_val(v) && !v.is_empty() {
+                        let norm = if k == "VICTORY_HW_RT" {
+                            normalize_hw_rt(Some(v)).to_owned()
+                        } else {
+                            v.to_owned()
+                        };
                         kept.retain(|(ek, _)| ek != k);
-                        kept.push((k.to_owned(), v.to_owned()));
+                        kept.push((k.to_owned(), norm));
                     }
                     continue;
                 }
             }
-            preserved_lines.push(raw.to_owned());
         }
+        let had_hw_rt_in_file = kept.iter().any(|(k, _)| k == "VICTORY_HW_RT");
         for (i, item) in ITEMS.iter().enumerate() {
+            if i == hw_rt_idx {
+                continue;
+            }
             if self.values[i] == self.started[i] {
                 continue;
             }
@@ -1625,6 +2220,19 @@ impl Menu {
             if !self.values[i].is_empty() {
                 kept.push((item.var.to_owned(), self.values[i].clone()));
             }
+        }
+        let hw_rt_now = self.hw_rt_value();
+        let parent_env_hw_rt_on =
+            !cfg!(test) && std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1");
+        let write_hw_rt = hw_rt_now == "1"
+            || self.values[hw_rt_idx] != self.started[hw_rt_idx]
+            || self.values[hw_rt_idx] != self.hw_rt_boot
+            || had_hw_rt_in_file
+            || self.reset_applied
+            || parent_env_hw_rt_on;
+        kept.retain(|(k, _)| k != "VICTORY_HW_RT");
+        if write_hw_rt {
+            kept.push(("VICTORY_HW_RT".to_owned(), hw_rt_now.to_owned()));
         }
         if self.unlocker != self.unlocker_started {
             kept.retain(|(k, _)| k != "VICTORY_DLSS_UNLOCKER");
@@ -1648,6 +2256,7 @@ impl Menu {
                 tracing::info!(path = %path.display(), "settings menu: saved");
                 self.started = self.values.clone();
                 self.unlocker_started = self.unlocker;
+                self.reset_applied = false;
                 self.note = "SAVED TO VICTORY-SETTINGS.TXT".to_owned();
                 true
             }
@@ -1661,8 +2270,12 @@ impl Menu {
 
     /// Applies the live changes and saves settings and controls without restarting.
     fn apply(&mut self) -> bool {
+        let hw_rt_idx = hw_rt_item_index();
+        let hw_rt_restart = self.values[hw_rt_idx] != self.started[hw_rt_idx]
+            || self.values[hw_rt_idx] != self.hw_rt_boot;
         let unlocker_restart = self.unlocker != self.unlocker_started;
-        let restart_needed = unlocker_restart
+        let restart_needed = hw_rt_restart
+            || unlocker_restart
             || ITEMS
                 .iter()
                 .enumerate()
@@ -1682,13 +2295,114 @@ impl Menu {
             self.note = "COULD NOT SAVE CONTROLS FILE".to_owned();
             return false;
         }
-        self.note = if restart_needed {
+        self.note = if hw_rt_restart {
+            "SAVED (RESTART NEEDED FOR RAY TRACING - CLICK [ APPLY & RESTART ])"
+        } else if restart_needed {
             "SAVED (RESTART NEEDED FOR RAGE9/DLSS)"
         } else {
             "SAVED SETTINGS + CONTROLS"
         }
         .to_owned();
         true
+    }
+
+    /// Builds a clean child-process environment for [`Self::restart`] so `VICTORY_HW_RT` (`0`/`1`),
+    /// `VICTORY_MENU_FILE`, and RT interlocks are never poisoned by stale parent env vars.
+    fn build_restart_env(
+        &self,
+        parent_env: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Vec<(OsString, OsString)> {
+        let eq_key = |a: &OsStr, b: &str| a.to_str().is_some_and(|s| s.eq_ignore_ascii_case(b));
+        let mut vars: Vec<(OsString, OsString)> = parent_env.into_iter().collect();
+        let set_var = |vars: &mut Vec<(OsString, OsString)>, key: &str, val: &OsStr| {
+            vars.retain(|(k, _)| !eq_key(k, key));
+            vars.push((OsString::from(key), val.to_os_string()));
+        };
+        let remove_var = |vars: &mut Vec<(OsString, OsString)>, key: &str| {
+            vars.retain(|(k, _)| !eq_key(k, key));
+        };
+
+        let parent_was_hw_rt = self.hw_rt_boot.trim() == "1"
+            || vars.iter().any(|(k, v)| {
+                eq_key(k, "VICTORY_HW_RT") && v.to_str().is_some_and(|s| s.trim() == "1")
+            });
+        let hw_rt = if self.dxr11_supported && self.hw_rt_value() == "1" {
+            "1"
+        } else {
+            "0"
+        };
+        set_var(&mut vars, "VICTORY_HW_RT", OsStr::new(hw_rt));
+        if let Some(menu_path) = self.settings_file()
+            && !vars.iter().any(|(k, _)| eq_key(k, "VICTORY_MENU_FILE"))
+        {
+            set_var(&mut vars, "VICTORY_MENU_FILE", menu_path.as_os_str());
+        }
+        if hw_rt == "1" {
+            for var in HW_RT_INTERLOCK_ZERO_VARS {
+                set_var(&mut vars, var, OsStr::new("0"));
+            }
+            if vars.iter().any(|(k, v)| {
+                eq_key(k, "VICTORY_RAYMISS_KEEP") && v.to_str().is_some_and(|s| s.trim() == "0")
+            }) {
+                set_var(&mut vars, "VICTORY_RAYMISS_KEEP", OsStr::new("1"));
+            }
+            let exact_is_non_rt = vars.iter().any(|(k, v)| {
+                eq_key(k, "VICTORY_EXACT64") && v.to_str() == Some(EXACT64_NON_RT_DEFAULT)
+            });
+            if exact_is_non_rt {
+                remove_var(&mut vars, "VICTORY_EXACT64");
+            }
+        } else {
+            for var in [
+                "VICTORY_RAGE_BVH_SKIP",
+                "VICTORY_RAGE_BVH_JOB_SKIP",
+                "VICTORY_BVH_MISS",
+            ] {
+                remove_var(&mut vars, var);
+            }
+            if parent_was_hw_rt {
+                // Child starts with `VICTORY_HW_RT=0`, so strip vars that RT=ON interlocks
+                // previously zeroed/flipped; the launcher `.cmd` (or `apply_hw_rt_startup_map`
+                // on a direct exe restart) will repopulate clean non-RT defaults without
+                // poisoning the child, while non-RT restarts keep custom launcher values intact.
+                for var in LAUNCHER_PRECEDENCE_NON_RT_VARS {
+                    remove_var(&mut vars, var);
+                }
+            }
+            let cleaned_exact = vars
+                .iter()
+                .find(|(k, _)| eq_key(k, "VICTORY_EXACT64"))
+                .and_then(|(_, v)| v.to_str().map(str::to_owned));
+            if let Some(cur) = cleaned_exact {
+                match strip_hw_rt_exact64(&cur) {
+                    Some(cleaned) => set_var(&mut vars, "VICTORY_EXACT64", OsStr::new(&cleaned)),
+                    None => remove_var(&mut vars, "VICTORY_EXACT64"),
+                }
+            }
+        }
+        if vars.iter().any(|(k, v)| {
+            eq_key(k, "VICTORY_ASYNC_SUBMIT_AUTO") && v.to_str().is_some_and(|s| s.trim() == "1")
+        }) {
+            remove_var(&mut vars, "VICTORY_ASYNC_SUBMIT");
+            remove_var(&mut vars, "VICTORY_ASYNC_SUBMIT_AUTO");
+        }
+        let fg_menu_off = ITEMS
+            .iter()
+            .position(|it| it.var == "VICTORY_MENU_FRAMEGEN")
+            .is_some_and(|i| self.values[i].trim() == "0");
+        let parent_thin_on = vars.iter().any(|(k, v)| {
+            eq_key(k, "VICTORY_THIN") && v.to_str().is_some_and(|s| s.trim() == "1")
+        });
+        if fg_menu_off && !parent_thin_on {
+            for var in [
+                "VICTORY_FRAMEGEN",
+                "VICTORY_FSR_FRAMEGEN",
+                "VICTORY_FRAMEGEN_X",
+            ] {
+                remove_var(&mut vars, var);
+            }
+        }
+        vars
     }
 
     fn restart(&mut self) {
@@ -1721,7 +2435,9 @@ impl Menu {
             return;
         };
 
-        match new_console(&cmdline) {
+        let child_vars = self.build_restart_env(std::env::vars_os());
+        let env_block = encode_unicode_env_block(&child_vars);
+        match new_console(&cmdline, Some(&env_block)) {
             Ok(()) => {
                 tracing::info!(cmdline, "settings menu: restarting");
                 // SAFETY: immediate termination avoids Streamline DLL unload deadlocks.
@@ -1804,7 +2520,7 @@ impl Menu {
     }
 
     fn row_at(&self, lx: i32, ly: i32) -> Option<usize> {
-        if lx < LIST_X || lx >= LIST_R || ly < LIST_Y || ly >= LIST_Y + LIST_H {
+        if !(LIST_X..LIST_R).contains(&lx) || !(LIST_Y..LIST_Y + LIST_H).contains(&ly) {
             return None;
         }
         let row = self.top + ((ly - LIST_Y) / ROW_H) as usize;
@@ -1835,7 +2551,7 @@ impl Menu {
             }
         }
         let all = rows(self.tab);
-        if lx >= SB_X && lx < SB_X + SB_W && ly >= LIST_Y && ly < LIST_Y + LIST_H {
+        if (SB_X..SB_X + SB_W).contains(&lx) && (LIST_Y..LIST_Y + LIST_H).contains(&ly) {
             if ly < LIST_Y + SB_W {
                 return Some(Target::Up);
             }
@@ -1857,6 +2573,7 @@ impl Menu {
         let row = self.row_at(lx, ly)?;
         let ry = LIST_Y + (row - self.top) as i32 * ROW_H;
         match all[row] {
+            Row::Section(_) => None,
             Row::Item(i) => {
                 let item = &ITEMS[i];
                 if item.var == "VICTORY_MENU_FG_TYPE"
@@ -1866,19 +2583,20 @@ impl Menu {
                     return Some(Target::UnlockerCheck);
                 }
                 if is_bool(item) {
-                    return (lx >= LABEL_X && lx < REC_X - 4).then_some(Target::Check(i));
+                    let right = if item.var == "VICTORY_HW_RT" { LIST_R - 4 } else { REC_X - 4 };
+                    return (LABEL_X..right).contains(&lx).then_some(Target::Check(i));
                 }
                 if R::new(WIDGET_X, ry + 2, STEP_W, CHECK).has(lx, ly) {
                     Some(Target::Minus(i))
                 } else if R::new(PLUS_X, ry + 2, STEP_W, CHECK).has(lx, ly) {
                     Some(Target::Plus(i))
-                } else if lx >= TRACK_X - 2 && lx < TRACK_X + TRACK_W + 2 {
+                } else if (TRACK_X - 2..TRACK_X + TRACK_W + 2).contains(&lx) {
                     Some(Target::Track(i, slider_index(item.values.len(), lx)))
                 } else {
                     None
                 }
             }
-            Row::Preset(p) => (lx >= LIST_X && lx < LIST_R).then_some(Target::Preset(p)),
+            Row::Preset(p) => (LIST_X..LIST_R).contains(&lx).then_some(Target::Preset(p)),
             Row::Action(a) => (0..2)
                 .find(|&slot| pill_rect(ry, slot).has(lx, ly))
                 .map(|slot| Target::Pill(a, slot)),
@@ -1888,7 +2606,9 @@ impl Menu {
     fn press(&mut self, m: &Mouse) {
         let Some(geom) = self.geom else { return };
         let Some((lx, ly)) = geom.to_logical(m) else { return };
-        if let Some(row) = self.row_at(lx, ly) {
+        if let Some(row) = self.row_at(lx, ly)
+            && !matches!(rows(self.tab).get(row), Some(Row::Section(_)))
+        {
             self.at = row;
         }
         let Some(target) = self.target_at(lx, ly) else { return };
@@ -2011,18 +2731,32 @@ impl Menu {
         let all = rows(self.tab);
         let total = all.len();
         match vk {
-            VK_UP => self.at = (self.at + total - 1) % total,
-            VK_DOWN => self.at = (self.at + 1) % total,
+            VK_UP => {
+                for _ in 0..total {
+                    self.at = (self.at + total - 1) % total;
+                    if !matches!(all.get(self.at), Some(Row::Section(_))) {
+                        break;
+                    }
+                }
+            }
+            VK_DOWN => {
+                for _ in 0..total {
+                    self.at = (self.at + 1) % total;
+                    if !matches!(all.get(self.at), Some(Row::Section(_))) {
+                        break;
+                    }
+                }
+            }
             VK_LEFT | VK_RIGHT => {
                 if let Some(&Row::Item(i)) = all.get(self.at) {
                     self.change(i, if vk == VK_LEFT { -1 } else { 1 });
                 }
             }
             VK_RETURN => match all.get(self.at) {
+                Some(&Row::Section(_)) | None => {}
                 Some(&Row::Item(i)) => self.cycle(i),
                 Some(&Row::Preset(p)) => self.apply_preset(p),
                 Some(&Row::Action(a)) => self.start_capture(a, 0),
-                None => {}
             },
             VK_TAB => self.switch_tab(match self.tab {
                 Tab::Graphics => Tab::Presets,
@@ -2037,7 +2771,13 @@ impl Menu {
     /// Keeps the selected row inside the visible window of rows.
     fn follow(&mut self, total: usize) {
         if self.at < self.top {
-            self.top = self.at;
+            self.top = if self.at > 0
+                && matches!(rows(self.tab).get(self.at - 1), Some(Row::Section(_)))
+            {
+                self.at - 1
+            } else {
+                self.at
+            };
         } else if self.at >= self.top + VISIBLE {
             self.top = self.at + 1 - VISIBLE;
         }
@@ -2049,6 +2789,9 @@ impl Menu {
         let clicks = std::mem::take(&mut *mouse().lock().unwrap_or_else(|e| e.into_inner()));
         if pressed.is_empty() && clicks.is_empty() && self.capture.is_none() {
             return;
+        }
+        if let Some(h) = super::host() {
+            self.sync_dxr11_from_device(&h.device);
         }
         let quiet = self.quiet_until.is_some_and(|t| Instant::now() < t);
         for vk in pressed {
@@ -2099,6 +2842,15 @@ impl Menu {
 
     // -- painting
 
+    fn focused_item(&self) -> Option<&'static Item> {
+        let all = rows(self.tab);
+        let row = self.hover_row.unwrap_or(self.at);
+        match all.get(row) {
+            Some(&Row::Item(i)) => Some(&ITEMS[i]),
+            _ => None,
+        }
+    }
+
     fn status(&self) -> (String, u32) {
         if let Some(cap) = &self.capture {
             let which = if cap.slot == 0 { "PRIMARY" } else { "SECONDARY" };
@@ -2108,9 +2860,18 @@ impl Menu {
             );
         }
         if self.note.is_empty() {
+            if let Some(item) = self.focused_item()
+                && item.var == "VICTORY_HW_RT"
+            {
+                return if self.dxr11_supported {
+                    (HW_RT_HINT.to_owned(), CYAN)
+                } else {
+                    (HW_RT_UNSUPPORTED_NOTE.to_owned(), AMBER_TEXT)
+                };
+            }
             return ("CYAN DOT = CHANGED  -  APPLY SAVES  -  RESTART-TAGGED NEEDS A RESTART".to_owned(), DIM);
         }
-        let colour = if self.note.starts_with("COULD NOT") {
+        let colour = if self.note.starts_with("COULD NOT") || self.note.starts_with("NOT SUPPORTED") {
             RED_TEXT
         } else if self.note.starts_with("SAVED") {
             GREEN_TEXT
@@ -2120,6 +2881,7 @@ impl Menu {
         (self.note.clone(), colour)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button(&self, c: &mut Canvas, r: R, label: &str, target: Target, base: u32, hot: u32, ink: u32) {
         let bg = if self.hover == Some(target) { hot } else { base };
         c.pill(r.x, r.y, r.w, r.h, bg);
@@ -2175,14 +2937,16 @@ impl Menu {
             let row = self.top + vis;
             let Some(&kind) = all.get(row) else { break };
             let ry = LIST_Y + vis as i32 * ROW_H;
-            let selected = row == self.at;
-            if selected || self.hover_row == Some(row) {
+            let is_section = matches!(kind, Row::Section(_));
+            let selected = !is_section && row == self.at;
+            if selected || (!is_section && self.hover_row == Some(row)) {
                 c.fill(LIST_X, ry, LIST_R - LIST_X, ROW_H, ROW_HI);
             }
             if selected {
                 c.fill(LIST_X, ry, 2, ROW_H, CYAN);
             }
             match kind {
+                Row::Section(title) => self.paint_section(c, title, ry),
                 Row::Item(i) => self.paint_item(c, i, ry),
                 Row::Preset(p) => self.paint_preset(c, p, ry),
                 Row::Action(a) => self.paint_action(c, a, ry),
@@ -2204,20 +2968,42 @@ impl Menu {
         c.text_centred(0, WIN_W, REPO_Y, REPO, DIM);
     }
 
+    fn paint_section(&self, c: &mut Canvas, title: &str, ry: i32) {
+        let hdr = format!("[ {title} ]");
+        let end = c.text(LABEL_X, ry + 4, &hdr, AMBER_TEXT);
+        let line_x = end + 8;
+        if line_x < LIST_R - 6 {
+            c.fill(line_x, ry + 7, LIST_R - 6 - line_x, 1, BLUE_DIM);
+        }
+    }
+
     fn paint_item(&self, c: &mut Canvas, i: usize, ry: i32) {
         let item = &ITEMS[i];
+        let disabled = self.item_disabled(item);
         let value = &self.values[i];
-        if *value != self.started[i] {
+        if *value != self.started[i] && !disabled {
             c.fill(LIST_X + 6, ry + 6, 3, 3, CYAN);
         }
-        c.text(LABEL_X, ry + 4, item.label, TEXT);
-        let (badge, name) = if live(item) { (GREEN, "LIVE") } else { (AMBER, "RESTART") };
+        c.text(LABEL_X, ry + 4, item.label, if disabled { DIM } else { TEXT });
+        let (badge, name, badge_ink) = if disabled {
+            (TRACK, "NO DXR", DIM)
+        } else if live(item) {
+            (GREEN, "LIVE", WHITE)
+        } else {
+            (AMBER, "RESTART", WHITE)
+        };
         c.pill(BADGE_X, ry + 2, BADGE_W, BADGE_H, badge);
-        c.text_centred(BADGE_X, BADGE_W, ry + 4, name, WHITE);
+        c.text_centred(BADGE_X, BADGE_W, ry + 4, name, badge_ink);
 
         let idx = index_of(item, value);
         let shown = clip(&shown_value(item, value), 22);
         let rec_idx = self.rec_for(item.var).and_then(|rv| index_of(item, rv));
+        if disabled {
+            c.fill(WIDGET_X, ry + 2, CHECK, CHECK, FRAME);
+            c.fill(WIDGET_X + 1, ry + 3, CHECK - 2, CHECK - 2, BG);
+            c.text(WIDGET_X + CHECK + 5, ry + 4, HW_RT_UNSUPPORTED_ROW, DIM);
+            return;
+        }
         if is_bool(item) {
             let on = idx == Some(checked_idx(item));
             let hot = self.hover == Some(Target::Check(i));
@@ -2232,7 +3018,15 @@ impl Menu {
                     c.dot(WIDGET_X + dx, ry + 2 + dy, WHITE);
                 }
             }
-            c.text(WIDGET_X + CHECK + 5, ry + 4, &shown, if on { TEXT } else { DIM });
+            let val_end = c.text(WIDGET_X + CHECK + 5, ry + 4, &shown, if on { TEXT } else { DIM });
+            if item.var == "VICTORY_HW_RT" {
+                let (detail, ink) = if *value != self.hw_rt_boot {
+                    (HW_RT_PENDING_DETAIL, AMBER_TEXT)
+                } else {
+                    (HW_RT_ROW_DETAIL, GOLD_DIM)
+                };
+                c.text(val_end + 10, ry + 4, detail, ink);
+            }
         } else {
             for (x, label, target) in [
                 (WIDGET_X, "-", Target::Minus(i)),
@@ -2394,6 +3188,9 @@ impl Menu {
         }
         if open && self.hw.is_none() {
             self.set_hw(hw(host));
+        }
+        if open {
+            self.sync_dxr11_from_device(&host.device);
         }
         if self.painted != line {
             self.painted = line.clone();
@@ -2597,7 +3394,7 @@ pub(crate) fn apply_live_var(var: &str, value: &str) -> Result<(), &'static str>
             crate::streamline::set_dlss_preset_live(value);
         }
         "VICTORY_MENU_FRAMEGEN" => {
-            if !crate::streamline::framegen_live() {
+            if !crate::streamline::framegen_live() || !crate::queue::line_on() {
                 return Err("restart-only");
             }
             crate::streamline::set_framegen(value.parse().unwrap_or(0));
@@ -3063,6 +3860,7 @@ mod tests {
             "VICTORY_LEAVE_OUT",
             "VICTORY_RT_SKIP_DEAD",
             "VICTORY_EARLY_DEPTH",
+            "VICTORY_HW_RT",
         ] {
             assert!(vars.iter().any(|(v, live)| *v == var && !*live), "{var} must be restart-only");
         }
@@ -3071,5 +3869,872 @@ mod tests {
             sens.values.iter().map(|v| v.0).collect::<Vec<_>>(),
             ["0.2", "0.3", "0.4", "0.5", "0.75", "1.0", "1.25", "1.5", "2.0", "2.5", "3.0"]
         );
+    }
+
+    fn cmd_default_env() -> BTreeMap<String, String> {
+        [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+            ("VICTORY_BVH_STUB", "0"),
+            ("VICTORY_BVH_MISS", "1"),
+            ("VICTORY_RT_SKIP_DEAD", "0"),
+            ("VICTORY_RT_SKIP_GATHER_COPY", "0"),
+            ("VICTORY_EXACT64", EXACT64_NON_RT_DEFAULT),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+    }
+
+    #[test]
+    fn hw_rt_item_exists_in_experimental_section_and_is_restart_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.load_startup_from_dir(&cmd_default_env());
+
+        let hw_rt_idx = hw_rt_item_index();
+        assert_eq!(ITEMS[hw_rt_idx].var, "VICTORY_HW_RT");
+        assert_eq!(ITEMS[hw_rt_idx].values, &[("0", "OFF"), ("1", "ON")]);
+        assert!(!live(&ITEMS[hw_rt_idx]), "VICTORY_HW_RT must be restart-only");
+        assert_eq!(apply_live_var("VICTORY_HW_RT", "1"), Err("restart-only"));
+
+        let gfx_rows = rows(Tab::Graphics);
+        let sec_pos = gfx_rows
+            .iter()
+            .position(|r| *r == Row::Section(EXPERIMENTAL_SECTION))
+            .expect("EXPERIMENTAL section row on Graphics tab");
+        let item_pos = gfx_rows
+            .iter()
+            .position(|r| *r == Row::Item(hw_rt_idx))
+            .expect("VICTORY_HW_RT item row on Graphics tab");
+        assert!(sec_pos < item_pos, "VICTORY_HW_RT must appear under EXPERIMENTAL");
+
+        // Selecting VICTORY_HW_RT displays the ~2.5 min shader compile + cache hint.
+        m.at = item_pos;
+        m.follow(gfx_rows.len());
+        m.note.clear();
+        let (hint, _) = m.status();
+        assert!(
+            hint.contains("2.5 MIN") && hint.contains("CACHE"),
+            "unexpected hint: {hint}"
+        );
+
+        // Toggling to ON and clicking Apply marks restart required and exposes Restart button.
+        let vis = item_pos - m.top;
+        click(&mut m, WIDGET_X + 4, row_y(vis));
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "1");
+        assert!(m.note.contains("NEEDS RESTART"), "{}", m.note);
+
+        let (ax, ay) = rect_centre(apply_top_rect());
+        click(&mut m, ax, ay);
+        assert!(m.note.contains("RESTART NEEDED"), "{}", m.note);
+        assert!(
+            foot_buttons(Tab::Graphics)
+                .iter()
+                .any(|(f, label, _)| *f == Foot::Restart && label.contains("RESTART"))
+        );
+
+        let mut canvas = Canvas::new(WIN_W as u32, WIN_H as u32);
+        m.paint(&mut canvas);
+        assert_eq!(canvas.missing, 0);
+    }
+
+    #[test]
+    fn hw_rt_defaults_to_zero_on_missing_empty_or_corrupted_settings() {
+        // 1. Missing victory-settings.txt -> 0.
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        let env = m.load_startup_from_dir(&BTreeMap::new());
+        assert_eq!(env.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+
+        // 2. Empty and comments-only victory-settings.txt -> 0.
+        let path = dir.path().join("victory-settings.txt");
+        for content in [b"".as_slice(), b"# only a comment\r\n   \r\n".as_slice()] {
+            std::fs::write(&path, content).unwrap();
+            let env = m.load_startup_from_dir(&cmd_default_env());
+            assert_eq!(env.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+            assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+        }
+
+        // 3. Corrupted / invalid values and binary garbage / embedded NULs -> 0, no panic.
+        let corrupted_cases: &[&[u8]] = &[
+            b"VICTORY_HW_RT=banana\r\n",
+            b"VICTORY_HW_RT=2\r\n",
+            b"VICTORY_HW_RT=true\r\n",
+            b"VICTORY_HW_RT=\r\n",
+            b"not-a-key-value-line\r\n===broken===\r\n",
+            &[0xFF, 0xFE, 0x00, b'V', b'I', b'C', b'T', b'O', b'R', b'Y', b'_', b'H', b'W', b'_', b'R', b'T', b'=', b'1', 0x00, b'\n'],
+        ];
+        for (idx, bad) in corrupted_cases.iter().enumerate() {
+            std::fs::write(&path, bad).unwrap();
+            let env = m.load_startup_from_dir(&cmd_default_env());
+            assert_eq!(
+                env.get("VICTORY_HW_RT").map(String::as_str),
+                Some("0"),
+                "corrupted case {idx}"
+            );
+            assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0", "corrupted case {idx}");
+        }
+    }
+
+    #[test]
+    fn hw_rt_resets_to_zero_on_defaults_and_presets_never_enable_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.set_hw(profile("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24576, 32));
+        m.load_startup_from_dir(&cmd_default_env());
+
+        // Every hardware tier's recommended profile leaves VICTORY_HW_RT untouched (never "1").
+        for p in [
+            HwProfile::new("NVIDIA GeForce RTX 3060", Vendor::Nvidia, 12288, 12, 32),
+            HwProfile::new("NVIDIA GeForce RTX 4090", Vendor::Nvidia, 24576, 32, 64),
+            HwProfile::new("NVIDIA GeForce RTX 5090", Vendor::Nvidia, 32768, 32, 64),
+            HwProfile::new("AMD Radeon RX 7900 XTX", Vendor::Amd, 24576, 24, 64),
+        ] {
+            assert!(
+                p.recommended().iter().all(|&(k, v)| k != "VICTORY_HW_RT" || v == "0"),
+                "recommended() must never enable VICTORY_HW_RT"
+            );
+        }
+
+        // Every preset keeps VICTORY_HW_RT at 0.
+        for p in 0..PRESETS.len() {
+            m.apply_preset(p);
+            assert_eq!(
+                value_of(&m, "VICTORY_HW_RT"),
+                "0",
+                "preset {} must never enable VICTORY_HW_RT",
+                PRESETS[p].name
+            );
+        }
+
+        // User explicitly turns VICTORY_HW_RT ON and saves -> persists 1.
+        let hw_rt_idx = hw_rt_item_index();
+        m.set_index(hw_rt_idx, 1);
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "1");
+        assert!(m.apply());
+        let saved_on = std::fs::read_to_string(dir.path().join("victory-settings.txt")).unwrap();
+        assert!(saved_on.contains("VICTORY_HW_RT=1"), "{saved_on}");
+
+        // Clicking Reset to defaults (`[ * DEFAULT FOR YOUR PC ]`) resets VICTORY_HW_RT to 0.
+        let (_, _, reset_rect) = foot_buttons(Tab::Graphics)[0];
+        let (rx, ry) = rect_centre(reset_rect);
+        click(&mut m, rx, ry);
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+        assert!(m.apply());
+        let saved_off = std::fs::read_to_string(dir.path().join("victory-settings.txt")).unwrap();
+        assert!(saved_off.contains("VICTORY_HW_RT=0"), "{saved_off}");
+        assert!(!saved_off.contains("VICTORY_HW_RT=1"), "{saved_off}");
+    }
+
+    #[test]
+    fn hw_rt_saved_one_beats_cmd_zero_and_toggle_zero_beats_inherited_parent_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.load_startup_from_dir(&cmd_default_env());
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+
+        // User toggles 0 -> 1 and saves.
+        let hw_rt_idx = hw_rt_item_index();
+        m.set_index(hw_rt_idx, 1);
+        assert!(m.apply());
+
+        // Case A: Fresh Play-VIctory.cmd launch (where .cmd sets VICTORY_HW_RT=0, BVH_SKIP=1).
+        // victory-settings.txt's VICTORY_HW_RT=1 MUST win and flip all RT interlocks!
+        let mut m2 = menu();
+        m2.dir = Some(dir.path().to_path_buf());
+        let env_on = m2.load_startup_from_dir(&cmd_default_env());
+        assert_eq!(env_on.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+        assert_eq!(value_of(&m2, "VICTORY_HW_RT"), "1");
+        for zero_var in HW_RT_INTERLOCK_ZERO_VARS {
+            assert_eq!(
+                env_on.get(zero_var).map(String::as_str),
+                Some("0"),
+                "{zero_var} must be forced to 0 when VICTORY_HW_RT=1"
+            );
+        }
+        assert_eq!(
+            env_on.get("VICTORY_EXACT64").map(String::as_str),
+            Some(EXACT64_HW_RT_DEFAULT)
+        );
+
+        // Case B: Restarting from m -> m2 via build_restart_env also yields 1 cleanly.
+        let restart_on_pairs = m.build_restart_env(
+            cmd_default_env()
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        let restart_on_block = encode_unicode_env_block(&restart_on_pairs);
+        assert!(restart_on_block.ends_with(&[0, 0]));
+        let restart_on_map: BTreeMap<String, String> = restart_on_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(restart_on_map.get("VICTORY_HW_RT").map(String::as_str), Some("1"));
+
+        // Case C: Now in the HW_RT=1 session (`env_on` has VICTORY_HW_RT=1, BVH_SKIP=0),
+        // user toggles 1 -> 0, saves, and restarts!
+        m2.set_index(hw_rt_idx, 0);
+        assert!(m2.apply());
+
+        // Verify both direct parent-env inheritance (`env_on` still holding VICTORY_HW_RT=1)
+        // AND `m2.build_restart_env` yield VICTORY_HW_RT=0 and restore W0 BVH_SKIP=1 + BVH_MISS=1!
+        let mut m3_direct = menu();
+        m3_direct.dir = Some(dir.path().to_path_buf());
+        let env_off_direct = m3_direct.load_startup_from_dir(&env_on);
+        assert_eq!(env_off_direct.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(value_of(&m3_direct, "VICTORY_HW_RT"), "0");
+        assert_eq!(env_off_direct.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(env_off_direct.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(env_off_direct.get("VICTORY_BVH_MISS").map(String::as_str), Some("1"));
+        assert_eq!(
+            env_off_direct.get("VICTORY_EXACT64").map(String::as_str),
+            Some(EXACT64_NON_RT_DEFAULT)
+        );
+
+        let restart_off_pairs = m2.build_restart_env(
+            env_on
+                .into_iter()
+                .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+        );
+        let mut restart_off_map: BTreeMap<String, String> = restart_off_pairs
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(restart_off_map.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert!(!restart_off_map.contains_key("VICTORY_RAGE_BVH_SKIP"));
+        // Simulate Play-VIctory.cmd `if not defined` defaults after child spawn, then startup:
+        for (k, v) in cmd_default_env() {
+            restart_off_map.entry(k).or_insert(v);
+        }
+        let mut m3_restarted = menu();
+        m3_restarted.dir = Some(dir.path().to_path_buf());
+        let env_off_restarted = m3_restarted.load_startup_from_dir(&restart_off_map);
+        assert_eq!(env_off_restarted.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(value_of(&m3_restarted, "VICTORY_HW_RT"), "0");
+        assert_eq!(env_off_restarted.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn hw_rt_disabled_and_locked_off_when_dxr11_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("victory-settings.txt"), "VICTORY_HW_RT=1\r\n").unwrap();
+
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        m.set_dxr11_supported(false);
+        let env = m.load_startup_from_dir(&cmd_default_env());
+        assert_eq!(env.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+
+        let hw_rt_idx = hw_rt_item_index();
+        assert!(m.item_disabled(&ITEMS[hw_rt_idx]));
+
+        let gfx_rows = rows(Tab::Graphics);
+        let item_pos = gfx_rows
+            .iter()
+            .position(|r| *r == Row::Item(hw_rt_idx))
+            .unwrap();
+        m.at = item_pos;
+        m.follow(gfx_rows.len());
+        m.note.clear();
+        let (status_line, _) = m.status();
+        assert!(status_line.contains("NOT SUPPORTED"), "{status_line}");
+
+        // Mouse clicks, right-clicks, keyboard Left/Right/Enter, and direct set_index all refuse 1.
+        let vis = item_pos - m.top;
+        click(&mut m, WIDGET_X + 4, row_y(vis));
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+        assert!(m.note.contains("NOT SUPPORTED"), "{}", m.note);
+
+        m.mouse_event(at(&m, WIDGET_X + 4, row_y(vis), Click::Right));
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+
+        m.key(VK_RIGHT);
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+        m.key(VK_RETURN);
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+        m.set_index(hw_rt_idx, 1);
+        assert_eq!(value_of(&m, "VICTORY_HW_RT"), "0");
+
+        // Painting the disabled row renders cleanly with 0 missing glyphs.
+        let mut canvas = Canvas::new(WIN_W as u32, WIN_H as u32);
+        m.paint(&mut canvas);
+        assert_eq!(canvas.missing, 0);
+
+        // Saving persists VICTORY_HW_RT=0 (overwriting any stale 1).
+        assert!(m.apply());
+        let saved = std::fs::read_to_string(dir.path().join("victory-settings.txt")).unwrap();
+        assert!(saved.contains("VICTORY_HW_RT=0"), "{saved}");
+        assert!(!saved.contains("VICTORY_HW_RT=1"), "{saved}");
+    }
+
+    #[test]
+    fn apply_hw_rt_startup_map_direct_dxr11_false_and_dirty_restart_interlocks() {
+        // (a) Direct production call: manual VICTORY_HW_RT=1 in victory-settings.txt on a GPU
+        // without DXR 1.1 (`dxr11_supported = false`), even after Play-VIctory.cmd pre-zeroed
+        // BVH_SKIP/BVH_MISS and added +34992f2b65a789a5 -> forces VICTORY_HW_RT=0 + non-RT interlocks!
+        let saved_one = parse_settings_file_bytes(b"VICTORY_HW_RT=1\r\n");
+        assert!(wants_hw_rt_candidate(&cmd_default_env(), &saved_one));
+        let mut env_no_dxr: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_W0_PACK", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "0"),
+            ("VICTORY_BVH_MISS", "0"),
+            ("VICTORY_EXACT64", EXACT64_HW_RT_DEFAULT),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let res_a = apply_hw_rt_startup_map(&mut env_no_dxr, &saved_one, false);
+        assert_eq!(res_a, "0");
+        assert_eq!(env_no_dxr.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(env_no_dxr.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(env_no_dxr.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(env_no_dxr.get("VICTORY_BVH_MISS").map(String::as_str), Some("1"));
+        assert_eq!(
+            env_no_dxr.get("VICTORY_EXACT64").map(String::as_str),
+            Some(EXACT64_NON_RT_DEFAULT)
+        );
+
+        // (b) Direct `victory.exe` restart (`build_restart_env` 1 -> 0) WITHOUT mixing in
+        // `cmd_default_env()` -> `apply_hw_rt_startup_map` directly restores BVH_SKIP=1,
+        // BVH_JOB_SKIP=1, BVH_MISS=1, and strips `34992f2b65a789a5` from `VICTORY_EXACT64`!
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = menu();
+        m.dir = Some(dir.path().to_path_buf());
+        let parent_rt_env: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_W0_PACK", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "0"),
+            ("VICTORY_BVH_MISS", "0"),
+            ("VICTORY_EXACT64", "71883e40620a567a,34992f2b65a789a5,7168dd781ca7efb9"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let _ = m.load_startup_from_dir(&parent_rt_env);
+        m.values[hw_rt_item_index()] = "0".to_owned();
+        assert!(m.save());
+        let saved_zero = parse_settings_file_bytes(
+            &std::fs::read(dir.path().join("victory-settings.txt")).unwrap(),
+        );
+        let mut child_env_b: BTreeMap<String, String> = m
+            .build_restart_env(
+                parent_rt_env
+                    .into_iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert!(!wants_hw_rt_candidate(&child_env_b, &saved_zero));
+        let res_b = apply_hw_rt_startup_map(&mut child_env_b, &saved_zero, true);
+        assert_eq!(res_b, "0");
+        assert_eq!(child_env_b.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(child_env_b.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(child_env_b.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(child_env_b.get("VICTORY_BVH_MISS").map(String::as_str), Some("1"));
+        let exact_b = child_env_b.get("VICTORY_EXACT64").unwrap();
+        assert!(!exact_b.contains(EXACT64_HW_RT_HASH), "{exact_b}");
+        assert_eq!(exact_b, "71883e40620a567a,7168dd781ca7efb9");
+
+        // (c) Launch with `prev_hw_rt == "0"`, but dirty `VICTORY_BVH_MISS=0` /
+        // `VICTORY_RAGE_BVH_SKIP=0` / `+34992f2b65a789a5` in env while `VICTORY_HW_RT=0` is saved ->
+        // restores 1 and strips `34992f2b65a789a5`!
+        let mut dirty_env_c: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "0"),
+            ("VICTORY_BVH_MISS", "0"),
+            ("VICTORY_EXACT64", "abc1234567890def+34992f2b65a789a5"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let res_c = apply_hw_rt_startup_map(&mut dirty_env_c, &saved_zero, true);
+        assert_eq!(res_c, "0");
+        assert_eq!(dirty_env_c.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert_eq!(dirty_env_c.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(dirty_env_c.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(dirty_env_c.get("VICTORY_BVH_MISS").map(String::as_str), Some("1"));
+        assert_eq!(
+            dirty_env_c.get("VICTORY_EXACT64").map(String::as_str),
+            Some("abc1234567890def")
+        );
+
+        // Guard check: when `saved` has NO `VICTORY_HW_RT` entry (e.g. `run_w0_ab.py` A/B sweep),
+        // custom `VICTORY_RAGE_BVH_SKIP=0` is left untouched.
+        let mut ab_env: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(apply_hw_rt_startup_map(&mut ab_env, &[], true), "0");
+        assert_eq!(ab_env.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("0"));
+
+        // (d) fps2 launcher (`VICTORY_W0_PACK=0`, `VICTORY_LS_MEM_BASE=1`, `VICTORY_HW_RT=0`
+        // saved in `victory-settings.txt`, launcher sets `VICTORY_RAGE_BVH_SKIP=1` and
+        // `VICTORY_RAGE_BVH_JOB_SKIP=1`) MUST keep BVH skip enabled instead of clobbering to 0.
+        let mut fps2_env: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+            ("VICTORY_BVH_MISS", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(apply_hw_rt_startup_map(&mut fps2_env, &saved_zero, true), "0");
+        assert_eq!(fps2_env.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(fps2_env.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+
+        // (e) fps2 RT->non-RT restore (`VICTORY_W0_PACK=0`, `VICTORY_LS_MEM_BASE=1`,
+        // `prev_hw_rt=1`, `BVH_SKIP=0`, `SKIP_BVH=0`, `RAGE_SR_FALLBACK=0`, `RAYMISS_KEEP=1`,
+        // `saved_hw_rt=0`) restores non-RT interlocks, restores wave-2 `VICTORY_SKIP_BVH=3`,
+        // `VICTORY_RAGE_SR_FALLBACK=1`, and `VICTORY_RAYMISS_KEEP=0`, and keeps
+        // `VICTORY_KEEP_ALPHA_RAYMISS=1` (water/alpha reflections intact), while preserving
+        // `VICTORY_STREAM_POOL_MB=6224`.
+        let mut fps2_dirty_rt: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "0"),
+            ("VICTORY_RAGE_SR_FALLBACK", "0"),
+            ("VICTORY_SKIP_BVH", "0"),
+            ("VICTORY_RAYMISS_KEEP", "1"),
+            ("VICTORY_STREAM_POOL_MB", "6224"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(apply_hw_rt_startup_map(&mut fps2_dirty_rt, &saved_zero, true), "0");
+        assert_eq!(fps2_dirty_rt.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(fps2_dirty_rt.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(fps2_dirty_rt.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"));
+        assert_eq!(fps2_dirty_rt.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(fps2_dirty_rt.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+        assert_eq!(
+            fps2_dirty_rt.get("VICTORY_KEEP_ALPHA_RAYMISS").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            fps2_dirty_rt.get("VICTORY_STREAM_POOL_MB").map(String::as_str),
+            Some("6224")
+        );
+
+        // (e2) fps2 non-RT->RT (`saved_hw_rt=1`, `dxr11=true`) zeroes ALL BVH skip/fallback vars
+        // and flips `VICTORY_RAYMISS_KEEP=0` -> `1` so Hardware RT keeps sky-miss active, while
+        // preserving `VICTORY_STREAM_POOL_MB=6224`.
+        let mut fps2_rt_on: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+            ("VICTORY_RAGE_SR_FALLBACK", "1"),
+            ("VICTORY_SKIP_BVH", "3"),
+            ("VICTORY_BVH_MISS", "1"),
+            ("VICTORY_RAYMISS_KEEP", "0"),
+            ("VICTORY_STREAM_POOL_MB", "6224"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(apply_hw_rt_startup_map(&mut fps2_rt_on, &saved_one, true), "1");
+        assert_eq!(fps2_rt_on.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("0"));
+        assert_eq!(fps2_rt_on.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("0"));
+        assert_eq!(fps2_rt_on.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("0"));
+        assert_eq!(fps2_rt_on.get("VICTORY_SKIP_BVH").map(String::as_str), Some("0"));
+        assert_eq!(fps2_rt_on.get("VICTORY_BVH_MISS").map(String::as_str), Some("0"));
+        assert_eq!(fps2_rt_on.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("1"));
+        assert_eq!(
+            fps2_rt_on.get("VICTORY_STREAM_POOL_MB").map(String::as_str),
+            Some("6224")
+        );
+
+        // (f) Explicit `VICTORY_RAGE_BVH_SKIP=1` with `W0_PACK=0` and no `LS_MEM_BASE` is never
+        // downgraded to 0 when `saved_hw_rt=0`.
+        let mut explicit_skip: BTreeMap<String, String> = [
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        assert_eq!(apply_hw_rt_startup_map(&mut explicit_skip, &saved_zero, true), "0");
+        assert_eq!(explicit_skip.get("VICTORY_RAGE_BVH_SKIP").map(String::as_str), Some("1"));
+        assert_eq!(explicit_skip.get("VICTORY_RAGE_BVH_JOB_SKIP").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn apply_startup_map_auto_enables_async_submit_for_framegen_and_preserves_fg_off() {
+        let base_cmd = || -> BTreeMap<String, String> {
+            [
+                ("VICTORY_THIN", "0"),
+                ("VICTORY_FRAMEGEN", "0"),
+                ("VICTORY_FSR_FRAMEGEN", "0"),
+                ("VICTORY_FRAMEGEN_X", "0"),
+                ("VICTORY_HW_RT", "0"),
+                ("VICTORY_W0_PACK", "0"),
+                ("VICTORY_LS_MEM_BASE", "1"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+        };
+
+        // 1. FG off (`VICTORY_MENU_FRAMEGEN=0`): preserves unset or explicit `0` ASYNC_SUBMIT.
+        let saved_fg_off = parse_settings_file_bytes(
+            b"VICTORY_FRAMEGEN=0\r\nVICTORY_FSR_FRAMEGEN=0\r\nVICTORY_FRAMEGEN_X=0\r\nVICTORY_MENU_FRAMEGEN=0\r\n",
+        );
+        let mut env_off = base_cmd();
+        apply_hw_rt_startup_map(&mut env_off, &saved_fg_off, true);
+        assert_eq!(env_off.get("VICTORY_ASYNC_SUBMIT"), None);
+        assert_eq!(env_off.get("VICTORY_ASYNC_SUBMIT_AUTO"), None);
+
+        let mut env_off_zero = base_cmd();
+        env_off_zero.insert("VICTORY_ASYNC_SUBMIT".to_owned(), "0".to_owned());
+        apply_hw_rt_startup_map(&mut env_off_zero, &saved_fg_off, true);
+        assert_eq!(env_off_zero.get("VICTORY_ASYNC_SUBMIT").map(String::as_str), Some("0"));
+
+        // 2. Saved `VICTORY_MENU_FRAMEGEN=2` (Run A repro) or `=1` auto-enables `VICTORY_ASYNC_SUBMIT=1`,
+        //    even when `VICTORY_THIN=0` and `VICTORY_ASYNC_SUBMIT=0`.
+        for val in ["1", "2"] {
+            let saved_fg_on = parse_settings_file_bytes(
+                format!(
+                    "VICTORY_FRAMEGEN=0\r\nVICTORY_FSR_FRAMEGEN=0\r\nVICTORY_FRAMEGEN_X=0\r\nVICTORY_MENU_FRAMEGEN={val}\r\n"
+                )
+                .as_bytes(),
+            );
+            let mut env_on = base_cmd();
+            env_on.insert("VICTORY_ASYNC_SUBMIT".to_owned(), "0".to_owned());
+            apply_hw_rt_startup_map(&mut env_on, &saved_fg_on, true);
+            assert_eq!(env_on.get("VICTORY_ASYNC_SUBMIT").map(String::as_str), Some("1"));
+            assert_eq!(env_on.get("VICTORY_ASYNC_SUBMIT_AUTO").map(String::as_str), Some("1"));
+        }
+
+        // 3. Env `VICTORY_FRAMEGEN=1`, `VICTORY_FSR_FRAMEGEN=1`, or `VICTORY_FRAMEGEN_X=1`
+        //    auto-enables `VICTORY_ASYNC_SUBMIT=1` when not overridden by saved file.
+        for (key, val) in [
+            ("VICTORY_FRAMEGEN", "1"),
+            ("VICTORY_FSR_FRAMEGEN", "1"),
+            ("VICTORY_FRAMEGEN_X", "1"),
+        ] {
+            let mut env_var = base_cmd();
+            env_var.insert(key.to_owned(), val.to_owned());
+            apply_hw_rt_startup_map(&mut env_var, &[], true);
+            assert_eq!(
+                env_var.get("VICTORY_ASYNC_SUBMIT").map(String::as_str),
+                Some("1"),
+                "expected auto-enable for {key}={val}"
+            );
+        }
+
+        // 4. Explicit opt-out (`VICTORY_FG_AUTO_ASYNC=0`) leaves `VICTORY_ASYNC_SUBMIT=0`.
+        let saved_fg_2 = parse_settings_file_bytes(b"VICTORY_MENU_FRAMEGEN=2\r\n");
+        let mut env_opt_out = base_cmd();
+        env_opt_out.insert("VICTORY_ASYNC_SUBMIT".to_owned(), "0".to_owned());
+        env_opt_out.insert("VICTORY_FG_AUTO_ASYNC".to_owned(), "0".to_owned());
+        apply_hw_rt_startup_map(&mut env_opt_out, &saved_fg_2, true);
+        assert_eq!(env_opt_out.get("VICTORY_ASYNC_SUBMIT").map(String::as_str), Some("0"));
+        assert_eq!(env_opt_out.get("VICTORY_ASYNC_SUBMIT_AUTO"), None);
+
+        // 5. Stale auto-enabled `VICTORY_ASYNC_SUBMIT=1` is cleared when FG is turned back off.
+        let mut env_reverted = base_cmd();
+        env_reverted.insert("VICTORY_ASYNC_SUBMIT".to_owned(), "1".to_owned());
+        env_reverted.insert("VICTORY_ASYNC_SUBMIT_AUTO".to_owned(), "1".to_owned());
+        apply_hw_rt_startup_map(&mut env_reverted, &saved_fg_off, true);
+        assert_eq!(env_reverted.get("VICTORY_ASYNC_SUBMIT"), None);
+        assert_eq!(env_reverted.get("VICTORY_ASYNC_SUBMIT_AUTO"), None);
+
+        // 6. Live toggle returns `Err("restart-only")` when submission line / FG is not live.
+        assert_eq!(apply_live_var("VICTORY_MENU_FRAMEGEN", "2"), Err("restart-only"));
+
+        // 7. `build_restart_env` strips auto-enabled ASYNC_SUBMIT and stale FG vars when FG is off.
+        let mut m = menu();
+        if let Some(idx) = ITEMS.iter().position(|it| it.var == "VICTORY_MENU_FRAMEGEN") {
+            m.values[idx] = "0".to_owned();
+        }
+        let restart_env: BTreeMap<String, String> = m
+            .build_restart_env([
+                (OsString::from("VICTORY_THIN"), OsString::from("0")),
+                (OsString::from("VICTORY_ASYNC_SUBMIT"), OsString::from("1")),
+                (OsString::from("VICTORY_ASYNC_SUBMIT_AUTO"), OsString::from("1")),
+                (OsString::from("VICTORY_FRAMEGEN"), OsString::from("1")),
+                (OsString::from("VICTORY_FSR_FRAMEGEN"), OsString::from("1")),
+                (OsString::from("VICTORY_FRAMEGEN_X"), OsString::from("2")),
+                (OsString::from("VICTORY_STREAM_POOL_MB"), OsString::from("6224")),
+            ])
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert!(!restart_env.contains_key("VICTORY_ASYNC_SUBMIT"));
+        assert!(!restart_env.contains_key("VICTORY_ASYNC_SUBMIT_AUTO"));
+        assert!(!restart_env.contains_key("VICTORY_FRAMEGEN"));
+        assert!(!restart_env.contains_key("VICTORY_FSR_FRAMEGEN"));
+        assert!(!restart_env.contains_key("VICTORY_FRAMEGEN_X"));
+        assert_eq!(
+            restart_env.get("VICTORY_STREAM_POOL_MB").map(String::as_str),
+            Some("6224")
+        );
+    }
+
+    #[test]
+    fn build_restart_env_preserves_stream_pool_6224_across_rt_modes() {
+        for hw_rt in ["0", "1"] {
+            let mut m = menu();
+            m.dxr11_supported = true;
+            if let Some(idx) = ITEMS.iter().position(|it| it.var == "VICTORY_HW_RT") {
+                m.values[idx] = hw_rt.to_owned();
+            }
+            let restart_env: BTreeMap<String, String> = m
+                .build_restart_env([
+                    (OsString::from("VICTORY_STREAM_POOL_MB"), OsString::from("6224")),
+                    (OsString::from("VICTORY_RAYMISS_KEEP"), OsString::from("0")),
+                    (OsString::from("VICTORY_KEEP_ALPHA_RAYMISS"), OsString::from("1")),
+                ])
+                .into_iter()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+                .collect();
+            assert_eq!(
+                restart_env.get("VICTORY_STREAM_POOL_MB").map(String::as_str),
+                Some("6224"),
+                "VICTORY_STREAM_POOL_MB=6224 must survive F1 restart when hw_rt={hw_rt}"
+            );
+            assert_eq!(
+                restart_env.get("VICTORY_KEEP_ALPHA_RAYMISS").map(String::as_str),
+                Some("1")
+            );
+            if hw_rt == "1" {
+                assert_eq!(
+                    restart_env.get("VICTORY_RAYMISS_KEEP").map(String::as_str),
+                    Some("1")
+                );
+            } else {
+                assert_eq!(
+                    restart_env.get("VICTORY_RAYMISS_KEEP").map(String::as_str),
+                    Some("0")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fps2_non_rt_launcher_precedence_and_rt_rollback_restart() {
+        let make_env = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        let saved_zero = parse_settings_file_bytes(b"VICTORY_HW_RT=0\r\n");
+        let saved_one = parse_settings_file_bytes(b"VICTORY_HW_RT=1\r\n");
+        let saved_stale_with_hw_rt = parse_settings_file_bytes(
+            b"VICTORY_HW_RT=0\r\nVICTORY_SKIP_BVH=1\r\nVICTORY_RAGE_SR_FALLBACK=0\r\nVICTORY_RAYMISS_KEEP=1\r\n",
+        );
+        let saved_stale_no_hw_rt = parse_settings_file_bytes(
+            b"VICTORY_SKIP_BVH=1\r\nVICTORY_RAGE_SR_FALLBACK=0\r\nVICTORY_RAYMISS_KEEP=1\r\n",
+        );
+
+        // 1. Launcher wave-2 default (`SKIP_BVH=3`, `RAGE_SR_FALLBACK=1`, `RAYMISS_KEEP=0`)
+        //    MUST win over `saved=[VICTORY_HW_RT=0]` AND over stale saved entries for those 3 vars.
+        let wave2_launcher = make_env(&[
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+            ("VICTORY_BVH_MISS", "1"),
+            ("VICTORY_SKIP_BVH", "3"),
+            ("VICTORY_RAGE_SR_FALLBACK", "1"),
+            ("VICTORY_RAYMISS_KEEP", "0"),
+        ]);
+        for (label, saved) in [
+            ("saved_zero", &saved_zero),
+            ("saved_stale_with_hw_rt", &saved_stale_with_hw_rt),
+            ("saved_stale_no_hw_rt", &saved_stale_no_hw_rt),
+        ] {
+            let mut env = wave2_launcher.clone();
+            assert_eq!(apply_hw_rt_startup_map(&mut env, saved, true), "0", "{label}");
+            assert_eq!(env.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"), "{label}");
+            assert_eq!(
+                env.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str),
+                Some("1"),
+                "{label}"
+            );
+            assert_eq!(env.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"), "{label}");
+        }
+
+        // 2. Launcher `-reflA` (`SKIP_BVH=1`, `RAGE_SR_FALLBACK=0`, `RAYMISS_KEEP=0`)
+        //    MUST be preserved when starting with `saved=[VICTORY_HW_RT=0]` (and even stale saved
+        //    entries) AND across a non-RT F1 restart (`build_restart_env` with `hw_rt=0`).
+        let refl_a_launcher = make_env(&[
+            ("VICTORY_HW_RT", "0"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "1"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "1"),
+            ("VICTORY_BVH_MISS", "1"),
+            ("VICTORY_SKIP_BVH", "1"),
+            ("VICTORY_RAGE_SR_FALLBACK", "0"),
+            ("VICTORY_RAYMISS_KEEP", "0"),
+        ]);
+        let saved_stale_wave2 = parse_settings_file_bytes(
+            b"VICTORY_HW_RT=0\r\nVICTORY_SKIP_BVH=3\r\nVICTORY_RAGE_SR_FALLBACK=1\r\nVICTORY_RAYMISS_KEEP=1\r\n",
+        );
+        for (label, saved) in [
+            ("reflA_saved_zero", &saved_zero),
+            ("reflA_saved_stale_wave2", &saved_stale_wave2),
+        ] {
+            let mut env = refl_a_launcher.clone();
+            assert_eq!(apply_hw_rt_startup_map(&mut env, saved, true), "0", "{label}");
+            assert_eq!(env.get("VICTORY_SKIP_BVH").map(String::as_str), Some("1"), "{label}");
+            assert_eq!(
+                env.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str),
+                Some("0"),
+                "{label}"
+            );
+            assert_eq!(env.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"), "{label}");
+        }
+
+        let mut m_non_rt = menu();
+        m_non_rt.hw_rt_boot = "0".to_owned();
+        m_non_rt.values[hw_rt_item_index()] = "0".to_owned();
+        let mut restarted_refl_a: BTreeMap<String, String> = m_non_rt
+            .build_restart_env(
+                refl_a_launcher
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(restarted_refl_a.get("VICTORY_SKIP_BVH").map(String::as_str), Some("1"));
+        assert_eq!(
+            restarted_refl_a.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(restarted_refl_a.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+        assert_eq!(apply_hw_rt_startup_map(&mut restarted_refl_a, &saved_zero, true), "0");
+        assert_eq!(restarted_refl_a.get("VICTORY_SKIP_BVH").map(String::as_str), Some("1"));
+        assert_eq!(
+            restarted_refl_a.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(restarted_refl_a.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        // 3a. RT=ON -> RT=OFF rollback (`prev_hw_rt=1`, dirty zeroed RT env, or missing vars)
+        //     and `forced_off_no_dxr` (`dxr11_supported=false`, `saved=[VICTORY_HW_RT=1]`)
+        //     restore `SKIP_BVH=3`, `RAGE_SR_FALLBACK=1`, `RAYMISS_KEEP=0`.
+        let dirty_rt_env = make_env(&[
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAGE_BVH_SKIP", "0"),
+            ("VICTORY_RAGE_BVH_JOB_SKIP", "0"),
+            ("VICTORY_BVH_MISS", "0"),
+            ("VICTORY_SKIP_BVH", "0"),
+            ("VICTORY_RAGE_SR_FALLBACK", "0"),
+            ("VICTORY_RAYMISS_KEEP", "1"),
+        ]);
+        let mut rb_prev_one = dirty_rt_env.clone();
+        assert_eq!(apply_hw_rt_startup_map(&mut rb_prev_one, &saved_zero, true), "0");
+        assert_eq!(rb_prev_one.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"));
+        assert_eq!(rb_prev_one.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(rb_prev_one.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        let mut rb_missing = make_env(&[
+            ("VICTORY_HW_RT", "1"),
+            ("VICTORY_W0_PACK", "0"),
+            ("VICTORY_LS_MEM_BASE", "1"),
+            ("VICTORY_RAYMISS_KEEP", "1"),
+        ]);
+        assert_eq!(apply_hw_rt_startup_map(&mut rb_missing, &saved_zero, true), "0");
+        assert_eq!(rb_missing.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"));
+        assert_eq!(rb_missing.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(rb_missing.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        let mut rb_no_dxr = dirty_rt_env.clone();
+        assert_eq!(apply_hw_rt_startup_map(&mut rb_no_dxr, &saved_one, false), "0");
+        assert_eq!(rb_no_dxr.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"));
+        assert_eq!(rb_no_dxr.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(rb_no_dxr.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        // 3b. F1 `RT=ON -> RT=OFF` restart via `build_restart_env`: strips stale `"0"`/`"1"` vars
+        //     from the live RT=ON session so neither a direct `victory.exe` restart nor a
+        //     `.cmd` restart (default or `-reflA`) is poisoned by stale `SKIP_BVH=0` /
+        //     `RAGE_SR_FALLBACK=0` / `RAYMISS_KEEP=1`.
+        let mut m_rt_off = menu();
+        m_rt_off.hw_rt_boot = "1".to_owned();
+        m_rt_off.values[hw_rt_item_index()] = "0".to_owned();
+        let child_from_rt: BTreeMap<String, String> = m_rt_off
+            .build_restart_env(
+                dirty_rt_env
+                    .iter()
+                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
+            )
+            .into_iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        assert_eq!(child_from_rt.get("VICTORY_HW_RT").map(String::as_str), Some("0"));
+        assert!(!child_from_rt.contains_key("VICTORY_SKIP_BVH"));
+        assert!(!child_from_rt.contains_key("VICTORY_RAGE_SR_FALLBACK"));
+        assert!(!child_from_rt.contains_key("VICTORY_RAYMISS_KEEP"));
+
+        // Direct `victory.exe` restart path (no `.cmd` wrapper):
+        let mut child_direct = child_from_rt.clone();
+        assert_eq!(apply_hw_rt_startup_map(&mut child_direct, &saved_zero, true), "0");
+        assert_eq!(child_direct.get("VICTORY_SKIP_BVH").map(String::as_str), Some("3"));
+        assert_eq!(child_direct.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str), Some("1"));
+        assert_eq!(child_direct.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        // `.cmd -reflA` restart path (`if not defined` populates `-reflA` defaults):
+        let mut child_cmd_refl_a = child_from_rt;
+        child_cmd_refl_a.entry("VICTORY_SKIP_BVH".to_owned()).or_insert_with(|| "1".to_owned());
+        child_cmd_refl_a
+            .entry("VICTORY_RAGE_SR_FALLBACK".to_owned())
+            .or_insert_with(|| "0".to_owned());
+        child_cmd_refl_a
+            .entry("VICTORY_RAYMISS_KEEP".to_owned())
+            .or_insert_with(|| "0".to_owned());
+        assert_eq!(apply_hw_rt_startup_map(&mut child_cmd_refl_a, &saved_zero, true), "0");
+        assert_eq!(child_cmd_refl_a.get("VICTORY_SKIP_BVH").map(String::as_str), Some("1"));
+        assert_eq!(
+            child_cmd_refl_a.get("VICTORY_RAGE_SR_FALLBACK").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(child_cmd_refl_a.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("0"));
+
+        // 4. RT=ON startup still zeroes every var in `HW_RT_INTERLOCK_ZERO_VARS` and flips
+        //    `VICTORY_RAYMISS_KEEP=0 -> 1`.
+        let mut rt_on_env = wave2_launcher;
+        assert_eq!(apply_hw_rt_startup_map(&mut rt_on_env, &saved_one, true), "1");
+        for var in HW_RT_INTERLOCK_ZERO_VARS {
+            assert_eq!(
+                rt_on_env.get(var).map(String::as_str),
+                Some("0"),
+                "{var} must be zeroed on RT=ON startup"
+            );
+        }
+        assert_eq!(rt_on_env.get("VICTORY_RAYMISS_KEEP").map(String::as_str), Some("1"));
     }
 }

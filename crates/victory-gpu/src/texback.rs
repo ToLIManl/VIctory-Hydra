@@ -39,9 +39,299 @@ const POOL_CAP: u64 = 64 << 20;
 const POOL_CAP_LIMITED: u64 = 32 << 20;
 /// Maximum retained capacity of a thread's tiling scratch buffer (4 MiB).
 const TILED_CAP_MOST: usize = 4 << 20;
+/// Textures up to 4 KiB (such as exposure / luminance metering LUTs) never skip
+/// across frames even when `VICTORY_W2_TEXBACK_CADENCE` is `>= 2`.
+const SMALL_EXPOSURE_MAX_BYTES: usize = 4096;
 
 #[cfg(test)]
 static TEST_POOL_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(test)]
+static TEST_CADENCE_OVERRIDE: AtomicU64 = AtomicU64::new(u64::MAX);
+#[cfg(test)]
+static TEST_W6_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+static CADENCE_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static CADENCE_USED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+static CADENCE_AB_WAS_ON: AtomicBool = AtomicBool::new(false);
+static CADENCE_LAST: Mutex<Option<HashMap<(usize, usize, usize), u64>>> = Mutex::new(None);
+
+static W6_FILTERED_GPU_ONLY: AtomicU64 = AtomicU64::new(0);
+static W6_DEDUP_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static MEM_KIND_CACHE_USED: AtomicBool = AtomicBool::new(false);
+/// Frame-stamped `(frame, Vec<(region_start, region_end, cpu_readable)>)` cache over
+/// `VirtualQuery` results for committed guest ranges; auto-invalidated on frame advance
+/// and on `replaced` / `remapped`.
+static MEM_KIND_CACHE: RwLock<(u64, Vec<(usize, usize, bool)>)> = RwLock::new((u64::MAX, Vec::new()));
+
+/// Optional W6 water/ocean readback filter & intra-frame coalescing
+/// (`VICTORY_W6_WATER_READBACK`, default `0` = OFF; live-toggleable via `VICTORY_AB`):
+/// - Restricts `texback` capture to CPU-readable `MEM_PRIVATE | MEM_COMMIT` guest memory
+///   (e.g. RAGE 9 `+0x193e1f9` `flags=0x283, prot=0x2004` allocations), filtering out
+///   `MEM_MAPPED` GPU-only RT aliasing / streaming pool ping-pong targets and `aliased_rt`.
+/// - Keeps all active-frame lists recording in submission-safe manner (for `THIN` out-of-order
+///   `Close()`), and deduplicates overwritten same-owner/range passes at landing in exact
+///   submission (`flight.order`) order via `keep_latest_valid_by_key`.
+pub(crate) fn w6_water_readback() -> bool {
+    #[cfg(test)]
+    match TEST_W6_OVERRIDE.load(Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    if victory_core::larp_bus::ls_copyback_on() {
+        return false;
+    }
+    crate::asked_for!("VICTORY_W6_WATER_READBACK")
+}
+
+/// Classifies a `VirtualQuery` `MEMORY_BASIC_INFORMATION` tuple for `texback` eligibility:
+/// - Accepts `MEM_PRIVATE | MEM_COMMIT` pages with a CPU-readable base access (`PAGE_READONLY`,
+///   `PAGE_READWRITE`, `PAGE_WRITECOPY`, `PAGE_EXECUTE_READ`, `PAGE_EXECUTE_READWRITE`,
+///   `PAGE_EXECUTE_WRITECOPY`), including pages carrying `PAGE_GUARD` (`0x100`, preserved by
+///   `xmem.rs` `HOST_PROTECTION = 0x1ff`) or `PAGE_READONLY` (`watch.rs` / `heap_hooks.rs`).
+/// - Checks `PAGE_NOACCESS` / base readability on active `protect` only, never on `alloc_protect`,
+///   because Windows keeps `AllocationProtect == PAGE_NOACCESS` forever on two-step
+///   `VirtualAlloc(MEM_RESERVE, PAGE_NOACCESS)` -> `VirtualAlloc(MEM_COMMIT, PAGE_READWRITE)`
+///   allocations.
+/// - Rejects `MEM_MAPPED` (`XMemMapPhysicalPages` `MapViewOfFile3` views in the `0xfb1a00000`
+///   GPU-only RT/UAV aliasing pool and `0xe22600000` physical streaming pool), `MEM_IMAGE`,
+///   uncommitted `MEM_RESERVE`/`MEM_FREE` placeholders, `PAGE_NOACCESS`/`PAGE_EXECUTE`, and
+///   hardware uncached/write-combined (`PAGE_NOCACHE` / `PAGE_WRITECOMBINE`) pages.
+fn is_cpu_readable_mbi(state: u32, mem_type: u32, protect: u32, alloc_protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE,
+        PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+    };
+    const READABLE_ACCESS: u32 = PAGE_READONLY
+        | PAGE_READWRITE
+        | PAGE_WRITECOPY
+        | PAGE_EXECUTE_READ
+        | PAGE_EXECUTE_READWRITE
+        | PAGE_EXECUTE_WRITECOPY;
+    const NON_CACHED_MODIFIERS: u32 = PAGE_NOCACHE | PAGE_WRITECOMBINE;
+    let access = protect & 0xff;
+    state == MEM_COMMIT
+        && mem_type == MEM_PRIVATE
+        && access != 0
+        && (access & !READABLE_ACCESS) == 0
+        && (protect & NON_CACHED_MODIFIERS) == 0
+        && (alloc_protect & NON_CACHED_MODIFIERS) == 0
+}
+
+fn virtual_query_cpu_readable(at: usize, len: usize) -> Option<(usize, usize, bool)> {
+    use std::ffi::c_void;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_NOCACHE, PAGE_WRITECOMBINE,
+        VirtualQuery,
+    };
+    const NON_CACHED_MODIFIERS: u32 = PAGE_NOCACHE | PAGE_WRITECOMBINE;
+    if at == 0 || len == 0 {
+        return None;
+    }
+    let end = at.checked_add(len)?;
+    let mut cur = at;
+    let mut span_start = usize::MAX;
+    for _ in 0..256 {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: read-only `VirtualQuery` over process VA `cur` with sized `MEMORY_BASIC_INFORMATION`.
+        let n = unsafe { VirtualQuery(cur as *const c_void, &mut mbi, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        if n == 0 || mbi.RegionSize == 0 {
+            return None;
+        }
+        let reg_start = mbi.BaseAddress as usize;
+        let reg_end = reg_start.saturating_add(mbi.RegionSize);
+        if reg_start > cur || reg_end <= cur {
+            return None;
+        }
+        if !is_cpu_readable_mbi(mbi.State, mbi.Type, mbi.Protect, mbi.AllocationProtect) {
+            // Cache committed non-private (`MEM_MAPPED`/`MEM_IMAGE`) and hardware uncached /
+            // write-combined regions for the current frame (evicted on `replaced`/`remapped`).
+            // Leave uncommitted (`MEM_RESERVE`/`MEM_FREE`) and transient `MEM_PRIVATE`
+            // `PAGE_NOACCESS` pages uncached so a subsequent `VirtualAlloc(MEM_COMMIT)` or
+            // `VirtualProtect` in the same frame is observed immediately.
+            let cacheable_negative = mbi.State == MEM_COMMIT
+                && (mbi.Type != MEM_PRIVATE
+                    || ((mbi.Protect | mbi.AllocationProtect) & NON_CACHED_MODIFIERS) != 0);
+            return if cacheable_negative {
+                Some((reg_start, reg_end, false))
+            } else {
+                None
+            };
+        }
+        span_start = span_start.min(reg_start);
+        cur = reg_end;
+        if cur >= end {
+            return Some((span_start, reg_end, true));
+        }
+    }
+    None
+}
+
+fn is_cpu_readable_guest_range(at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len).filter(|&e| at != 0 && e > at) else {
+        return false;
+    };
+    let frame = crate::frame::current();
+    if MEM_KIND_CACHE_USED.load(Ordering::Relaxed) {
+        let cache = MEM_KIND_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if cache.0 == frame
+            && let Some(hit) = cache.1.iter().find_map(|&(s, e, readable)| {
+                if readable {
+                    (s <= at && end <= e).then_some(true)
+                } else {
+                    // Any overlap with a verified non-CPU-readable committed region (such as a
+                    // 64 KiB `MEM_MAPPED` view inside a scatter-mapped 512 KiB transient target)
+                    // proves `[at, end)` is not wholly CPU-readable.
+                    (s < end && at < e).then_some(false)
+                }
+            })
+        {
+            return hit;
+        }
+    }
+    let Some((reg_start, reg_end, readable)) = virtual_query_cpu_readable(at, len) else {
+        return false;
+    };
+    if reg_start < reg_end {
+        let mut cache = MEM_KIND_CACHE.write().unwrap_or_else(|e| e.into_inner());
+        if cache.0 != frame {
+            cache.0 = frame;
+            cache.1.clear();
+        } else {
+            cache.1.retain(|&(s, e, _)| !(reg_start < e && s < reg_end));
+            if cache.1.len() >= 1024 {
+                cache.1.clear();
+            }
+        }
+        cache.1.push((reg_start, reg_end, readable));
+        MEM_KIND_CACHE_USED.store(true, Ordering::Relaxed);
+    }
+    readable
+}
+
+fn evict_mem_kind_cache(mut matches: impl FnMut(usize, usize) -> bool) {
+    if !MEM_KIND_CACHE_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut cache = MEM_KIND_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if cache.0 != crate::frame::current() {
+        cache.1.clear();
+    } else if !cache.1.is_empty() {
+        cache.1.retain(|&(s, e, _)| !matches(s, e));
+    }
+    if cache.1.is_empty() {
+        MEM_KIND_CACHE_USED.store(false, Ordering::Relaxed);
+    }
+}
+
+fn evict_mem_kind_cache_range(at: usize, len: usize) {
+    let end = at.saturating_add(len.max(1));
+    evict_mem_kind_cache(|s, e| at < e && s < end);
+}
+
+fn resource_is_cpu_readable(resource: This) -> bool {
+    if crate::resource::made_copy(resource).is_some_and(|copy| copy.aliased_rt.is_some()) {
+        return false;
+    }
+    let Some((ptr, _)) = crate::resource::texture_memory(resource) else {
+        return false;
+    };
+    let at = ptr as usize;
+    if at == 0 {
+        return false;
+    }
+    let len = crate::resource::texture_bytes(resource).unwrap_or(1).max(1) as usize;
+    let Some(end) = at.checked_add(len) else {
+        return false;
+    };
+    !crate::watch::gpu_only(at, end) && is_cpu_readable_guest_range(at, len)
+}
+
+fn parse_w2_texback_cadence(spec: Option<&str>) -> u64 {
+    let Some(raw) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
+        return 0;
+    }
+    raw.parse::<u64>().ok().map_or(0, |n| n.min(64))
+}
+
+/// Optional W2 texture-readback cadence (`VICTORY_W2_TEXBACK_CADENCE`, default `0` = OFF;
+/// also live-toggleable via `VICTORY_AB=<sec>,VICTORY_W2_TEXBACK_CADENCE`):
+/// - `0` / unset: every list writing a `VICTORY_TEXTURE_BACK` texture records a readback (stock).
+/// - `1`: records all lists as normal and deduplicates overwritten same-allocation readbacks at
+///   flight landing in submission (`flight.order`) order, keeping the final pass's output.
+/// - `N >= 2`: records all lists belonging to each active frame (`0`, `N`, `2N`, ...) so the final
+///   pass within an active frame is never dropped regardless of `THIN` worker completion order,
+///   reuses the last landed tiled bytes on intermediate frames for textures `> 4 KiB`, and clamps
+///   `<= 4 KiB` exposure/LUT textures to `1` (never skipping across frames), plus deduplicates
+///   earlier overwritten passes of the same flight at landing.
+pub(crate) fn w2_texback_cadence() -> u64 {
+    #[cfg(test)]
+    {
+        let ov = TEST_CADENCE_OVERRIDE.load(Ordering::Relaxed);
+        if ov != u64::MAX {
+            return ov;
+        }
+    }
+    if victory_core::larp_bus::ls_copyback_on() {
+        return 0;
+    }
+    static ENV_CADENCE: OnceLock<u64> = OnceLock::new();
+    let env_n = *ENV_CADENCE.get_or_init(|| {
+        let n = parse_w2_texback_cadence(std::env::var("VICTORY_W2_TEXBACK_CADENCE").ok().as_deref());
+        if n > 0 {
+            tracing::info!(
+                cadence = n,
+                small_floor_bytes = SMALL_EXPOSURE_MAX_BYTES,
+                "texture readback cadence enabled (VICTORY_W2_TEXBACK_CADENCE)"
+            );
+        }
+        n
+    });
+    #[cfg(all(windows, any(feature = "diagnostics", feature = "ab")))]
+    if let Some(ab_on) = crate::ab::pick("VICTORY_W2_TEXBACK_CADENCE") {
+        let was_on = CADENCE_AB_WAS_ON.swap(ab_on, Ordering::AcqRel);
+        if ab_on
+            && !was_on
+            && let Some(map) = CADENCE_LAST.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        {
+            map.clear();
+        }
+        return if ab_on {
+            if env_n > 0 { env_n } else { 2 }
+        } else {
+            0
+        };
+    }
+    env_n
+}
+
+/// Pure cadence schedule: maps `frame` to a non-zero monotonic stamp (`frame + 1`)
+/// so `prev_stamp == 0` uniquely identifies the first readback of an allocation, and
+/// `stamp == prev_stamp` allows every command list of an active frame to record so
+/// parallel `THIN` translation never drops a later pass in the same frame.
+fn should_record_with_cadence(cadence: u64, frame: u64, prev_stamp: u64, byte_size: usize) -> (bool, u64) {
+    let stamp = frame.saturating_add(1);
+    if cadence <= 1 || prev_stamp == 0 || stamp == prev_stamp {
+        return (true, stamp);
+    }
+    let eff = if byte_size <= SMALL_EXPOSURE_MAX_BYTES { 1 } else { cadence };
+    (stamp >= prev_stamp.saturating_add(eff), stamp)
+}
+
+fn evict_cadence(mut matches: impl FnMut(&(usize, usize, usize)) -> bool) {
+    if !CADENCE_USED.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut guard = CADENCE_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.retain(|k, _| !matches(k));
+    }
+}
 
 /// Whether read-back buffers are pooled and kept persistently mapped
 /// (`VICTORY_READBACK_POOL`, on by default; `0` disables pooling for A/B
@@ -242,7 +532,13 @@ fn give_read_back(raw: RawReadBack) {
 /// Frees all idle read-back buffers when host memory is pressured.
 pub(crate) fn trim_read_backs() {
     let freed = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    drop(freed);
+    if crate::host::sweeper::b2_stall_fix() {
+        if !freed.is_empty() {
+            crate::host::release::dispatch_one(freed);
+        }
+    } else {
+        drop(freed);
+    }
 }
 
 #[cfg(test)]
@@ -282,8 +578,14 @@ fn kinds() -> &'static [(u64, u32, u32)] {
 /// Whether title texture `resource` is of a kind copied back.
 pub(crate) fn wanted(resource: This) -> bool {
     let kinds = kinds();
-    !kinds.is_empty()
-        && crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k))
+    if kinds.is_empty() || !crate::resource::texture_kind(resource).is_some_and(|k| kinds.contains(&k)) {
+        return false;
+    }
+    if w6_water_readback() && !resource_is_cpu_readable(resource) {
+        W6_FILTERED_GPU_ONLY.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    true
 }
 
 /// An outstanding write to a specific allocation. Mapping and resource
@@ -335,15 +637,72 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
 
 pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
+    evict_cadence(|&(o, _, _)| o == owner);
 }
 
 pub(crate) fn replaced(at: usize) {
     invalidate(|ticket| ticket.at == at);
+    evict_cadence(|&(_, a, _)| a == at);
+    evict_mem_kind_cache(|s, e| s <= at && at < e);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
+    evict_cadence(|&(_, a, e)| at < e && a < end);
+    evict_mem_kind_cache_range(at, len);
+}
+
+fn claim_cadence_key(cadence: u64, frame: u64, key: (usize, usize, usize)) -> bool {
+    if cadence <= 1 {
+        return true;
+    }
+    let byte_size = key.2.saturating_sub(key.1);
+    let mut guard = CADENCE_LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    let prev = map.get(&key).copied().unwrap_or(0);
+    let (due, stamp) = should_record_with_cadence(cadence, frame, prev, byte_size);
+    if due && stamp != prev {
+        if map.len() >= 4096 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.insert(key, stamp);
+        CADENCE_USED.store(true, Ordering::Relaxed);
+    }
+    due
+}
+
+/// Checks whether `target` should emit a `COPY_SOURCE` barrier and record a GPU
+/// readback on this command list (`true` unconditionally when `VICTORY_W2_TEXBACK_CADENCE` is `0` or `1`
+/// and `VICTORY_W6_WATER_READBACK` is `0`).
+pub(crate) fn should_record(target: &Target) -> bool {
+    if w6_water_readback() {
+        if !target.fresh() {
+            return false;
+        }
+        let len = target.ticket.end.saturating_sub(target.ticket.at);
+        if target.copy.aliased_rt.is_some()
+            || crate::watch::gpu_only(target.ticket.at, target.ticket.end)
+            || !is_cpu_readable_guest_range(target.ticket.at, len)
+        {
+            W6_FILTERED_GPU_ONLY.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+    let cadence = w2_texback_cadence();
+    if cadence <= 1 {
+        return true;
+    }
+    if !target.fresh() {
+        return false;
+    }
+    let key = (target.ticket.owner, target.ticket.at, target.ticket.end);
+    if claim_cadence_key(cadence, crate::frame::current(), key) {
+        true
+    } else {
+        CADENCE_SKIPPED.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 pub(crate) struct Target {
@@ -442,12 +801,25 @@ impl Back {
         (self.ticket.at, self.ticket.end)
     }
 
+    pub(crate) fn dedup_key(&self) -> (usize, usize, usize) {
+        (self.ticket.owner, self.ticket.at, self.ticket.end)
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.ticket.valid.load(Ordering::Acquire)
+    }
+
     pub(crate) fn recycle(self) {
         self.buffer.recycle();
     }
 
     #[cfg(test)]
     pub(crate) fn test_range(at: usize, end: usize) -> Self {
+        Self::test_owner_range(0, at, end)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_owner_range(owner: usize, at: usize, end: usize) -> Self {
         use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
         let tex = Texture::new(&TextureDesc {
             dimension: Dimension::Tex2d,
@@ -464,7 +836,7 @@ impl Back {
             buffer: ReadBack(None),
             footprints: Arc::new(Footprints { subresources: Vec::new(), mips: 1, total: 0 }),
             layout: tex.planes.into_iter().next().expect("single plane").layout,
-            ticket: track(0, at, end),
+            ticket: track(owner, at, end),
         }
     }
 }
@@ -511,6 +883,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 
 std::thread_local! {
     static TILED: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static TITLE_COPY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
@@ -529,6 +902,72 @@ fn with_tiled_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
             f(&mut fallback)
         }
     })
+}
+
+fn with_title_scratch<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    TITLE_COPY.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            if scratch.len() < size {
+                scratch.resize(size, 0);
+            }
+            let out = f(&mut scratch[..size]);
+            if scratch.capacity() > TILED_CAP_MOST {
+                *scratch = Vec::new();
+            }
+            out
+        } else {
+            let mut fallback = vec![0u8; size];
+            f(&mut fallback)
+        }
+    })
+}
+
+/// Returns `(from, to)` spanning the first to last byte where `a` and `b`
+/// differ, or `(0, 0)` when identical. Scans 8 bytes per step (`u64`) from
+/// both ends before narrowing to exact byte offsets.
+pub(crate) fn diff_range(a: &[u8], b: &[u8]) -> (usize, usize) {
+    debug_assert_eq!(a.len(), b.len());
+    let len = a.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let words = len / 8;
+    let mut first_word = None;
+    for w in 0..words {
+        let off = w * 8;
+        let wa = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+        if wa != wb {
+            first_word = Some(off);
+            break;
+        }
+    }
+    let first = match first_word {
+        Some(off) => off + a[off..off + 8].iter().zip(&b[off..off + 8]).position(|(x, y)| x != y).unwrap_or(0),
+        None => {
+            let tail = words * 8;
+            match a[tail..].iter().zip(&b[tail..]).position(|(x, y)| x != y) {
+                Some(i) => tail + i,
+                None => return (0, 0),
+            }
+        }
+    };
+    // Scan from the end: tail bytes first, then u64 words down to `first / 8`.
+    let tail = words * 8;
+    if let Some(rev) = a[tail..].iter().zip(&b[tail..]).rev().position(|(x, y)| x != y) {
+        return (first, len - rev);
+    }
+    let min_w = first / 8;
+    for w in (min_w..words).rev() {
+        let off = w * 8;
+        let wa = u64::from_ne_bytes(a[off..off + 8].try_into().unwrap());
+        let wb = u64::from_ne_bytes(b[off..off + 8].try_into().unwrap());
+        if wa != wb {
+            let rev = a[off..off + 8].iter().zip(&b[off..off + 8]).rev().position(|(x, y)| x != y).unwrap_or(0);
+            return (first, off + 8 - rev);
+        }
+    }
+    (first, first + 1)
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
@@ -560,58 +999,125 @@ pub(crate) fn land(back: &Back) {
                 return false;
             }
         }
-        let title = same().then(|| tiled.to_vec());
-        // Tile outside `MAPPING.read()` / `TICKETS.read()` so xmem remaps proceed freely.
-        for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
-            let mips = back.footprints.mips;
-            let (mip, slice) = (i as u32 % mips, i as u32 / mips);
-            let f = footprint.Footprint;
-            let pitch = f.RowPitch as usize;
-            let len = pitch * (*rows as usize) * (f.Depth as usize);
-            let offset = footprint.Offset as usize;
-            if offset.saturating_add(len) > capacity {
-                return false;
+        let use_same = same();
+        let mut tile_and_write = |title: Option<&mut [u8]>| -> bool {
+            if let Some(prev) = title {
+                prev.copy_from_slice(tiled);
+                // Tile outside `MAPPING.read()` / `TICKETS.read()` so xmem remaps proceed freely.
+                for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
+                    let mips = back.footprints.mips;
+                    let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+                    let f = footprint.Footprint;
+                    let pitch = f.RowPitch as usize;
+                    let len = pitch * (*rows as usize) * (f.Depth as usize);
+                    let offset = footprint.Offset as usize;
+                    if offset.saturating_add(len) > capacity {
+                        return false;
+                    }
+                    // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+                    // `capacity` bytes, written by the GPU list whose fence has completed.
+                    let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
+                    if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                        return false;
+                    }
+                }
+                let (from, to) = diff_range(tiled, prev);
+                if to > from {
+                    let _mapping = crate::watch::title_memory_reading();
+                    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+                    if !back.ticket.valid.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+                }
+                PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
+                if to == from {
+                    SAME.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            } else {
+                // Tile outside `MAPPING.read()` / `TICKETS.read()` so xmem remaps proceed freely.
+                for (i, (footprint, rows)) in back.footprints.subresources.iter().enumerate() {
+                    let mips = back.footprints.mips;
+                    let (mip, slice) = (i as u32 % mips, i as u32 / mips);
+                    let f = footprint.Footprint;
+                    let pitch = f.RowPitch as usize;
+                    let len = pitch * (*rows as usize) * (f.Depth as usize);
+                    let offset = footprint.Offset as usize;
+                    if offset.saturating_add(len) > capacity {
+                        return false;
+                    }
+                    // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
+                    // `capacity` bytes, written by the GPU list whose fence has completed.
+                    let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
+                    if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
+                        static ONCE: std::sync::Once = std::sync::Once::new();
+                        ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                        return false;
+                    }
+                }
+                if size > 0 {
+                    let _mapping = crate::watch::title_memory_reading();
+                    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
+                    if !back.ticket.valid.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+                }
+                PUT.fetch_add(size as u64, Ordering::Relaxed);
+                true
             }
-            // SAFETY: persistently mapped `D3D12_HEAP_TYPE_READBACK` buffer of
-            // `capacity` bytes, written by the GPU list whose fence has completed.
-            let linear = unsafe { std::slice::from_raw_parts(data.add(offset), len) };
-            if let Err(e) = back.layout.tile(tiled, mip, slice, linear, pitch, pitch * (*rows as usize)) {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-                return false;
-            }
-        }
-        // With `same`: only from the first to the last byte that differs from
-        // title memory, and nothing when none does.
-        let (from, to) = match &title {
-            Some(title) => match tiled.iter().zip(title).position(|(a, b)| a != b) {
-                Some(first) => (first, size - tiled.iter().zip(title).rev().position(|(a, b)| a != b).unwrap_or(0)),
-                None => (0, 0),
-            },
-            None => (0, size),
         };
-        if to > from {
-            let _mapping = crate::watch::title_memory_reading();
-            let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
-            if !back.ticket.valid.load(Ordering::Acquire) {
-                return false;
-            }
-            crate::host::copy_mapped((at + from) as *mut u8, tiled[from..].as_ptr(), to - from, true);
+        if use_same {
+            with_title_scratch(size, |prev| tile_and_write(Some(prev)))
+        } else {
+            tile_and_write(None)
         }
-        PUT.fetch_add((to - from) as u64, Ordering::Relaxed);
-        if to == from {
-            SAME.fetch_add(1, Ordering::Relaxed);
-        }
-        true
     });
     if !landed {
         return;
     }
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
+        let cadence = w2_texback_cadence();
+        let cadence_skipped = CADENCE_SKIPPED.load(Ordering::Relaxed);
+        let w6 = w6_water_readback();
+        let w6_filtered = W6_FILTERED_GPU_ONLY.load(Ordering::Relaxed);
+        let w6_dedup = W6_DEDUP_SKIPPED.load(Ordering::Relaxed);
         if same() {
             let (put, unchanged) = (PUT.load(Ordering::Relaxed), SAME.load(Ordering::Relaxed));
-            tracing::info!(copied, bytes = size, unchanged, put_mb = put as f64 / 1e6, "texture readback landed (VICTORY_TEXBACK_SAME=1)");
+            tracing::info!(
+                copied,
+                bytes = size,
+                unchanged,
+                cadence,
+                cadence_skipped,
+                w6,
+                w6_filtered,
+                w6_dedup,
+                put_mb = put as f64 / 1e6,
+                "texture readback landed (VICTORY_TEXBACK_SAME=1)"
+            );
+        } else if w6 {
+            tracing::info!(
+                copied,
+                bytes = size,
+                w6_filtered,
+                w6_dedup,
+                cadence,
+                cadence_skipped,
+                "texture readback landed (VICTORY_W6_WATER_READBACK=1)"
+            );
+        } else if cadence > 0 {
+            tracing::info!(
+                copied,
+                bytes = size,
+                cadence,
+                cadence_skipped,
+                "texture readback landed (VICTORY_W2_TEXBACK_CADENCE)"
+            );
         } else {
             tracing::info!(copied, bytes = size, "texture readback landed");
         }
@@ -628,7 +1134,103 @@ pub(crate) fn land_many(backs: &[Back]) {
         land(&backs[0]);
         return;
     }
+    if w6_water_readback() {
+        let refs: Vec<&Back> = backs.iter().collect();
+        land_many_refs(&refs);
+        return;
+    }
     crate::land::each(backs.len(), &|i| land(&backs[i]));
+}
+
+/// Given `(owner, at, end)` keys in submission (`flight.order`) order, returns the indices
+/// of the **last** entry for each identical key so earlier overwritten passes in the same
+/// flight are skipped safely while preserving exact submission order.
+#[cfg(test)]
+fn keep_latest_by_key(keys: &[(usize, usize, usize)]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(keys.len());
+    let mut kept_rev = Vec::with_capacity(keys.len());
+    for (idx, &k) in keys.iter().enumerate().rev() {
+        if seen.insert(k) {
+            kept_rev.push(idx);
+        }
+    }
+    kept_rev.reverse();
+    kept_rev
+}
+
+/// Given `((owner, at, end), valid)` entries in submission (`flight.order`) order, returns the
+/// indices of the **last valid** entry for each non-empty `(owner, at, end)` key so earlier
+/// overwritten passes in the same flight are skipped safely while an invalidated ticket (`!valid`)
+/// never causes an earlier valid entry to be dropped.
+fn keep_latest_valid_by_key(entries: &[((usize, usize, usize), bool)]) -> Vec<usize> {
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    let mut kept_rev = Vec::with_capacity(entries.len());
+    for (idx, &(k @ (_, at, end), valid)) in entries.iter().enumerate().rev() {
+        if !valid {
+            continue;
+        }
+        if at == 0 || end <= at || seen.insert(k) {
+            kept_rev.push(idx);
+        }
+    }
+    kept_rev.reverse();
+    kept_rev
+}
+
+/// Lands texture readbacks gathered across multiple command lists of one flight.
+/// Uses the parallel `victory-land` pool whenever all target title ranges are
+/// pairwise disjoint; falls back to sequential order if any two overlap.
+pub(crate) fn land_many_refs(backs: &[&Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(backs[0]);
+        return;
+    }
+    let w6 = w6_water_readback();
+    let cadence = w2_texback_cadence();
+    let deduped: Vec<&Back>;
+    let active: &[&Back] = if cadence >= 1 || w6 {
+        let entries: Vec<((usize, usize, usize), bool)> =
+            backs.iter().map(|b| (b.dedup_key(), b.is_valid())).collect();
+        let valid_count = entries.iter().filter(|&&(_, valid)| valid).count();
+        let kept = keep_latest_valid_by_key(&entries);
+        if kept.len() < backs.len() {
+            if kept.len() < valid_count {
+                let skipped = (valid_count - kept.len()) as u64;
+                if w6 {
+                    W6_DEDUP_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+                }
+                if cadence >= 1 {
+                    CADENCE_SKIPPED.fetch_add(skipped, Ordering::Relaxed);
+                }
+            }
+            deduped = kept.into_iter().map(|i| backs[i]).collect();
+            &deduped
+        } else {
+            backs
+        }
+    } else {
+        backs
+    };
+    if active.is_empty() {
+        return;
+    }
+    if active.len() == 1 {
+        land(active[0]);
+        return;
+    }
+    let mut ranges: Vec<(usize, usize)> = active.iter().map(|b| b.range()).collect();
+    ranges.sort_unstable_by_key(|r| r.0);
+    let disjoint = ranges.windows(2).all(|w| w[0].1 <= w[1].0);
+    if disjoint {
+        crate::land::each(active.len(), &|i| land(active[i]));
+    } else {
+        for &b in active {
+            land(b);
+        }
+    }
 }
 
 /// Bytes put into title memory, and landings that put none.
@@ -683,6 +1285,30 @@ mod tests {
             };
             let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
             String::from_utf16_lossy(&desc.Description[..end])
+        }
+    }
+
+    #[test]
+    fn diff_range_matches_byte_scan_across_alignments() {
+        assert_eq!(diff_range(&[], &[]), (0, 0));
+        let same = vec![0x5Au8; 131];
+        assert_eq!(diff_range(&same, &same), (0, 0));
+
+        // Single changed byte at every offset from 0..40 (unaligned start/end/tail).
+        for len in [1, 7, 8, 9, 15, 16, 23, 64, 131] {
+            let a = vec![0xAAu8; len];
+            for pos in 0..len {
+                let mut b = a.clone();
+                b[pos] ^= 0x01;
+                assert_eq!(diff_range(&a, &b), (pos, pos + 1), "len={len} pos={pos}");
+            }
+            if len >= 2 {
+                let mut b = a.clone();
+                b[1] ^= 0xFF;
+                b[len - 2] ^= 0xFF;
+                let expected = (1, len - 1);
+                assert_eq!(diff_range(&a, &b), expected, "span len={len}");
+            }
         }
     }
 
@@ -1078,5 +1704,379 @@ mod tests {
             med_us(&unpooled_cpu) / med_us(&pooled_cpu),
         );
         assert_eq!(host.log_messages(), None);
+    }
+
+    struct CadenceOverrideGuard(u64);
+
+    impl CadenceOverrideGuard {
+        fn set(cadence: u64) -> Self {
+            let prev = TEST_CADENCE_OVERRIDE.swap(cadence, Ordering::SeqCst);
+            if let Some(map) = CADENCE_LAST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                map.clear();
+            }
+            Self(prev)
+        }
+    }
+
+    impl Drop for CadenceOverrideGuard {
+        fn drop(&mut self) {
+            if let Some(map) = CADENCE_LAST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                map.clear();
+            }
+            TEST_CADENCE_OVERRIDE.store(self.0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn w2_texback_cadence_preserves_first_sight_exposure_floor_and_remap_invalidation() {
+        let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(parse_w2_texback_cadence(None), 0);
+        assert_eq!(parse_w2_texback_cadence(Some("")), 0);
+        assert_eq!(parse_w2_texback_cadence(Some("0")), 0);
+        assert_eq!(parse_w2_texback_cadence(Some("off")), 0);
+        assert_eq!(parse_w2_texback_cadence(Some("2")), 2);
+        assert_eq!(parse_w2_texback_cadence(Some("4")), 4);
+        assert_eq!(parse_w2_texback_cadence(Some("999")), 64);
+
+        // Default `=0` and `=1` always record at `HostList::close`.
+        assert_eq!(should_record_with_cadence(0, 0, 1, 512 << 10), (true, 1));
+        assert_eq!(should_record_with_cadence(0, 5, 6, 512 << 10), (true, 6));
+        assert_eq!(should_record_with_cadence(1, 5, 6, 512 << 10), (true, 6));
+
+        // Submission-order landing dedupe (`keep_latest_by_key`) keeps the LAST pass per key!
+        let flight_keys = vec![
+            (0xA001, 0x10_0000, 0x18_0000), // idx 0: early clear/pass -> superseded by idx 2
+            (0xB002, 0x20_0000, 0x24_0000), // idx 1: sole pass -> kept
+            (0xA001, 0x10_0000, 0x18_0000), // idx 2: final pass in flight.order -> kept
+        ];
+        assert_eq!(keep_latest_by_key(&flight_keys), vec![1, 2]);
+
+        // Cadence `=2` on a 512 KiB water map: ALL lists on active frame 0 (`stamp == prev_stamp`)
+        // record (so THIN out-of-order close never drops the final pass!), frame 1 skips all lists,
+        // frame 2 records all lists, frame 3 skips, frame 4 records.
+        let _guard = CadenceOverrideGuard::set(2);
+        let water_key = (0xA001, 0x10_0000, 0x18_0000);
+        assert!(claim_cadence_key(2, 0, water_key), "first list on active frame 0 must record");
+        assert!(claim_cadence_key(2, 0, water_key), "second list on active frame 0 must ALSO record");
+        assert!(!claim_cadence_key(2, 1, water_key), "odd frame 1 list 1 must reuse landed bytes");
+        assert!(!claim_cadence_key(2, 1, water_key), "odd frame 1 list 2 must also skip");
+        assert!(claim_cadence_key(2, 2, water_key), "active frame 2 list 1 must record");
+        assert!(claim_cadence_key(2, 2, water_key), "active frame 2 list 2 must ALSO record");
+        assert!(!claim_cadence_key(2, 3, water_key), "frame 3 must skip");
+        assert!(claim_cadence_key(2, 4, water_key), "frame 4 must record");
+
+        // Cadence `=4` on a <= 4 KiB exposure/LUT texture records all lists on EVERY frame!
+        let _guard4 = CadenceOverrideGuard::set(4);
+        let exp_key = (0xB002, 0x20_0000, 0x20_1000); // exact 4096 B
+        assert!(claim_cadence_key(4, 10, exp_key));
+        assert!(claim_cadence_key(4, 10, exp_key), "second list on same frame must also record");
+        assert!(claim_cadence_key(4, 11, exp_key), "small <= 4 KiB texture must record on next frame");
+        assert!(claim_cadence_key(4, 12, exp_key), "small <= 4 KiB texture must record every frame");
+
+        // `remapped`, `replaced`, and `released` evict the cadence stamp immediately.
+        let probe_key = (0xC003, 0x30_0000, 0x31_0000); // 64 KiB
+        assert!(claim_cadence_key(4, 20, probe_key));
+        assert!(!claim_cadence_key(4, 21, probe_key));
+        remapped(0x30_8000, 0x1000);
+        assert!(claim_cadence_key(4, 21, probe_key), "remapped memory must re-record immediately");
+        assert!(!claim_cadence_key(4, 22, probe_key));
+        replaced(0x30_0000);
+        assert!(claim_cadence_key(4, 22, probe_key), "replaced base must re-record immediately");
+        assert!(!claim_cadence_key(4, 23, probe_key));
+        released(0xC003);
+        assert!(claim_cadence_key(4, 23, probe_key), "released owner must re-record immediately");
+
+        // `Back::dedup_key`, `Back::is_valid`, and `keep_latest_valid_by_key` preserve
+        // placed-resource owner separation and never let an invalidated ticket drop a valid one.
+        let b_early = Back::test_owner_range(0x1111, 0x40_0000, 0x44_0000);
+        let b_late_dead = Back::test_owner_range(0x1111, 0x40_0000, 0x44_0000);
+        let b_other_owner = Back::test_owner_range(0x2222, 0x40_0000, 0x44_0000);
+        assert_eq!(b_early.dedup_key(), (0x1111, 0x40_0000, 0x44_0000));
+        assert_eq!(b_other_owner.dedup_key(), (0x2222, 0x40_0000, 0x44_0000));
+        released(0x2222);
+        assert!(b_early.is_valid());
+        assert!(!b_other_owner.is_valid());
+        b_late_dead.ticket.valid.store(false, Ordering::Release);
+        let meta = [
+            (b_early.dedup_key(), b_early.is_valid()),
+            (b_late_dead.dedup_key(), b_late_dead.is_valid()),
+            (b_other_owner.dedup_key(), b_other_owner.is_valid()),
+        ];
+        assert_eq!(keep_latest_valid_by_key(&meta), vec![0]);
+    }
+
+    struct W6OverrideGuard(u8);
+
+    impl W6OverrideGuard {
+        fn set(on: bool) -> Self {
+            let prev = TEST_W6_OVERRIDE.swap(if on { 2 } else { 1 }, Ordering::SeqCst);
+            Self(prev)
+        }
+    }
+
+    impl Drop for W6OverrideGuard {
+        fn drop(&mut self) {
+            TEST_W6_OVERRIDE.store(self.0, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn w6_mbi_classification_and_real_virtual_query_distinguish_private_from_mapped_wc_and_reserved() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE,
+            MEM_RELEASE, MEM_RESERVE, MapViewOfFile, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+            PAGE_NOCACHE, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE, PAGE_WRITECOPY,
+            UnmapViewOfFile, VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+
+        let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Pure MBI matrix grounded in `xmem.rs` (`HOST_PROTECTION = 0x1ff`) and `watch.rs`:
+        // - RAGE 9 `flags=0x283, prot=0x2004` (`MEM_PRIVATE | MEM_COMMIT | PAGE_READWRITE`),
+        //   two-step `MEM_RESERVE(PAGE_NOACCESS) -> MEM_COMMIT(PAGE_READWRITE)` where Windows
+        //   retains `AllocationProtect == PAGE_NOACCESS` forever, `PAGE_READONLY` (`watch.rs`),
+        //   and `PAGE_GUARD` (`0x100`, preserved by `xmem.rs`) MUST all be accepted.
+        // - `MEM_MAPPED` (`XMemMapPhysicalPages` `MapViewOfFile3` into `0xfb1a00000` / `0xe22600000`),
+        //   `MEM_IMAGE`, uncommitted `MEM_RESERVE`, `PAGE_NOACCESS`, execute-only `PAGE_EXECUTE`,
+        //   and `PAGE_WRITECOMBINE` / `PAGE_NOCACHE` MUST all be rejected.
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE, PAGE_READWRITE));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE, PAGE_NOACCESS));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READONLY, PAGE_READWRITE));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READONLY, PAGE_NOACCESS));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE | PAGE_GUARD, PAGE_READWRITE));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE | PAGE_GUARD, PAGE_NOACCESS));
+        assert!(is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_READONLY | PAGE_GUARD,
+            PAGE_READWRITE | PAGE_GUARD,
+        ));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_WRITECOPY, PAGE_WRITECOPY));
+        assert!(is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE_READ, PAGE_NOACCESS));
+        assert!(is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY,
+        ));
+        assert!(!is_cpu_readable_mbi(MEM_COMMIT, MEM_MAPPED, PAGE_READWRITE, PAGE_READWRITE));
+        assert!(!is_cpu_readable_mbi(MEM_COMMIT, MEM_IMAGE, PAGE_READONLY, PAGE_READONLY));
+        assert!(!is_cpu_readable_mbi(MEM_RESERVE, MEM_PRIVATE, 0, PAGE_NOACCESS));
+        assert!(!is_cpu_readable_mbi(MEM_RESERVE, MEM_PRIVATE, 0, PAGE_READWRITE));
+        assert!(!is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, 0, PAGE_READWRITE));
+        assert!(!is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_NOACCESS, PAGE_READWRITE));
+        assert!(!is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_NOACCESS | PAGE_GUARD,
+            PAGE_READWRITE,
+        ));
+        assert!(!is_cpu_readable_mbi(MEM_COMMIT, MEM_PRIVATE, PAGE_EXECUTE, PAGE_EXECUTE));
+        assert!(!is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_READWRITE | PAGE_WRITECOMBINE,
+            PAGE_READWRITE,
+        ));
+        assert!(!is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_READWRITE | PAGE_NOCACHE,
+            PAGE_READWRITE,
+        ));
+        assert!(!is_cpu_readable_mbi(
+            MEM_COMMIT,
+            MEM_PRIVATE,
+            PAGE_READWRITE,
+            PAGE_READWRITE | PAGE_WRITECOMBINE,
+        ));
+
+        const PAGE: usize = 4096;
+
+        // 1. Committed MEM_PRIVATE PAGE_READWRITE (mirrors `0xfa8200000`/`0xfafa00000` cached `0x283` pools).
+        // SAFETY: self-contained 4 KiB process VirtualAlloc released before test exit.
+        let priv_rw = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!priv_rw.is_null());
+        assert!(is_cpu_readable_guest_range(priv_rw as usize, PAGE));
+        assert!(MEM_KIND_CACHE_USED.load(Ordering::Relaxed));
+        // Second call within same frame hits `MEM_KIND_CACHE`, and `remapped` + `frame::test_advance` evict cleanly.
+        assert!(is_cpu_readable_guest_range(priv_rw as usize, PAGE));
+        remapped(priv_rw as usize, PAGE);
+        assert!(is_cpu_readable_guest_range(priv_rw as usize, PAGE));
+        crate::frame::test_advance();
+        assert!(is_cpu_readable_guest_range(priv_rw as usize, PAGE));
+
+        // 2. Two-step `MEM_RESERVE(PAGE_NOACCESS) -> MEM_COMMIT(PAGE_READWRITE)` across 2 pages (`8 KiB`):
+        //    Windows keeps `mbi.AllocationProtect == PAGE_NOACCESS` permanently after `MEM_COMMIT`,
+        //    and subsequent `VirtualProtect` transitions (`PAGE_READONLY`, `PAGE_READWRITE | PAGE_GUARD`,
+        //    `PAGE_NOACCESS`) verify both multi-region walking and non-sticky transient `PAGE_NOACCESS`.
+        // SAFETY: self-contained 8 KiB VirtualAlloc reserve -> commit -> protect -> release.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!reserved.is_null());
+        assert!(!is_cpu_readable_guest_range(reserved as usize, 2 * PAGE));
+        // SAFETY: committing the 8 KiB reservation we own.
+        let committed = unsafe { VirtualAlloc(reserved, 2 * PAGE, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(committed, reserved);
+        assert!(is_cpu_readable_guest_range(reserved as usize, 2 * PAGE));
+
+        // SAFETY: `reserved` owns `2 * PAGE` committed bytes, so `+PAGE` is in-bounds.
+        let second_page = unsafe { reserved.cast::<u8>().add(PAGE).cast() };
+        let mut old_protect = 0u32;
+        // Split into two distinct MBI regions: `[PAGE_READONLY]` + `[PAGE_READWRITE | PAGE_GUARD]`.
+        // SAFETY: changing page protections on our own 8 KiB private allocation.
+        unsafe {
+            assert_ne!(VirtualProtect(reserved, PAGE, PAGE_READONLY, &mut old_protect), 0);
+            assert_ne!(VirtualProtect(second_page, PAGE, PAGE_READWRITE | PAGE_GUARD, &mut old_protect), 0);
+        }
+        remapped(reserved as usize, 0);
+        assert!(is_cpu_readable_guest_range(reserved as usize, PAGE));
+        assert!(is_cpu_readable_guest_range(second_page as usize, PAGE));
+        remapped(reserved as usize, 2 * PAGE);
+        assert!(is_cpu_readable_guest_range(reserved as usize, 2 * PAGE));
+
+        // Setting the second page to `PAGE_NOACCESS` must reject both that page and the 2-page span,
+        // without caching `false` once `PAGE_READWRITE` is restored in the same frame.
+        // SAFETY: toggling `PAGE_NOACCESS` -> `PAGE_READWRITE` on our own private allocation.
+        unsafe {
+            assert_ne!(VirtualProtect(second_page, PAGE, PAGE_NOACCESS, &mut old_protect), 0);
+        }
+        remapped(second_page as usize, 0);
+        assert!(!is_cpu_readable_guest_range(second_page as usize, PAGE));
+        assert!(!is_cpu_readable_guest_range(reserved as usize, 2 * PAGE));
+        // SAFETY: restoring `PAGE_READWRITE` on both pages before release.
+        unsafe {
+            assert_ne!(VirtualProtect(second_page, PAGE, PAGE_READWRITE, &mut old_protect), 0);
+            assert_ne!(VirtualProtect(reserved, PAGE, PAGE_READWRITE, &mut old_protect), 0);
+        }
+        assert!(is_cpu_readable_guest_range(second_page as usize, PAGE));
+        assert!(is_cpu_readable_guest_range(reserved as usize, 2 * PAGE));
+
+        // 3. Write-combined MEM_PRIVATE must be rejected when Windows retains `PAGE_WRITECOMBINE`.
+        // SAFETY: self-contained 4 KiB VirtualAlloc released below.
+        let wc_priv = unsafe {
+            VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE)
+        };
+        assert!(!wc_priv.is_null());
+        assert!(!is_cpu_readable_guest_range(wc_priv as usize, PAGE));
+
+        // 4. `MEM_MAPPED` view (mirrors `XMemMapPhysicalPages` into `0xfb1a00000` RT aliasing / `0xe22600000` pools),
+        //    including multi-page span queries overlapping a smaller cached `MEM_MAPPED` view.
+        // SAFETY: anonymous pagefile-backed section mapped and unmapped within test scope.
+        let section = unsafe {
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, PAGE as u32, std::ptr::null())
+        };
+        assert!(!section.is_null());
+        // SAFETY: mapping 1 page from our own `section`.
+        let view = unsafe { MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, PAGE) };
+        assert!(!view.Value.is_null());
+        assert!(!is_cpu_readable_guest_range(view.Value as usize, PAGE));
+        assert!(!is_cpu_readable_guest_range(view.Value as usize, 2 * PAGE));
+
+        // 5. `MEM_KIND_CACHE_USED == false` zero-overhead fast path + `len == 0` (`remapped(at, 0)`) eviction.
+        {
+            let mut cache = MEM_KIND_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.0 = crate::frame::current();
+            cache.1.clear();
+            cache.1.push((0xDEAD_0000, 0xDEAD_2000, true));
+        }
+        MEM_KIND_CACHE_USED.store(false, Ordering::Relaxed);
+        replaced(0xDEAD_0000);
+        remapped(0xDEAD_0000, 0x2000);
+        remapped(0xDEAD_0000, 0);
+        assert_eq!(
+            MEM_KIND_CACHE.read().unwrap_or_else(|e| e.into_inner()).1.len(),
+            1,
+            "evict_mem_kind_cache must short-circuit without locking when MEM_KIND_CACHE_USED is false"
+        );
+
+        {
+            let mut cache = MEM_KIND_CACHE.write().unwrap_or_else(|e| e.into_inner());
+            cache.0 = crate::frame::current();
+            cache.1.clear();
+            cache.1.push((0xBEEF_0000, 0xBEEF_1000, true));
+            cache.1.push((0xCAFE_0000, 0xCAFE_1000, false));
+        }
+        MEM_KIND_CACHE_USED.store(true, Ordering::Relaxed);
+        // `len == 0` at exact region start (`at == s`) and interior (`s < at < e`) must both evict.
+        remapped(0xBEEF_0000, 0);
+        assert_eq!(
+            MEM_KIND_CACHE.read().unwrap_or_else(|e| e.into_inner()).1,
+            vec![(0xCAFE_0000, 0xCAFE_1000, false)]
+        );
+        assert!(MEM_KIND_CACHE_USED.load(Ordering::Relaxed));
+        remapped(0xCAFE_0800, 0);
+        assert!(MEM_KIND_CACHE.read().unwrap_or_else(|e| e.into_inner()).1.is_empty());
+        assert!(
+            !MEM_KIND_CACHE_USED.load(Ordering::Relaxed),
+            "emptying MEM_KIND_CACHE must reset MEM_KIND_CACHE_USED to false"
+        );
+
+        // SAFETY: freeing all test allocations in reverse order.
+        unsafe {
+            assert_ne!(UnmapViewOfFile(view), 0);
+            assert_ne!(CloseHandle(section), 0);
+            assert_ne!(VirtualFree(wc_priv, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(reserved, 0, MEM_RELEASE), 0);
+            assert_ne!(VirtualFree(priv_rw, 0, MEM_RELEASE), 0);
+        }
+        assert!(!is_cpu_readable_guest_range(0, PAGE));
+    }
+
+    #[test]
+    fn w6_water_readback_default_off_ab_toggle_and_intra_frame_dedup() {
+        let _serial = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Default `=0` when env var is unset (verified only when not overridden in runner env).
+        if std::env::var_os("VICTORY_W6_WATER_READBACK").is_none() && std::env::var_os("VICTORY_AB").is_none() {
+            assert!(!w6_water_readback(), "VICTORY_W6_WATER_READBACK must default to OFF (0)");
+        }
+
+        // `0 -> 1 -> 0` live toggle leaves zero stale state in `should_record` / `land_many_refs`.
+        {
+            let _off = W6OverrideGuard::set(false);
+            assert!(!w6_water_readback());
+            let _on = W6OverrideGuard::set(true);
+            assert!(w6_water_readback());
+        }
+        {
+            let _off = W6OverrideGuard::set(false);
+            assert!(!w6_water_readback());
+        }
+
+        // Out-of-order `THIN` closes in the same frame never drop a later pass at `should_record`
+        // when `VICTORY_W2_TEXBACK_CADENCE=0`, and landing in submission order (`flight.order`)
+        // under `VICTORY_W6_WATER_READBACK=1` keeps ONLY the final valid write per `(owner, at, end)`
+        // without letting an invalidated ticket drop an earlier valid write.
+        let _cadence_off = CadenceOverrideGuard::set(0);
+        let _w6_on = W6OverrideGuard::set(true);
+
+        let b_early = Back::test_owner_range(0xA100, 0x10_0000, 0x14_0000);
+        let b_mid = Back::test_owner_range(0xA100, 0x10_0000, 0x14_0000);
+        let b_late_dead = Back::test_owner_range(0xA100, 0x10_0000, 0x14_0000);
+        let b_alias_owner = Back::test_owner_range(0xB200, 0x10_0000, 0x14_0000);
+        b_late_dead.ticket.valid.store(false, Ordering::Release);
+
+        let meta = [
+            (b_early.dedup_key(), b_early.is_valid()),
+            (b_mid.dedup_key(), b_mid.is_valid()),
+            (b_late_dead.dedup_key(), b_late_dead.is_valid()),
+            (b_alias_owner.dedup_key(), b_alias_owner.is_valid()),
+        ];
+        // Keeps index 1 (`b_mid`, last valid for `0xA100`) and index 3 (`b_alias_owner`).
+        assert_eq!(keep_latest_valid_by_key(&meta), vec![1, 3]);
+
+        // Exercise `land_many_refs` with invalidated entries only (zero title memory touched).
+        b_early.ticket.valid.store(false, Ordering::Release);
+        b_mid.ticket.valid.store(false, Ordering::Release);
+        b_alias_owner.ticket.valid.store(false, Ordering::Release);
+        let dedup_before = W6_DEDUP_SKIPPED.load(Ordering::Relaxed);
+        land_many_refs(&[&b_early, &b_mid, &b_late_dead, &b_alias_owner]);
+        assert_eq!(
+            W6_DEDUP_SKIPPED.load(Ordering::Relaxed),
+            dedup_before,
+            "all-invalid batch must skip without landing"
+        );
     }
 }

@@ -14,12 +14,20 @@ use crate::Converter;
 pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
+    /// Compute a content-addressed key from a converter identity and one contiguous input slice.
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::from_parts(converter, &[input])
+    }
+
+    /// Compute a content-addressed key by streaming multiple input slices without concatenating them.
+    pub fn from_parts(converter: &dyn Converter, parts: &[&[u8]]) -> Self {
         let mut h = blake3::Hasher::new();
         h.update(converter.id().as_bytes());
         h.update(&[0]);
         h.update(&converter.version().to_le_bytes());
-        h.update(input);
+        for part in parts {
+            h.update(part);
+        }
         CacheKey(h.finalize())
     }
 
@@ -93,6 +101,20 @@ impl Cache {
         self.root.join(&hex[..2]).join(&hex[2..])
     }
 
+    /// Runs `f` exclusively among concurrent callers for `key` in this cache.
+    ///
+    /// Canonicalizes the cache root so independent `Cache` instances and root
+    /// aliases converge on the same per-key gate, while `f` receives the
+    /// uncanonicalized entry path from [`Self::path_for`].
+    pub fn with_flight<T>(&self, key: &CacheKey, f: impl FnOnce(&Path) -> T) -> Result<T> {
+        let path = self.path_for(key);
+        let gate_path = std::fs::canonicalize(&self.root)?
+            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
+        let flight = Flight::acquire(&gate_path);
+        let _guard = flight.lock();
+        Ok(f(&path))
+    }
+
     /// Returns the cached output for `input`, converting it first if needed.
     pub fn get_or_convert(&self, converter: &dyn Converter, input: &[u8]) -> Result<PathBuf> {
         let key = CacheKey::new(converter, input);
@@ -104,16 +126,14 @@ impl Cache {
         // Hash-identical misses in the same cache share one conversion.
         // Canonicalize the existing root so independent Cache instances and
         // root aliases converge, without changing the returned path.
-        let gate_path = std::fs::canonicalize(&self.root)?
-            .join(path.strip_prefix(&self.root).expect("cache key is under root"));
-        let flight = Flight::acquire(&gate_path);
-        let _guard = flight.lock();
-        // A preceding converter may have published while we were waiting.
-        if path.is_file() {
-            return Ok(path);
-        }
-        Self::publish(&path, converter, input)?;
-        Ok(path)
+        self.with_flight(&key, |path| {
+            // A preceding converter may have published while we were waiting.
+            if path.is_file() {
+                return Ok(path.to_path_buf());
+            }
+            Self::publish(path, converter, input)?;
+            Ok(path.to_path_buf())
+        })?
     }
 
     /// Convert and atomically publish without looking for an existing entry.
@@ -497,6 +517,10 @@ mod tests {
             runs: AtomicUsize::new(0),
         };
         assert_ne!(CacheKey::new(&v1, b"x"), CacheKey::new(&v2, b"x"));
+        assert_eq!(
+            CacheKey::new(&v1, b"hello world"),
+            CacheKey::from_parts(&v1, &[b"hello", b" ", b"world"])
+        );
     }
 
     #[test]
