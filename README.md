@@ -2,12 +2,6 @@
   <img src="docs/banner.jpg" alt="VIctory-Hydra — Unified D3D12 Runtime, Shader Recompiler &amp; Engine Toolkit" width="100%">
 </p>
 
-<p align="center">
-  <a href="https://portwatch-vi.xyz/lab/#report/victory-hydra" target="_blank">
-    <img src="docs/portwatch-report-en.svg" alt="PortWatch VI Lab — Report a Test for Victory Hydra 3.0" width="100%">
-  </a>
-</p>
-
 <h1 align="center">🔥 Victory Hydra 3.0 (Stage 21) — MASSIVE ENGINE OVERHAUL 🔥</h1>
 
 <p align="center">
@@ -32,6 +26,12 @@
 
 <p align="center">
   <img src="docs/progress-en.svg" alt="Victory Hydra 3.0 Stage 21 MASSIVE UPDATE Progress Tracker — 90.0%, 25+ FPS Native" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://portwatch-vi.xyz/lab/#report/victory-hydra" target="_blank">
+    <img src="docs/portwatch-hydra-en.svg" alt="PortWatch VI — Report a Test for Victory Hydra 3.0" width="100%">
+  </a>
 </p>
 
 <p align="center">

@@ -2,12 +2,6 @@
   <img src="docs/banner.jpg" alt="VIctory-Hydra — Единый D3D12-рантайм, рекомпилятор шейдеров и движковый тулкит" width="100%">
 </p>
 
-<p align="center">
-  <a href="https://portwatch-vi.xyz/lab/#report/victory-hydra" target="_blank">
-    <img src="docs/portwatch-report-ru.svg" alt="PortWatch VI Lab — Отправить репорт теста Victory Hydra 3.0" width="100%">
-  </a>
-</p>
-
 <h1 align="center">🔥 Victory Hydra 3.0 (Stage 21) — ОГРОМНОЕ ОБНОВЛЕНИЕ ДВИЖКА 🔥</h1>
 
 <p align="center">
@@ -32,6 +26,12 @@
 
 <p align="center">
   <img src="docs/progress-ru.svg" alt="Трекер прогресса Victory Hydra 3.0 Stage 21 — 90.0%, стабильные 25+ FPS натив" width="100%">
+</p>
+
+<p align="center">
+  <a href="https://portwatch-vi.xyz/lab/#report/victory-hydra" target="_blank">
+    <img src="docs/portwatch-hydra-ru.svg" alt="PortWatch VI — Отправить репорт теста Victory Hydra 3.0" width="100%">
+  </a>
 </p>
 
 <p align="center">

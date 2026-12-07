@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 96" width="960" height="96" role="img" aria-label="PortWatch VI — Report a test for Victory Hydra 3.0">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#07131f"/>
+      <stop offset="50%" stop-color="#190822"/>
+      <stop offset="100%" stop-color="#22081c"/>
+    </linearGradient>
+
+    <linearGradient id="frameGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00e5ff">
+        <animate attributeName="stop-color" values="#00e5ff;#ff2e93;#c084fc;#ff7b54;#00e5ff" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="50%" stop-color="#ff2e93">
+        <animate attributeName="stop-color" values="#ff2e93;#ff7b54;#00e5ff;#ff6ec7;#ff2e93" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#ff6ec7">
+        <animate attributeName="stop-color" values="#ff6ec7;#00e5ff;#ff2e93;#c084fc;#ff6ec7" dur="4s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+
+    <linearGradient id="barGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#00e5ff">
+        <animate attributeName="stop-color" values="#00e5ff;#c084fc;#ff2e93;#00e5ff" dur="3.2s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="50%" stop-color="#ff2e93">
+        <animate attributeName="stop-color" values="#ff2e93;#ff6ec7;#00e5ff;#ff2e93" dur="3.2s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#ff9f43">
+        <animate attributeName="stop-color" values="#ff9f43;#ff2e93;#ff6ec7;#ff9f43" dur="3.2s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+
+    <linearGradient id="sweepGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="55%" stop-color="#ffb3e1">
+        <animate attributeName="stop-color" values="#ffb3e1;#a5f3fc;#f5d0fe;#ffb3e1" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+
+    <clipPath id="cardClip">
+      <rect x="4" y="6" width="952" height="84" rx="18"/>
+    </clipPath>
+
+    <clipPath id="barClip">
+      <rect x="24" y="72" width="690" height="8" rx="4"/>
+    </clipPath>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Synthwave card shell -->
+  <rect x="4" y="6" width="952" height="84" rx="18" fill="url(#bgGrad)" stroke="url(#frameGrad)" stroke-width="2.2"/>
+
+  <!-- Subtle synthwave grid lines matching VICTORY HYDRA banner -->
+  <g clip-path="url(#cardClip)" stroke-opacity="0.14" stroke-width="1">
+    <line x1="4" y1="62" x2="956" y2="62" stroke="#ff2e93"/>
+    <line x1="4" y1="76" x2="956" y2="76" stroke="#00e5ff"/>
+    <line x1="80" y1="54" x2="20" y2="90" stroke="#00e5ff"/>
+    <line x1="180" y1="54" x2="145" y2="90" stroke="#00e5ff"/>
+    <line x1="780" y1="54" x2="815" y2="90" stroke="#ff2e93"/>
+    <line x1="880" y1="54" x2="940" y2="90" stroke="#ff2e93"/>
+  </g>
+
+  <!-- Left neon chip + Title + Subtitle -->
+  <rect x="24" y="20" width="114" height="24" rx="12" fill="#280b2f" stroke="url(#frameGrad)" stroke-width="1.2"/>
+  <text x="81" y="36" text-anchor="middle" class="sans" font-size="11" font-weight="900" letter-spacing="1.1" fill="#ffd6f2">PORTWATCH</text>
+
+  <text x="152" y="38" class="sans" font-size="16.5" font-weight="800" fill="url(#titleGrad)">
+    Tested Victory Hydra 3.0? Submit a 30-sec test report!
+  </text>
+  <text x="24" y="61" class="sans" font-size="11.8" fill="#d9c6e8">
+    Every report pushes Victory Hydra 3.0 higher into the live PortWatch VI rankings
+  </text>
+
+  <!-- Shimmering iridescent plasma hotbar -->
+  <rect x="24" y="72" width="690" height="8" rx="4" fill="#161024"/>
+  <g clip-path="url(#barClip)">
+    <rect x="24" y="72" width="690" height="8" rx="4" fill="url(#barGrad)"/>
+    <rect x="-150" y="72" width="160" height="8" fill="url(#sweepGrad)">
+      <animateTransform attributeName="transform" type="translate" from="0 0" to="920 0" dur="2.1s" repeatCount="indefinite"/>
+    </rect>
+  </g>
+
+  <!-- Right glowing chrome-pink button -->
+  <rect x="744" y="24" width="192" height="48" rx="24" fill="#160922" stroke="url(#frameGrad)" stroke-width="2"/>
+  <rect x="748" y="28" width="184" height="40" rx="20" fill="url(#barGrad)" fill-opacity="0.22"/>
+  <text x="840" y="53" text-anchor="middle" class="sans" font-size="14" font-weight="800" letter-spacing="0.4" fill="#ffffff">
+    REPORT A TEST &#8594;
+  </text>
+</svg>
