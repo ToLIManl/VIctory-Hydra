@@ -3818,7 +3818,7 @@ fn guard_locked(
         if let Some((from, to)) = run
             && to != block
         {
-            protect(&mut g, from, to, &soft);
+            protect(&g, from, to, &soft);
             run = None;
             // Faults of the title's wait for the lock: each block is done on
             // its own, and looked at anew below.
@@ -3830,7 +3830,7 @@ fn guard_locked(
         // is (`OPENING`).
         if unsettled(block, block + 1) {
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                protect(&g, from, to, &soft);
             }
             continue;
         }
@@ -3843,7 +3843,7 @@ fn guard_locked(
             // because one could not be made so. (Or clean, and bytes were put
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
-                protect(&mut g, from, to, &soft);
+                protect(&g, from, to, &soft);
             }
             if g.clean.contains(block) {
                 continue;
@@ -3854,11 +3854,11 @@ fn guard_locked(
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to, &soft);
+            protect(&g, from, to, &soft);
         }
     }
     if let Some((from, to)) = run {
-        protect(&mut g, from, to, &soft);
+        protect(&g, from, to, &soft);
     }
     #[cfg(feature = "diagnostics")]
     crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
@@ -4334,8 +4334,8 @@ pub fn writing(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
-        let mut g = guards_timed();
-        let opened = open(&mut g, at, at.saturating_add(len));
+        let g = guards_timed();
+        let opened = open(&g, at, at.saturating_add(len));
         #[cfg(feature = "diagnostics")]
         {
             tally(6, opened as u64);
@@ -4363,7 +4363,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
-        open(&mut g, at, at.saturating_add(len));
+        open(&g, at, at.saturating_add(len));
         if len != 0 {
             // Nothing known of them stands while they are left alone.
             let absent: Vec<usize> = g.absent.range(first..last).collect();
@@ -4456,13 +4456,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     let (first, last) = (at / BLOCK, end.div_ceil(BLOCK));
     if PROTECTED.any(first, last) {
-        let mut g = guards();
+        let g = guards();
         let guarded = g.protected.range(first..last).count() as u64;
         if pages {
             WRITTEN[2].fetch_add(guarded, Relaxed);
         }
         if mode & 1 != 0 && guarded != 0 {
-            open(&mut g, at, end);
+            open(&g, at, end);
         }
     }
     // A placed texture there changed with no descriptor written.
@@ -4488,12 +4488,12 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // since that look, relying on those that are opened here. And all
     // together: none may be writable while another is clean (who asks about
     // that one by its bits takes no lock).
-    let mut g = guards();
+    let g = guards();
     let blocks: Vec<usize> =
         ranges.iter().flat_map(|&(at, n)| g.protected.range(at / BLOCK..(at + n).div_ceil(BLOCK)).collect::<Vec<_>>()).collect();
     #[cfg(feature = "diagnostics")]
     ALIASES[2].fetch_add(blocks.len() as u64, std::sync::atomic::Ordering::Relaxed);
-    unguard(&mut g, &blocks);
+    unguard(&g, &blocks);
 }
 
 /// The runtime is about to unmap a view of which it maps a part again at
@@ -4513,9 +4513,9 @@ pub fn title_memory_splitting(at: usize, len: usize) {
         g.clean.remove(other / BLOCK);
         PUBLISHED.clear(other / BLOCK);
     }
-    open(&mut g, at, at.saturating_add(len));
+    open(&g, at, at.saturating_add(len));
     for other in others {
-        open(&mut g, other, other + BLOCK);
+        open(&g, other, other + BLOCK);
         if CHANGING.get().0 {
             CHANGING.set((true, true));
             g.changing.push((other / BLOCK, other / BLOCK + 1));
@@ -4693,7 +4693,7 @@ fn came_back(at: usize, write: bool) -> bool {
             return readable_view(at);
         }
         // (A refresh may have guarded the page that came back.)
-        open(&mut guards(), at, at + 1) != 0 || writable(at)
+        open(&guards(), at, at + 1) != 0 || writable(at)
     };
     let before = changes();
     if there() || again_after_change(before, there) {
@@ -4827,7 +4827,7 @@ pub fn title_memory_reading_of_now(at: usize, len: usize) -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::texback::remapped(at, len);
-    open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
+    open(&title_memory_changed(at, len), at, at.saturating_add(len));
 }
 
 /// Runs `f`, in which this thread changes many mappings of title memory
@@ -4920,7 +4920,7 @@ pub fn title_memory_freed(at: usize, len: usize) {
     }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
-    open(&mut g, at, end * BLOCK);
+    open(&g, at, end * BLOCK);
 }
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
@@ -5085,8 +5085,8 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
-    let mut g = guards();
-    open(&mut g, at, at.saturating_add(len));
+    let g = guards();
+    open(&g, at, at.saturating_add(len));
 }
 
 /// Opens a faulted block under renderer port #6 (`VICTORY_PORT_GUARD=1`)

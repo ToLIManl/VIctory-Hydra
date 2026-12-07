@@ -5961,8 +5961,14 @@ fn avrt_fns() -> Option<&'static AvrtFns> {
             let set_sym = GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?;
             let revert_sym = GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?;
             Some(AvrtFns {
-                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
-                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
+                set: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvSetMmThreadCharacteristicsWFn,
+                >(set_sym),
+                revert: std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    AvRevertMmThreadCharacteristicsFn,
+                >(revert_sym),
             })
         }
     })

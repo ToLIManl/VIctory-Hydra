@@ -315,7 +315,7 @@ mod tests {
     #[test]
     fn a_claimed_key_is_claimed_once_and_waited_for_until_let_go() {
         let key = (0x7777_0000_0000, 1 << 20);
-        let first = claim(key, key.0, key.0 + 16).ok().expect("free");
+        let first = claim(key, key.0, key.0 + 16).expect("free");
         assert_eq!(claim(key, key.0, key.0 + 16).err(), Some(key));
         // Another key whose ask the window being made holds: waits for it.
         assert_eq!(claim((key.0 + 4096, 4096), key.0 + 4096, key.0 + 8192).err(), Some(key));
