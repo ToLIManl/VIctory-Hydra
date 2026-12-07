@@ -23,6 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+pub mod mods;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -166,8 +168,8 @@ fn clean_path(tail: &[u16]) -> Option<(Vec<&[u16]>, bool)> {
 }
 
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
-/// a virtual drive.
-pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+/// a virtual drive. When `read_only` is true, checks `VICTORY_MODS_DIR` first.
+pub(crate) fn translate_with_intent(path: &[u16], read_only: bool) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -183,6 +185,9 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
+    if read_only && let Some(over) = mods::lookup(letter, tail) {
+        return Some(over);
+    }
     if prefix.is_empty() && root.len() + tail.len() >= LONG {
         let mut out = verbatim(root, tail);
         out.push(0);
@@ -224,6 +229,12 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     Some(out)
 }
 
+/// The host path, NUL-terminated, for `path` (without its NUL) if it is on
+/// a virtual drive.
+pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_with_intent(path, false)
+}
+
 /// A title's wide path: the host path when it is on a virtual drive, else
 /// the title's own pointer.
 struct Wide(*const u16, Option<Vec<u16>>);
@@ -234,7 +245,7 @@ impl Wide {
     }
 }
 
-fn wide(path: *const u16) -> Wide {
+fn wide_with_intent(path: *const u16, read_only: bool) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
@@ -243,9 +254,13 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
+    let host = translate_with_intent(path_slice, read_only);
     trace(path_slice, host.as_deref());
     Wide(path, host)
+}
+
+fn wide(path: *const u16) -> Wide {
+    wide_with_intent(path, false)
 }
 
 /// Every title path at debug level, with the host path if rewritten.
@@ -259,7 +274,7 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
-fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+fn narrow_with_intent(path: *const c_char, read_only: bool) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -281,9 +296,65 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
+    let host = translate_with_intent(&wide, read_only);
     trace(&wide, host.as_deref());
     host
+}
+
+fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_with_intent(path, false)
+}
+
+fn create_is_read_only(access: u32, disposition: u32) -> bool {
+    const OPEN_EXISTING: u32 = 3;
+    // GENERIC_WRITE | GENERIC_ALL | DELETE | WRITE_DAC | WRITE_OWNER |
+    // FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+    const WRITE_MASK: u32 = 0x5000_0000 | 0x000D_0000 | 0x0000_0116;
+    disposition == OPEN_EXISTING && (access & WRITE_MASK) == 0
+}
+
+fn crt_mode_is_read_only_w(mode: *const u16) -> bool {
+    if mode.is_null() {
+        return false;
+    }
+    // SAFETY: NUL-terminated CRT mode string.
+    let mut saw_r = false;
+    let mut i = 0usize;
+    loop {
+        let ch = unsafe { *mode.add(i) };
+        if ch == 0 {
+            break;
+        }
+        match ch as u8 as char {
+            'w' | 'W' | 'a' | 'A' | '+' => return false,
+            'r' | 'R' => saw_r = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    saw_r
+}
+
+fn crt_mode_is_read_only_a(mode: *const c_char) -> bool {
+    if mode.is_null() {
+        return false;
+    }
+    // SAFETY: NUL-terminated CRT mode string.
+    let bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
+    let mut saw_r = false;
+    for &b in bytes {
+        match b {
+            b'w' | b'W' | b'a' | b'A' | b'+' => return false,
+            b'r' | b'R' => saw_r = true,
+            _ => {}
+        }
+    }
+    saw_r
+}
+
+fn open_flags_is_read_only(flags: i32) -> bool {
+    // Windows CRT: _O_RDONLY=0, _O_WRONLY=1, _O_RDWR=2, _O_APPEND=8, _O_CREAT=0x100, _O_TRUNC=0x200
+    (flags & 0x30B) == 0
 }
 
 /// An ASCII mode string (`"rb"`, `"w, ccs=UTF-8"`) for a wide CRT call.
@@ -422,7 +493,7 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_with_intent(path, create_is_read_only(access, disposition));
     // SAFETY: a NUL-terminated wide path (the host path, or the title's).
     let shown = unsafe {
         let ptr = p.ptr();
@@ -450,7 +521,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    match narrow_with_intent(path, create_is_read_only(access, disposition)) {
         Some(p) => {
             let flags = title_io::flags(
                 &String::from_utf16_lossy(&p[..p.len().saturating_sub(1)]),
@@ -498,7 +569,7 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_with_intent(path, create_is_read_only(access, disposition));
     // CREATEFILE2_EXTENDED_PARAMETERS: dwSize, dwFileAttributes, dwFileFlags,
     // dwSecurityQosFlags, then two pointers (32 bytes on x64). The flags are
     // noted, and with `VICTORY_FILE_BUFFERED` changed in a copy.
@@ -563,7 +634,7 @@ pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> 
 }
 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
+    match narrow_with_intent(path, true) {
         Some(p) => {
             host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
                 p.as_ptr(),
@@ -590,7 +661,7 @@ pub extern "system" fn GetFileAttributesExW(
     level: i32,
     info: *mut c_void,
 ) -> i32 {
-    let p = wide(path);
+    let p = wide_with_intent(path, true);
     host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
@@ -599,7 +670,7 @@ pub extern "system" fn GetFileAttributesExW(
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
-    let p = wide(path);
+    let p = wide_with_intent(path, true);
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
@@ -708,11 +779,11 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 
 /// A title's narrow path as a wide host path: rewritten when it is on a
 /// virtual drive, else decoded as the host would. `None` for null.
-fn narrow_wide(path: *const c_char) -> Option<Vec<u16>> {
+fn narrow_wide_with_intent(path: *const c_char, read_only: bool) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    narrow(path).or_else(|| {
+    narrow_with_intent(path, read_only).or_else(|| {
         // SAFETY: the title passes a NUL-terminated path.
         let bytes = unsafe { CStr::from_ptr(path) }.to_bytes_with_nul();
         let len = i32::try_from(bytes.len()).ok()?;
@@ -724,6 +795,10 @@ fn narrow_wide(path: *const c_char) -> Option<Vec<u16>> {
             Some(wide)
         }
     })
+}
+
+fn narrow_wide(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_wide_with_intent(path, false)
 }
 
 fn wide_ptr(path: &Option<Vec<u16>>) -> *const u16 {
@@ -820,7 +895,7 @@ pub extern "system" fn GetFileAttributesExA(
     level: i32,
     info: *mut c_void,
 ) -> i32 {
-    let p = narrow_wide(path);
+    let p = narrow_wide_with_intent(path, true);
     host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         wide_ptr(&p),
         level,
@@ -1182,12 +1257,12 @@ pub extern "system" fn ReplaceFileA(
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
 
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
-    let p = wide(path);
+    let p = wide_with_intent(path, crt_mode_is_read_only_w(mode));
     host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let p = wide(path);
+    let p = wide_with_intent(path, crt_mode_is_read_only_w(mode));
     host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
@@ -1196,7 +1271,7 @@ pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) 
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
-    let p = wide(path);
+    let p = wide_with_intent(path, crt_mode_is_read_only_w(mode));
     host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
@@ -1366,7 +1441,7 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
-    match narrow(path) {
+    match narrow_with_intent(path, crt_mode_is_read_only_a(mode)) {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
             p.as_ptr(),
             widen(mode).as_ptr(),
@@ -1380,7 +1455,7 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
-    match narrow(path) {
+    match narrow_with_intent(path, crt_mode_is_read_only_a(mode)) {
         Some(p) => {
             host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
                 out,
@@ -1399,7 +1474,7 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
-    match narrow(path) {
+    match narrow_with_intent(path, open_flags_is_read_only(flags)) {
         Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
             p.as_ptr(),
             flags,
@@ -1413,7 +1488,7 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
-    let p = wide(path);
+    let p = wide_with_intent(path, open_flags_is_read_only(flags));
     host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
@@ -1422,12 +1497,12 @@ pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
-    let p = wide(path);
+    let p = wide_with_intent(path, true);
     host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
 }
 
 pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
-    match narrow(path) {
+    match narrow_with_intent(path, true) {
         Some(p) => {
             host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
                 p.as_ptr(),
@@ -1956,5 +2031,40 @@ mod tests {
             storage.join("escaped.bin").is_file(),
             "a path one level above the drive's root stays in the folder"
         );
+    }
+
+    #[test]
+    fn read_only_intent_helpers_distinguish_reads_from_writes() {
+        const GENERIC_READ: u32 = 0x8000_0000;
+        const GENERIC_WRITE: u32 = 0x4000_0000;
+        const OPEN_EXISTING: u32 = 3;
+        const CREATE_ALWAYS: u32 = 2;
+        assert!(create_is_read_only(GENERIC_READ, OPEN_EXISTING));
+        assert!(create_is_read_only(0, OPEN_EXISTING));
+        assert!(!create_is_read_only(GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING));
+        assert!(!create_is_read_only(GENERIC_READ, CREATE_ALWAYS));
+        assert!(!create_is_read_only(0x0001_0000, OPEN_EXISTING)); // DELETE
+
+        assert!(crt_mode_is_read_only_w(w("rb").as_ptr()));
+        assert!(crt_mode_is_read_only_w(w("r, ccs=UTF-8").as_ptr()));
+        assert!(!crt_mode_is_read_only_w(w("r+b").as_ptr()));
+        assert!(!crt_mode_is_read_only_w(w("wb").as_ptr()));
+        assert!(!crt_mode_is_read_only_w(w("ab").as_ptr()));
+        assert!(!crt_mode_is_read_only_w(std::ptr::null()));
+
+        assert!(crt_mode_is_read_only_a(c"rb".as_ptr()));
+        assert!(crt_mode_is_read_only_a(c"R".as_ptr()));
+        assert!(!crt_mode_is_read_only_a(c"r+".as_ptr()));
+        assert!(!crt_mode_is_read_only_a(c"wb".as_ptr()));
+        assert!(!crt_mode_is_read_only_a(c"a".as_ptr()));
+        assert!(!crt_mode_is_read_only_a(std::ptr::null()));
+
+        assert!(open_flags_is_read_only(0)); // _O_RDONLY
+        assert!(open_flags_is_read_only(0x8000)); // _O_RDONLY | _O_BINARY
+        assert!(!open_flags_is_read_only(1)); // _O_WRONLY
+        assert!(!open_flags_is_read_only(2)); // _O_RDWR
+        assert!(!open_flags_is_read_only(8)); // _O_APPEND
+        assert!(!open_flags_is_read_only(0x100)); // _O_CREAT
+        assert!(!open_flags_is_read_only(0x200)); // _O_TRUNC
     }
 }
