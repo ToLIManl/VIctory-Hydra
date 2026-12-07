@@ -5694,7 +5694,8 @@ impl State {
         if key.is_some() {
             TESTED_DEPTH.set((depth_before.0, false));
         }
-        if let Some(mut view) = host.mirror(index, handle, true) {
+        let taken_over = host.shows_taken_over(index);
+        if taken_over {
             // A slot made on a window a longer one took the place of is made
             // again on the longer one here, as the pass over the heap does
             // for the slots it looks at (`crate::shadow::grow`): the pass
@@ -5703,20 +5704,20 @@ impl State {
             // views, vertex buffers and the slots made since use the longer
             // one. What shaders write through the one is in the other only
             // after the copy back and a refresh: a frame late.
-            if host.shows_taken_over(index) {
-                host.make_again(index);
-                match host.mirror(index, handle, true) {
-                    Some(again) => view = again,
-                    None => return,
-                }
-                crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
-            }
-            readable(list, u.kind, &view);
+            host.make_again(index);
+        }
+        let mirrored = host.mirror_for_table_with(index, handle, |view| {
+            readable(list, u.kind, view);
             // Up to date by this draw: not the texture pass's to make.
-            if crate::descriptor::host::is_texture_view(&view) {
+            if crate::descriptor::host::is_texture_view(view) {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
+            }
+        });
+        if mirrored.is_some() {
+            if taken_over {
+                crate::shadow::GROWN[2].fetch_add(1, Ordering::Relaxed);
             }
             if let Some(key) = key {
                 let depth = TESTED_DEPTH.get().1;
@@ -5785,6 +5786,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("tables.direct", &mut mark);
         let mut made = Few::default();
+        let mut settled = false;
+        let mut copies = crate::descriptor::host::PendingCopies::new();
         for group in &plan.groups {
             let slot = group.slot;
             if !selected_slot(&fresh, slot) {
@@ -5875,20 +5878,20 @@ impl State {
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
-                    if let Some(view) = crate::descriptor::view(handle) {
-                        readable(list, u.kind, &view);
-                    }
+                    crate::descriptor::host::view_with(handle, |view| {
+                        readable(list, u.kind, view);
+                    });
                 }
                 for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    if let Some(view) = crate::descriptor::view(handle)
-                        && let Some(kind) = view_kind(&view)
-                    {
-                        readable(list, kind, &view);
-                    }
+                    crate::descriptor::host::view_with(handle, |view| {
+                        if let Some(kind) = view_kind(view) {
+                            readable(list, kind, view);
+                        }
+                    });
                 }
                 let depth = TESTED_DEPTH.get().1;
                 TESTED_DEPTH.set((depth_before.0, depth_before.1 || depth));
@@ -5923,20 +5926,20 @@ impl State {
                     self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
                     for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                         let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                        }
+                        crate::descriptor::host::view_with(handle, |view| {
+                            readable(list, u.kind, view);
+                        });
                     }
                     for &k in selected.iter() {
                         if group.entry(k).is_some() {
                             continue;
                         }
                         let handle = table + u64::from(k) * 32;
-                        if let Some(view) = crate::descriptor::view(handle)
-                            && let Some(kind) = view_kind(&view)
-                        {
-                            readable(list, kind, &view);
-                        }
+                        crate::descriptor::host::view_with(handle, |view| {
+                            if let Some(kind) = view_kind(view) {
+                                readable(list, kind, view);
+                            }
+                        });
                     }
                     if let Some(title) = heap.index(table).filter(|first| first + n <= host.count()) {
                         for k in 0..n {
@@ -5945,14 +5948,14 @@ impl State {
                                 host.slot_tabled(title + k);
                             }
                             let at = table + u64::from(k) * 32;
-                            if let Some(view) = crate::descriptor::view(at)
-                                && crate::descriptor::host::is_texture_view(&view)
-                            {
-                                host.texture_slot_tabled(title + k, read);
-                                if read {
-                                    host.mirror_after(list, title + k, at);
+                            crate::descriptor::host::view_with(at, |view| {
+                                if crate::descriptor::host::is_texture_view(view) {
+                                    host.texture_slot_tabled(title + k, read);
+                                    if read {
+                                        host.mirror_after(list, title + k, at);
+                                    }
                                 }
-                            }
+                            });
                         }
                     }
                     made.push((slot, first * 32));
@@ -5984,15 +5987,21 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            if !settled {
+                crate::host::settle();
+                settled = true;
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let handle = table + u64::from(k) * 32;
+                let words = crate::descriptor::record_at(handle);
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                    && let Some(mut listed) = host.make_listed(recording, words, index)
+                    && let Some(words) = words
+                    && let Some(mut listed) = host.make_listed_batched(recording, words, index, &mut copies)
                 {
                     let kind = group
                         .entry(k)
@@ -6005,15 +6014,17 @@ impl State {
                             if listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
-                        } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
-                            let _ = crate::residency::take_staging_deferred();
-                            TESTED_DEPTH.set((tested.0, false));
-                            readable(list, kind, &view);
-                            let depth = TESTED_DEPTH.get().1;
-                            TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                listed.ready = (list.epoch(), tested.0, depth);
-                            }
+                        } else {
+                            crate::descriptor::host::listed_view_with(recording, words, |view| {
+                                let _ = crate::residency::take_staging_deferred();
+                                TESTED_DEPTH.set((tested.0, false));
+                                readable(list, kind, view);
+                                let depth = TESTED_DEPTH.get().1;
+                                TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
+                                    listed.ready = (list.epoch(), tested.0, depth);
+                                }
+                            });
                         }
                     }
                     // (Told once per record and recording; with
@@ -6029,7 +6040,7 @@ impl State {
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
-                            host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            host.mirror_after(list, title + k, handle);
                         }
                     }
                     if was != (listed.ready, listed.tabled) {
@@ -6038,41 +6049,58 @@ impl State {
                     continue;
                 }
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
-                    Some(View::Constant(address, size)) => {
-                        constants = true;
-                        // Renderer port 5: title memory in place is the
-                        // card's to read where it is; nothing is copied.
-                        if crate::port_cbv::in_place_on() {
-                            match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
-                                Some(shadow) => {
-                                    if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
-                                        crate::port_cbv::in_place(size);
-                                        continue;
-                                    }
-                                    crate::port_cbv::copied(false);
-                                }
-                                None => crate::port_cbv::copied(true),
-                            }
-                        }
-                        if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
-                            host.constant_at(index, &buffer, gpu, size);
-                            continue;
-                        }
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        let Some((buffer, gpu)) = list.constants_held(address as *const u8, u64::from(size), slot) else {
-                            host.make_null(index);
-                            continue;
-                        };
-                        host.constant_at(index, &buffer, gpu, size);
+                let Some(words) = words else {
+                    host.make_null_settled(index, &mut copies);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
                     }
-                    Some(view) => {
-                        host.make_at(index, &view);
+                    continue;
+                };
+                let write_cbv = |address: u64, size: u32, copies: &mut crate::descriptor::host::PendingCopies| {
+                    // Renderer port 5: title memory in place is the
+                    // card's to read where it is; nothing is copied.
+                    if crate::port_cbv::in_place_on() {
+                        match crate::shadow::find(address, u64::from(size)).filter(|s| s.in_place()) {
+                            Some(shadow) => {
+                                if host.constant_raw_at(index, &shadow.buffer, shadow.gpu(address), size) {
+                                    crate::port_cbv::in_place(size);
+                                    return;
+                                }
+                                crate::port_cbv::copied(false);
+                            }
+                            None => crate::port_cbv::copied(true),
+                        }
+                    }
+                    if let Some((buffer, gpu)) = list.place_constant(address as usize, size as usize) {
+                        host.constant_at(index, &buffer, gpu, size);
+                        return;
+                    }
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
+                    if let Some((buffer, base_gpu, gpu)) =
+                        list.constants_held_with_base(address as *const u8, u64::from(size), slot)
+                    {
+                        host.commit_direct_cbv(index, buffer, base_gpu, gpu, size, copies);
+                    } else {
+                        host.make_null_settled(index, copies);
+                    }
+                };
+                if let Some((address, size)) = crate::descriptor::host::inline_constant(words) {
+                    constants = true;
+                    write_cbv(address, size, &mut copies);
+                    continue;
+                }
+                let handled = crate::descriptor::host::view_with_words(words, |view| match *view {
+                    View::Constant(address, size) => {
+                        constants = true;
+                        write_cbv(address, size, &mut copies);
+                    }
+                    _ => {
+                        host.make_at_settled(index, view, &mut copies);
                         let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
+                            selected.binary_search(&k).ok().and_then(|_| view_kind(view))
                         });
                         if let Some(kind) = kind {
-                            readable(list, kind, &view);
+                            readable(list, kind, view);
                         }
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
@@ -6080,23 +6108,26 @@ impl State {
                         // place as the texture pass would have made it,
                         // for a shader that picks it by index all the same.
                         if let Some(title) = title_first
-                            && crate::descriptor::host::is_texture_view(&view)
+                            && crate::descriptor::host::is_texture_view(view)
                         {
                             host.texture_slot_tabled(title + k, kind.is_some());
                             if kind.is_some() {
-                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                host.mirror_after(list, title + k, handle);
                             }
                         }
                     }
-                    None => {
-                        host.make_null(index);
-                        if used.is_some() {
-                            once!(slot, "a table entry without a view");
-                        }
+                });
+                if handled.is_none() {
+                    host.make_null_settled(index, &mut copies);
+                    if used.is_some() {
+                        once!(slot, "a table entry without a view");
                     }
                 }
             }
             if shared_tables() && !constants {
+                // Flush before publishing to SharedTables so other recording
+                // threads cannot observe un-copied dynamic slots.
+                copies.flush();
                 SharedTables::add(heap_key, host.id(), first, n);
                 self.shared.push((heap_key.0, host.id(), first));
             } else {
@@ -6106,6 +6137,7 @@ impl State {
             crate::copystat::stage("tables.new", &mut mark);
             made.push((slot, first * 32));
         }
+        copies.flush();
         made
     }
 

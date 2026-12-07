@@ -1483,6 +1483,11 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+
+#[inline]
+fn view_kind_is_inline(generation: u32) -> bool {
+    (generation >> KIND_SHIFT) != 0
+}
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;

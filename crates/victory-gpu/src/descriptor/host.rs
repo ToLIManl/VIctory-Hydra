@@ -378,6 +378,12 @@ pub(crate) struct HostHeap {
     /// `SLOT_STRIDES_COUNT` dwords followed by the guest view addresses,
     /// its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// RAM shadow of [`HostHeap::strides`] dwords so unchanged entries skip
+    /// write-combining `write_volatile` flushes (`ReTerryDavis/ReVIctory`, commit `1ee967b`, GPL-3.0).
+    stride_shadow: Box<[std::sync::atomic::AtomicU32]>,
+    /// RAM shadow of title-slot guest view addresses so unchanged entries skip
+    /// write-combining `write_volatile` flushes.
+    address_shadow: Box<[std::sync::atomic::AtomicU64]>,
     /// Title slots with a nonzero guest address, including views whose
     /// physical host descriptor is deferred. Used to clear overwritten slots.
     addressed: Slots,
@@ -615,7 +621,9 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                let texel = standin_texel(standin_opaque());
+                std::ptr::write_bytes(data, 0, 256);
+                std::ptr::copy_nonoverlapping(texel.as_ptr(), data, 4);
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -677,21 +685,153 @@ fn neutral() -> Option<&'static ID3D12Resource> {
         .as_ref()
 }
 
+/// Whether the neutral stand-in uses opaque alpha (`0xff` instead of `0x00`)
+/// for alpha-capable formats (`VICTORY_STANDIN_OPAQUE=1` opts in; MiniVI #420).
+fn standin_opaque() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STANDIN_OPAQUE"))
+}
+
+/// Stand-in texel: neutral `0x80` chroma/luma (`~0.502`, preventing YCbCr/BC5
+/// null-zero decoding to neon green), with transparent `0x00` alpha by default
+/// (hiding unstreamed smoke/particle/decal billboards and alpha-tested cutouts)
+/// or opaque `0xff` alpha when `VICTORY_STANDIN_OPAQUE=1`.
+const fn standin_texel(opaque: bool) -> [u8; 4] {
+    [0x80, 0x80, 0x80, if opaque { 0xff } else { 0x00 }]
+}
+
+/// Whether `format` is an integer texture format that must stay null (`0`)
+/// instead of binding the `R8G8B8A8_UNORM` neutral stand-in.
+fn integer_format(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_UINT
+            | DXGI_FORMAT_R32G32B32A32_SINT
+            | DXGI_FORMAT_R32G32B32_UINT
+            | DXGI_FORMAT_R32G32B32_SINT
+            | DXGI_FORMAT_R16G16B16A16_UINT
+            | DXGI_FORMAT_R16G16B16A16_SINT
+            | DXGI_FORMAT_R32G32_UINT
+            | DXGI_FORMAT_R32G32_SINT
+            | DXGI_FORMAT_R10G10B10A2_UINT
+            | DXGI_FORMAT_R8G8B8A8_UINT
+            | DXGI_FORMAT_R8G8B8A8_SINT
+            | DXGI_FORMAT_R16G16_UINT
+            | DXGI_FORMAT_R16G16_SINT
+            | DXGI_FORMAT_R32_UINT
+            | DXGI_FORMAT_R32_SINT
+            | DXGI_FORMAT_R8G8_UINT
+            | DXGI_FORMAT_R8G8_SINT
+            | DXGI_FORMAT_R16_UINT
+            | DXGI_FORMAT_R16_SINT
+            | DXGI_FORMAT_R8_UINT
+            | DXGI_FORMAT_R8_SINT
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+    )
+}
+
+/// Whether `0.5` gray is a safe picture stand-in for `format`, excluding linear
+/// depth/distance float/16-bit unorm data, HDR lighting/reflection float/BC6H
+/// maps, single-channel roughness/wetness/alpha mask formats (`R8_UNORM`,
+/// `A8_UNORM`, `BC4_UNORM`), depth-stencil, and signed normal formats.
+fn gray_fits(format: u32) -> bool {
+    !matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+            | DXGI_FORMAT_R32G32B32_FLOAT
+            | DXGI_FORMAT_R32G32_FLOAT
+            | DXGI_FORMAT_R32_FLOAT
+            | DXGI_FORMAT_R16G16B16A16_FLOAT
+            | DXGI_FORMAT_R11G11B10_FLOAT
+            | DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+            | DXGI_FORMAT_R16G16_FLOAT
+            | DXGI_FORMAT_R16_FLOAT
+            | DXGI_FORMAT_BC6H_TYPELESS
+            | DXGI_FORMAT_BC6H_UF16
+            | DXGI_FORMAT_BC6H_SF16
+            | DXGI_FORMAT_R16G16_UNORM
+            | DXGI_FORMAT_R16_UNORM
+            | DXGI_FORMAT_R8_TYPELESS
+            | DXGI_FORMAT_R8_UNORM
+            | DXGI_FORMAT_A8_UNORM
+            | DXGI_FORMAT_BC4_TYPELESS
+            | DXGI_FORMAT_BC4_UNORM
+            | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            | DXGI_FORMAT_X32_TYPELESS_G8X24_UINT
+            | DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+            | DXGI_FORMAT_X24_TYPELESS_G8_UINT
+            | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            | DXGI_FORMAT_D32_FLOAT
+            | DXGI_FORMAT_D24_UNORM_S8_UINT
+            | DXGI_FORMAT_D16_UNORM
+            | DXGI_FORMAT_R32_TYPELESS
+            | DXGI_FORMAT_R16_TYPELESS
+            | DXGI_FORMAT_R16G16B16A16_SNORM
+            | DXGI_FORMAT_R16G16_SNORM
+            | DXGI_FORMAT_R16_SNORM
+            | DXGI_FORMAT_R8G8B8A8_SNORM
+            | DXGI_FORMAT_R8G8_SNORM
+            | DXGI_FORMAT_R8_SNORM
+            | DXGI_FORMAT_BC4_SNORM
+            | DXGI_FORMAT_BC5_SNORM
+    )
+}
+
+/// Whether `format` is a non-alpha picture or normal-map format whose hardware
+/// SRV always returns `1.0` in the alpha channel (`BC5`, `R8G8`, `B8G8R8X8`,
+/// `B5G6R5`).
+const fn format_without_alpha(format: u32) -> bool {
+    matches!(
+        DXGI_FORMAT(format as i32),
+        DXGI_FORMAT_BC5_TYPELESS
+            | DXGI_FORMAT_BC5_UNORM
+            | DXGI_FORMAT_R8G8_TYPELESS
+            | DXGI_FORMAT_R8G8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_TYPELESS
+            | DXGI_FORMAT_B8G8R8X8_UNORM
+            | DXGI_FORMAT_B8G8R8X8_UNORM_SRGB
+            | DXGI_FORMAT_B5G6R5_UNORM
+    )
+}
+
+/// Component mapping for a neutral stand-in SRV of `format`: non-alpha formats
+/// force `A = 1.0` to match hardware SRV semantics while keeping `RGB = 0x80`;
+/// alpha-capable formats read the stand-in texel's alpha (`0x00` by default).
+const fn standin_component_mapping(format: u32) -> u32 {
+    if format_without_alpha(format) {
+        (D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0.0 as u32)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1.0 as u32) << 3)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2.0 as u32) << 6)
+            | ((D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1.0 as u32) << 9)
+            | (1 << 12)
+    } else {
+        D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+    }
+}
+
 /// Makes the descriptor of [`neutral`] for a slot of `view` at `at`, if the
-/// view is a 2D texture's or an array's; else a null one of its kind.
+/// view is a 2D texture's or an array's with a picture/normal format; else a
+/// null one of its kind.
 fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Resource> {
     const TEXTURE2D: u32 = 4;
     const TEXTURE2D_ARRAY: u32 = 5;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (format, dimension) = match view {
+        View::Shader(_, Some(desc)) => (desc[0], desc[1]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[0], desc[1]),
+        _ => (0, 0),
     };
+    let pc_fmt = crate::resource::pc_format(format);
+    if integer_format(pc_fmt) || !gray_fits(pc_fmt) {
+        null_for(view, at);
+        return None;
+    }
+    let mapping = standin_component_mapping(pc_fmt);
     let desc = match dimension {
         TEXTURE2D => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Shader4ComponentMapping: mapping,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
             },
@@ -699,7 +839,7 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         TEXTURE2D_ARRAY => D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Shader4ComponentMapping: mapping,
             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                 Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MipLevels: 1, ArraySize: 1, ..Default::default() },
             },
@@ -3359,6 +3499,16 @@ impl HostHeap {
             kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new(DynamicSlots::new(extra)),
             free: std::sync::atomic::AtomicU32::new(extra),
+            stride_shadow: (0..if strides.is_some() {
+                (count + extra).min(victory_shader::emit::SLOT_STRIDES_COUNT)
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(0))
+                .collect(),
+            address_shadow: (0..if strides.is_some() { count } else { 0 })
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
             strides,
             addressed: Slots::new(if sampler { 0 } else { count as usize }),
             buffers: Slots::new(count as usize),
@@ -5001,12 +5151,19 @@ impl HostHeap {
     }
 
     /// Writes `word` (stride | format kind) for view-heap slot `index` into
-    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table.
+    /// the host's [`victory_shader::emit::SLOT_STRIDES`] table, skipping the
+    /// write-combining store when `stride_shadow` already holds `word`.
     #[inline]
     fn write_stride(&self, index: u32, word: u32) {
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if let Some(cached) = self.stride_shadow.get(index as usize) {
+                if cached.load(std::sync::atomic::Ordering::Relaxed) == word {
+                    return;
+                }
+                cached.store(word, std::sync::atomic::Ordering::Relaxed);
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // single aligned dword: either value is one the slot had, and
             // dynamic slots are exclusively owned until submission finishes).
@@ -5025,6 +5182,12 @@ impl HostHeap {
             self.addressed.put(index);
         } else if !self.addressed.remove(index) {
             return;
+        }
+        if let Some(cached) = self.address_shadow.get(index as usize) {
+            if cached.load(std::sync::atomic::Ordering::Relaxed) == address {
+                return;
+            }
+            cached.store(address, std::sync::atomic::Ordering::Relaxed);
         }
         // SAFETY: mirror callers bound index to the title slots. The header
         // and entries are aligned u64s. The final null entry is never written.
@@ -5140,6 +5303,16 @@ impl HostHeap {
         self.free.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    #[inline]
+    fn note_written(&self, index: u32) {
+        #[cfg(feature = "diagnostics")]
+        if let Some(written) = self.written.get(index as usize) {
+            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = index;
+    }
+
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
@@ -5155,15 +5328,77 @@ impl HostHeap {
         self.keep(index, kept.flatten().or(stand_in));
     }
 
+    /// Like [`HostHeap::make_at`], assuming the caller has settled residency
+    /// work once for the batch and coalescing copies through `copies` (MiniVI #393).
+    pub(crate) fn make_at_settled(&self, index: u32, view: &View, copies: &mut PendingCopies) {
+        if self.sampler {
+            self.make_at(index, view);
+            return;
+        }
+        copies.bind_heap(self.id(), self.step as usize);
+        let has_twin_slot = index < self.twins.len() as u32;
+        let want_twin = has_twin_slot && twinned(view);
+        let clear_existing_twin = !want_twin
+            && has_twin_slot
+            && self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let (stage_primary, stage_twin) = copies.alloc_stage_pair(want_twin || clear_existing_twin);
+        let at_handle = stage_primary.unwrap_or_else(|| self.cpu_inner(index, true));
+        let twin_handle = want_twin
+            .then(|| stage_twin.unwrap_or_else(|| self.cpu_inner(self.raw + index, true)));
+        let kept = make_twinned(view, at_handle, twin_handle);
+        let stand_in = if kept.is_none() {
+            neutral_for(view, at_handle)
+        } else {
+            None
+        };
+        self.note_written(index);
+        if let Some(src) = stage_primary {
+            copies.push_staged(index, self.cpu_inner(index, true), src);
+        }
+        let has_kept = kept.is_some();
+        if has_kept && want_twin {
+            if let Some(shown) = self.twins.get(index as usize) {
+                if let Some(twin_src) = stage_twin {
+                    self.note_written(self.raw + index);
+                    copies.push_staged(self.raw + index, self.cpu_inner(self.raw + index, true), twin_src);
+                }
+                shown.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            self.clear_twin_staged(index, true, stage_twin, copies);
+        }
+        self.write_stride(index, if has_kept { view_stride_word(view) } else { 0 });
+        self.keep(index, kept.flatten().or(stand_in));
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
     /// ([`ListViews`]). What is known of the record in this recording;
     /// `None` (the slot is not made): not a view kept so.
+    #[allow(dead_code)]
     pub(crate) fn make_listed(&self, recording: u64, words: [u32; 3], index: u32) -> Option<Listed> {
+        let mut copies = PendingCopies::new();
+        crate::host::settle();
+        let listed = self.make_listed_batched(recording, words, index, &mut copies)?;
+        copies.flush();
+        Some(listed)
+    }
+
+    /// Like [`HostHeap::make_listed`], accumulating descriptor copies into
+    /// `copies` so an entire table flushes with coalesced `CopyDescriptors`
+    /// calls, assuming pending residency work has been settled once (MiniVI #393).
+    pub(crate) fn make_listed_batched(
+        &self,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        copies: &mut PendingCopies,
+    ) -> Option<Listed> {
         if self.sampler {
             return None;
         }
+        copies.bind_heap(self.id(), self.step as usize);
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -5175,50 +5410,63 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let emit = |made: &ListView, views: &ListViews| -> Listed {
-                self.copy_from(index, views.slot(made.at));
-                if made.twin && twins {
-                    self.copy_from(self.raw + index, views.slot(made.at + 1));
-                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    self.clear_twin(index);
-                }
-                self.write_stride(index, made.stride_word);
-                self.keep_ref(index, made.kept.as_ref());
-                made.listed
-            };
-            if let Some(made) = views.made.get(&words) {
-                return Some(emit(made, views));
+            if !views.made.contains_key(&words) {
+                let at = 2 * views.made.len() as u32;
+                let inserted = view_with_words(words, |view| {
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(view);
+                    let twin_slot = (twin && twins).then(|| views.slot(at + 1));
+                    let kept = make_twinned(view, views.slot(at), twin_slot)?;
+                    let stride_word = view_stride_word(view);
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(view),
+                        texture: is_texture_view(view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    Some(ListView {
+                        view: view.clone(),
+                        at,
+                        twin,
+                        stride_word,
+                        kept,
+                        listed,
+                    })
+                })?;
+                let entry = inserted?;
+                views.made.insert(words, entry);
             }
-            let view = super::view_at(words[1], words[2])?;
-            let at = 2 * views.made.len() as u32;
-            // (A constant buffer's bytes are copied for each draw.)
-            if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                return None;
+            let made = &views.made[&words];
+            let main_slot = views.slot(made.at);
+            self.note_written(index);
+            copies.push_listed(index, self.cpu_inner(index, true), main_slot, views.step);
+            if made.twin && twins {
+                let twin_slot = views.slot(made.at + 1);
+                self.note_written(self.raw + index);
+                copies.push_listed(
+                    self.raw + index,
+                    self.cpu_inner(self.raw + index, true),
+                    twin_slot,
+                    views.step,
+                );
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin_batched(index, true, copies);
             }
-            let twin = twinned(&view);
-            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-            let stride_word = view_stride_word(&view);
-            let listed = Listed {
-                kind: crate::draw::view_kind(&view),
-                texture: is_texture_view(&view),
-                ready: (0, 0, false),
-                tabled: None,
-            };
-            let entry = ListView { view, at, twin, stride_word, kept, listed };
-            let result = emit(&entry, views);
-            views.made.insert(words, entry);
-            Some(result)
+            self.write_stride(index, made.stride_word);
+            self.keep_ref(index, made.kept.as_ref());
+            Some(made.listed)
         })
     }
 
     /// As [`HostHeap::copy_to`], from the slot `from`, which the card does not
     /// see.
+    #[allow(dead_code)]
     fn copy_from(&self, to: u32, from: D3D12_CPU_DESCRIPTOR_HANDLE) {
-        #[cfg(feature = "diagnostics")]
-        if let Some(written) = self.written.get(to as usize) {
-            written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.note_written(to);
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
         unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
@@ -5235,6 +5483,65 @@ impl HostHeap {
         }
         self.clear_twin(index);
         self.keep(index, None);
+    }
+
+    /// Like [`HostHeap::make_null`], assuming pending residency work has been
+    /// settled once and coalescing copies through `copies` (MiniVI #393).
+    pub(crate) fn make_null_settled(&self, index: u32, copies: &mut PendingCopies) {
+        if self.sampler {
+            self.null_sampler(index);
+            self.clear_twin(index);
+        } else {
+            copies.bind_heap(self.id(), self.step as usize);
+            let need_twin = self
+                .twins
+                .get(index as usize)
+                .is_some_and(|m| m.load(std::sync::atomic::Ordering::Relaxed));
+            let (stage_primary, stage_twin) = copies.alloc_stage_pair(need_twin);
+            let at_handle = stage_primary.unwrap_or_else(|| self.cpu_inner(index, true));
+            null_view(at_handle);
+            self.note_written(index);
+            if let Some(src) = stage_primary {
+                copies.push_staged(index, self.cpu_inner(index, true), src);
+            }
+            self.write_stride(index, 0);
+            self.clear_twin_staged(index, true, stage_twin, copies);
+        }
+        self.keep(index, None);
+    }
+
+    fn clear_twin_batched(&self, index: u32, settled: bool, copies: &mut PendingCopies) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.note_written(self.raw + index);
+            if let Some(src) = copies.alloc_stage_one() {
+                null_buffer_view(src);
+                copies.push_staged(self.raw + index, self.cpu_inner(self.raw + index, settled), src);
+            } else {
+                null_buffer_view(self.cpu_inner(self.raw + index, settled));
+            }
+        }
+    }
+
+    fn clear_twin_staged(
+        &self,
+        index: u32,
+        settled: bool,
+        stage: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+        copies: &mut PendingCopies,
+    ) {
+        if let Some(made) = self.twins.get(index as usize)
+            && made.swap(false, std::sync::atomic::Ordering::Relaxed)
+        {
+            self.note_written(self.raw + index);
+            if let Some(src) = stage {
+                null_buffer_view(src);
+                copies.push_staged(self.raw + index, self.cpu_inner(self.raw + index, settled), src);
+            } else {
+                null_buffer_view(self.cpu_inner(self.raw + index, settled));
+            }
+        }
     }
 
     /// Where the raw twin of slot `index` is made.
@@ -5507,6 +5814,78 @@ impl HostHeap {
         self.keep_ref(index, holds.then_some(buffer));
     }
 
+    /// Direct CBV path for dynamic tables (`View::Constant`): creates the CBV
+    /// (and raw twin when sized > 0) in CPU staging and queues coalesced copies
+    /// via `copies`, preserving `kept`, raw twins, and stride metadata (MiniVI #393).
+    pub(crate) fn commit_direct_cbv(
+        &self,
+        index: u32,
+        buffer: ID3D12Resource,
+        base_gpu: u64,
+        gpu: u64,
+        size: u32,
+        copies: &mut PendingCopies,
+    ) {
+        static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let Some(host) = host() else { return };
+        copies.bind_heap(self.id(), self.step as usize);
+        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
+            BufferLocation: gpu,
+            SizeInBytes: constant_bytes(size),
+        };
+        let has_twin_slot = index < self.twins.len() as u32;
+        let want_twin = has_twin_slot && desc.SizeInBytes > 0;
+        let clear_existing_twin = !want_twin
+            && has_twin_slot
+            && self.twins[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+        let (stage_primary, stage_twin) = copies.alloc_stage_pair(want_twin || clear_existing_twin);
+        let at_handle = stage_primary.unwrap_or_else(|| self.cpu_inner(index, true));
+        // SAFETY: a slot of our staging or host heap; the memory is the caller's.
+        unsafe {
+            host.device
+                .CreateConstantBufferView(Some(&desc), at_handle)
+        };
+        self.note_written(index);
+        if let Some(src) = stage_primary {
+            copies.push_staged(index, self.cpu_inner(index, true), src);
+        }
+        if want_twin {
+            let twin_handle = stage_twin.unwrap_or_else(|| self.cpu_inner(self.raw + index, true));
+            let first = (gpu - base_gpu) / 4;
+            let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: first,
+                        NumElements: desc.SizeInBytes / 4,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: as above, and a slot of our heaps.
+            unsafe { host.device.CreateShaderResourceView(&buffer, Some(&raw), twin_handle) };
+            self.note_written(self.raw + index);
+            if let Some(twin_src) = stage_twin {
+                copies.push_staged(self.raw + index, self.cpu_inner(self.raw + index, true), twin_src);
+            }
+            self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.clear_twin_staged(index, true, stage_twin, copies);
+        }
+        self.write_stride(index, 0);
+        if holds {
+            if !self.keeps(index, Some(&buffer)) {
+                self.keep(index, Some(buffer));
+            }
+        } else {
+            self.keep(index, None);
+        }
+    }
+
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
     /// one) show the constant buffer of `size` bytes at `gpu` of `buffer`
     /// (title memory in place) with nothing copied: its raw twin a raw view
@@ -5573,12 +5952,66 @@ impl HostHeap {
     }
 
     fn cpu(&self, index: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        self.cpu_inner(index, false)
+    }
+
+    fn cpu_inner(&self, index: u32, settled: bool) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // Lists already sent read the slot as it is: new memory a view
         // could show is waited for first (`VICTORY_RESIDENT_LATER`).
-        crate::host::settle();
+        if !settled {
+            crate::host::settle();
+        }
         D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: self.cpu + index as usize * self.step as usize,
         }
+    }
+
+    /// Zero-clone table helper: mirrors slot `index` from `handle` (for draw)
+    /// and inspects `&View` through `f`, consulting the thread-local
+    /// `MirrorCache` when `quick` matches `key` (MiniVI #393).
+    pub(crate) fn mirror_for_table_with<R>(
+        &self,
+        index: u32,
+        handle: u64,
+        f: impl FnOnce(&View) -> R,
+    ) -> Option<R> {
+        let mut f = Some(f);
+        if index < self.count {
+            if handle == 0 {
+                return None;
+            }
+            // SAFETY: the handle is a descriptor slot in title memory.
+            let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            let key = u64::from(generation) << 32 | u64::from(i);
+            let quick_matches = self
+                .quick
+                .get(index as usize)
+                .is_some_and(|k| k.load(Ordering::Acquire) == key);
+            if tag == VIEW_TAG && key != 0 && quick_mirror() && quick_matches {
+                if (generation >> super::KIND_SHIFT) == super::CONSTANT {
+                    let view = super::constant_of(i, generation);
+                    return Some((f.take()?)(&view));
+                }
+                if let Some(out) = mirror_cache_with_key(key, &mut f) {
+                    return Some(out);
+                }
+            }
+            if let Some(view) = self.mirror(index, handle, true) {
+                if tag == VIEW_TAG
+                    && key != 0
+                    && (generation >> super::KIND_SHIFT) != super::CONSTANT
+                    && self
+                        .quick
+                        .get(index as usize)
+                        .is_some_and(|k| k.load(Ordering::Acquire) == key)
+                {
+                    mirror_cache_insert(key, &view);
+                }
+                return Some((f.take()?)(&view));
+            }
+            return None;
+        }
+        self.mirror(index, handle, true).map(|view| (f.take().unwrap())(&view))
     }
 
     /// The records last seen of the title's heap, `step` bytes each, held for
@@ -6436,7 +6869,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staging_twin(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6559,7 +6992,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staging_twin(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -10636,12 +11069,626 @@ thread_local! {
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.
+#[allow(dead_code)]
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
         views.made.get(&words).map(|m| m.view.clone())
     })
+}
+
+/// Inspects the [`View`] the record `words` names, as this thread made it for
+/// `recording`, without cloning the `View` (MiniVI #393).
+pub(crate) fn listed_view_with<R>(
+    recording: u64,
+    words: [u32; 3],
+    f: impl FnOnce(&View) -> R,
+) -> Option<R> {
+    LIST_VIEWS.with(|views| {
+        let views = views.try_borrow().ok()?;
+        let views = views.as_ref().filter(|v| v.recording == recording)?;
+        views.made.get(&words).map(|m| f(&m.view))
+    })
+}
+
+const PENDING_COPY_CAP: usize = 64;
+const PENDING_STAGE_CAP: usize = 128;
+const PENDING_STAGE_THREADS: usize = 512;
+
+const SRC_TAG_STAGE: u8 = 1;
+const SRC_TAG_LISTED: u8 = 2;
+
+struct PendingStage {
+    start: usize,
+    step: usize,
+    _heap: ID3D12DescriptorHeap,
+}
+
+// SAFETY: CPU-only descriptor heap; each thread holds a disjoint `PENDING_STAGE_CAP` slice.
+unsafe impl Send for PendingStage {}
+// SAFETY: as above.
+unsafe impl Sync for PendingStage {}
+
+fn pending_stage_slice() -> Option<(u32, usize, usize)> {
+    static STAGE: std::sync::OnceLock<Option<PendingStage>> = std::sync::OnceLock::new();
+    static PLACES: Mutex<(Vec<u32>, u32)> = Mutex::new((Vec::new(), 0));
+    struct Place(Option<u32>);
+    impl Drop for Place {
+        fn drop(&mut self) {
+            if let Some(place) = self.0 {
+                PLACES.lock().unwrap_or_else(|e| e.into_inner()).0.push(place);
+            }
+        }
+    }
+    thread_local! {
+        static PLACE: Place = {
+            let mut places = PLACES.lock().unwrap_or_else(|e| e.into_inner());
+            Place(places.0.pop().or_else(|| {
+                (places.1 < PENDING_STAGE_THREADS as u32).then(|| {
+                    places.1 += 1;
+                    places.1 - 1
+                })
+            }))
+        };
+    }
+    let stage = STAGE
+        .get_or_init(|| {
+            if std::env::var_os("VICTORY_VIEW_COPY").is_some_and(|v| v == "0") {
+                return None;
+            }
+            let host = host()?;
+            // SAFETY: plain CPU-only descriptor heap creation.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: (PENDING_STAGE_THREADS * PENDING_STAGE_CAP) as u32,
+                    ..Default::default()
+                })
+            }
+            .ok()?;
+            // SAFETY: live heap, plain descriptor queries.
+            let (start, step) = unsafe {
+                (
+                    heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize,
+                )
+            };
+            Some(PendingStage { start, step, _heap: heap })
+        })
+        .as_ref()?;
+    let place = PLACE.try_with(|p| p.0).ok().flatten()?;
+    Some((place, stage.start, stage.step))
+}
+
+thread_local! {
+    static PENDING_STAGE_USED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn is_cpu_staging_twin(twin: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) {
+        return true;
+    }
+    let Some((place, start, step)) = pending_stage_slice() else {
+        return false;
+    };
+    let base = start + place as usize * PENDING_STAGE_CAP * step;
+    let end = base + PENDING_STAGE_CAP * step;
+    step != 0 && twin.ptr >= base && twin.ptr < end && (twin.ptr - base).is_multiple_of(step)
+}
+
+#[derive(Clone, Copy, Default)]
+struct CopyEntry {
+    dst_slot: u32,
+    dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    src: D3D12_CPU_DESCRIPTOR_HANDLE,
+    src_step: usize,
+    src_tag: u8,
+}
+
+struct CoalescedRanges {
+    dst_starts: [D3D12_CPU_DESCRIPTOR_HANDLE; PENDING_COPY_CAP],
+    dst_sizes: [u32; PENDING_COPY_CAP],
+    dst_ranges: usize,
+    src_starts: [D3D12_CPU_DESCRIPTOR_HANDLE; PENDING_COPY_CAP],
+    src_sizes: [u32; PENDING_COPY_CAP],
+    src_ranges: usize,
+    total: u32,
+}
+
+fn coalesce_copy_entries(
+    entries: &mut [CopyEntry],
+    sorted: bool,
+    dst_step: usize,
+) -> CoalescedRanges {
+    let mut out = CoalescedRanges {
+        dst_starts: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); PENDING_COPY_CAP],
+        dst_sizes: [0u32; PENDING_COPY_CAP],
+        dst_ranges: 0,
+        src_starts: [D3D12_CPU_DESCRIPTOR_HANDLE::default(); PENDING_COPY_CAP],
+        src_sizes: [0u32; PENDING_COPY_CAP],
+        src_ranges: 0,
+        total: entries.len() as u32,
+    };
+    if entries.is_empty() {
+        return out;
+    }
+    if !sorted {
+        entries.sort_unstable_by_key(|e| e.dst_slot);
+    }
+    out.dst_starts[0] = entries[0].dst;
+    out.dst_sizes[0] = 1;
+    out.dst_ranges = 1;
+    out.src_starts[0] = entries[0].src;
+    out.src_sizes[0] = 1;
+    out.src_ranges = 1;
+    for i in 1..entries.len() {
+        let prev = entries[i - 1];
+        let cur = entries[i];
+        let dst_contig = cur.dst_slot == prev.dst_slot + 1
+            && (dst_step == 0 || cur.dst.ptr == prev.dst.ptr.wrapping_add(dst_step));
+        if dst_contig {
+            out.dst_sizes[out.dst_ranges - 1] += 1;
+        } else {
+            out.dst_starts[out.dst_ranges] = cur.dst;
+            out.dst_sizes[out.dst_ranges] = 1;
+            out.dst_ranges += 1;
+        }
+        let prev_src_end = out.src_starts[out.src_ranges - 1]
+            .ptr
+            .wrapping_add(out.src_sizes[out.src_ranges - 1] as usize * prev.src_step);
+        let src_contig = cur.src_tag == prev.src_tag
+            && cur.src_step == prev.src_step
+            && prev.src_step != 0
+            && cur.src.ptr == prev_src_end;
+        if src_contig {
+            out.src_sizes[out.src_ranges - 1] += 1;
+        } else {
+            out.src_starts[out.src_ranges] = cur.src;
+            out.src_sizes[out.src_ranges] = 1;
+            out.src_ranges += 1;
+        }
+    }
+    out
+}
+
+fn flush_copy_entries(entries: &mut [CopyEntry], sorted: bool, dst_step: usize) {
+    if entries.is_empty() {
+        return;
+    }
+    let Some(host) = host() else {
+        return;
+    };
+    let batch = coalesce_copy_entries(entries, sorted, dst_step);
+    if batch.total == 1 || (batch.dst_ranges == 1 && batch.src_ranges == 1) {
+        // SAFETY: destination handles lie in the live host heap and source handles
+        // belong to this thread's live staging or `ListViews` heap.
+        unsafe {
+            host.device.CopyDescriptorsSimple(
+                batch.total,
+                batch.dst_starts[0],
+                batch.src_starts[0],
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    } else {
+        // SAFETY: destination ranges are disjoint and sum(dst_sizes) == sum(src_sizes) == total.
+        unsafe {
+            host.device.CopyDescriptors(
+                batch.dst_ranges as u32,
+                batch.dst_starts.as_ptr(),
+                Some(batch.dst_sizes.as_ptr()),
+                batch.src_ranges as u32,
+                batch.src_starts.as_ptr(),
+                Some(batch.src_sizes.as_ptr()),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            );
+        }
+    }
+}
+
+struct CopyPartition {
+    entries: [CopyEntry; PENDING_COPY_CAP],
+    len: usize,
+    sorted: bool,
+}
+
+impl CopyPartition {
+    fn new() -> Self {
+        Self {
+            entries: [CopyEntry::default(); PENDING_COPY_CAP],
+            len: 0,
+            sorted: true,
+        }
+    }
+
+    fn push_with(
+        &mut self,
+        entry: CopyEntry,
+        dst_step: usize,
+        mut on_flush: impl FnMut(&mut [CopyEntry], bool, usize),
+    ) {
+        let need_flush = self.len >= PENDING_COPY_CAP
+            || (self.len > 0
+                && !(self.sorted && entry.dst_slot > self.entries[self.len - 1].dst_slot)
+                && self.entries[..self.len].iter().any(|e| e.dst_slot == entry.dst_slot));
+        if need_flush {
+            self.flush_with(dst_step, &mut on_flush);
+        }
+        if self.len > 0 && entry.dst_slot < self.entries[self.len - 1].dst_slot {
+            self.sorted = false;
+        }
+        self.entries[self.len] = entry;
+        self.len += 1;
+    }
+
+    fn flush_with(
+        &mut self,
+        dst_step: usize,
+        on_flush: &mut impl FnMut(&mut [CopyEntry], bool, usize),
+    ) {
+        if self.len == 0 {
+            return;
+        }
+        on_flush(&mut self.entries[..self.len], self.sorted, dst_step);
+        self.len = 0;
+        self.sorted = true;
+    }
+}
+
+/// Stack-buffered coalescing descriptor copy accumulator for dynamic tables:
+/// partitions primary slots `[0..RAW_TWINS)` from twin slots `[RAW_TWINS..)`
+/// and coalesces contiguous ranges into batched `CopyDescriptors` calls (MiniVI #393).
+pub(crate) struct PendingCopies {
+    primaries: CopyPartition,
+    twins: CopyPartition,
+    heap_id: u64,
+    heap_step: usize,
+    stage_base: usize,
+    stage_used: usize,
+}
+
+impl PendingCopies {
+    pub(crate) fn new() -> Self {
+        let base = PENDING_STAGE_USED.try_with(|u| u.get()).unwrap_or(0);
+        Self {
+            primaries: CopyPartition::new(),
+            twins: CopyPartition::new(),
+            heap_id: 0,
+            heap_step: 0,
+            stage_base: base,
+            stage_used: base,
+        }
+    }
+
+    pub(crate) fn bind_heap(&mut self, heap_id: u64, heap_step: usize) {
+        if self.heap_id != heap_id {
+            if self.heap_id != 0 {
+                self.flush();
+            }
+            self.heap_id = heap_id;
+        }
+        self.heap_step = heap_step;
+    }
+
+    fn alloc_stage_pair(
+        &mut self,
+        need_twin: bool,
+    ) -> (Option<D3D12_CPU_DESCRIPTOR_HANDLE>, Option<D3D12_CPU_DESCRIPTOR_HANDLE>) {
+        let count = 1 + usize::from(need_twin);
+        if self.primaries.len >= PENDING_COPY_CAP
+            || (need_twin && self.twins.len >= PENDING_COPY_CAP)
+            || self.stage_used + count > PENDING_STAGE_CAP
+        {
+            self.flush();
+        }
+        let Some((place, start, step)) = pending_stage_slice() else {
+            return (None, None);
+        };
+        if self.stage_used + count > PENDING_STAGE_CAP {
+            return (None, None);
+        }
+        let slot0 = place as usize * PENDING_STAGE_CAP + self.stage_used;
+        let h0 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + slot0 * step,
+        };
+        let h1 = need_twin.then(|| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + (slot0 + 1) * step,
+        });
+        self.stage_used += count;
+        let _ = PENDING_STAGE_USED.try_with(|u| u.set(self.stage_used));
+        (Some(h0), h1)
+    }
+
+    fn alloc_stage_one(&mut self) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        if self.twins.len >= PENDING_COPY_CAP || self.stage_used + 1 > PENDING_STAGE_CAP {
+            self.flush();
+        }
+        let (place, start, step) = pending_stage_slice()?;
+        if self.stage_used + 1 > PENDING_STAGE_CAP {
+            return None;
+        }
+        let slot = place as usize * PENDING_STAGE_CAP + self.stage_used;
+        self.stage_used += 1;
+        let _ = PENDING_STAGE_USED.try_with(|u| u.set(self.stage_used));
+        Some(D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start + slot * step,
+        })
+    }
+
+    fn push_entry_with(
+        &mut self,
+        entry: CopyEntry,
+        on_flush: impl FnMut(&mut [CopyEntry], bool, usize),
+    ) {
+        if entry.dst_slot < RAW_TWINS {
+            self.primaries.push_with(entry, self.heap_step, on_flush);
+        } else {
+            self.twins.push_with(entry, self.heap_step, on_flush);
+        }
+    }
+
+    fn push_entry(&mut self, entry: CopyEntry) {
+        self.push_entry_with(entry, flush_copy_entries);
+    }
+
+    fn push_staged(
+        &mut self,
+        dst_slot: u32,
+        dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+        src: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) {
+        let src_step = pending_stage_slice().map_or(0, |(_, _, step)| step);
+        self.push_entry(CopyEntry {
+            dst_slot,
+            dst,
+            src,
+            src_step,
+            src_tag: SRC_TAG_STAGE,
+        });
+    }
+
+    fn push_listed(
+        &mut self,
+        dst_slot: u32,
+        dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+        src: D3D12_CPU_DESCRIPTOR_HANDLE,
+        src_step: usize,
+    ) {
+        self.push_entry(CopyEntry {
+            dst_slot,
+            dst,
+            src,
+            src_step,
+            src_tag: SRC_TAG_LISTED,
+        });
+    }
+
+    fn flush_with(&mut self, mut on_flush: impl FnMut(&mut [CopyEntry], bool, usize)) {
+        self.primaries.flush_with(self.heap_step, &mut on_flush);
+        self.twins.flush_with(self.heap_step, &mut on_flush);
+        self.stage_used = self.stage_base;
+        let _ = PENDING_STAGE_USED.try_with(|u| u.set(self.stage_base));
+    }
+
+    pub(crate) fn flush(&mut self) {
+        self.flush_with(flush_copy_entries);
+    }
+}
+
+impl Drop for PendingCopies {
+    fn drop(&mut self) {
+        if self.primaries.len > 0 || self.twins.len > 0 {
+            self.flush();
+        } else {
+            let _ = PENDING_STAGE_USED.try_with(|u| u.set(self.stage_base));
+        }
+    }
+}
+
+const MIRROR_CACHE_SETS: usize = 512;
+
+#[derive(Clone, Default)]
+struct MirrorEntry {
+    key: u64,
+    view: Option<View>,
+}
+
+#[derive(Clone, Default)]
+struct MirrorSet {
+    ways: [MirrorEntry; 2],
+    next_victim: u8,
+}
+
+struct MirrorCache {
+    sets: Box<[MirrorSet]>,
+}
+
+#[inline]
+fn mirror_set_index(key: u64) -> usize {
+    let mut z = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z ^= z >> 30;
+    z = z.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    (z as usize) & (MIRROR_CACHE_SETS - 1)
+}
+
+impl MirrorCache {
+    fn new() -> Self {
+        Self {
+            sets: vec![MirrorSet::default(); MIRROR_CACHE_SETS].into_boxed_slice(),
+        }
+    }
+
+    fn lookup(&self, key: u64) -> Option<&View> {
+        if key == 0 {
+            return None;
+        }
+        let set = &self.sets[mirror_set_index(key)];
+        if set.ways[0].key == key {
+            return set.ways[0].view.as_ref();
+        }
+        if set.ways[1].key == key {
+            return set.ways[1].view.as_ref();
+        }
+        None
+    }
+
+    fn insert(&mut self, key: u64, view: &View) {
+        if key == 0 {
+            return;
+        }
+        let set = &mut self.sets[mirror_set_index(key)];
+        if set.ways[0].key == key {
+            set.ways[0].view = Some(view.clone());
+            set.next_victim = 1;
+            return;
+        }
+        if set.ways[1].key == key {
+            set.ways[1].view = Some(view.clone());
+            set.next_victim = 0;
+            return;
+        }
+        if set.ways[0].key == 0 || set.ways[0].view.is_none() {
+            set.ways[0] = MirrorEntry {
+                key,
+                view: Some(view.clone()),
+            };
+            set.next_victim = 1;
+            return;
+        }
+        if set.ways[1].key == 0 || set.ways[1].view.is_none() {
+            set.ways[1] = MirrorEntry {
+                key,
+                view: Some(view.clone()),
+            };
+            set.next_victim = 0;
+            return;
+        }
+        let victim = usize::from(set.next_victim & 1);
+        set.ways[victim] = MirrorEntry {
+            key,
+            view: Some(view.clone()),
+        };
+        set.next_victim = 1 - victim as u8;
+    }
+
+    fn invalidate(&mut self, key: u64) {
+        if key == 0 {
+            return;
+        }
+        let set = &mut self.sets[mirror_set_index(key)];
+        for (idx, way) in set.ways.iter_mut().enumerate() {
+            if way.key == key {
+                way.key = 0;
+                way.view = None;
+                set.next_victim = idx as u8;
+            }
+        }
+    }
+}
+
+thread_local! {
+    static MIRROR_CACHE: std::cell::RefCell<Option<MirrorCache>> = const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn views_entry_alive(i: u32, generation: u32) -> bool {
+    let views = super::views_read();
+    views
+        .list
+        .get(i as usize)
+        .is_some_and(|(_, current)| *current == generation)
+}
+
+fn mirror_cache_with_key<R>(key: u64, f: &mut Option<impl FnOnce(&View) -> R>) -> Option<R> {
+    if key == 0 {
+        return None;
+    }
+    let i = key as u32;
+    let generation = (key >> 32) as u32;
+    let mut stale = false;
+    let out = MIRROR_CACHE.with(|cell| {
+        let Ok(borrow) = cell.try_borrow() else {
+            return None;
+        };
+        let cache = borrow.as_ref()?;
+        let view = cache.lookup(key)?;
+        if !super::view_kind_is_inline(generation) && !views_entry_alive(i, generation) {
+            stale = true;
+            return None;
+        }
+        Some((f.take()?)(view))
+    });
+    if stale {
+        MIRROR_CACHE.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut()
+                && let Some(cache) = borrow.as_mut()
+            {
+                cache.invalidate(key);
+            }
+        });
+    }
+    out
+}
+
+fn mirror_cache_insert(key: u64, view: &View) {
+    if key == 0 {
+        return;
+    }
+    MIRROR_CACHE.with(|cell| {
+        if let Ok(mut borrow) = cell.try_borrow_mut() {
+            let cache = borrow.get_or_insert_with(MirrorCache::new);
+            cache.insert(key, view);
+        }
+    });
+}
+
+/// Decodes an inline constant descriptor without touching `VIEWS` or `MirrorCache`.
+#[inline]
+pub(crate) fn inline_constant(words: [u32; 3]) -> Option<(u64, u32)> {
+    let [tag, i, generation] = words;
+    if tag == VIEW_TAG
+        && (generation >> super::KIND_SHIFT) == super::CONSTANT
+        && let View::Constant(address, size) = super::constant_of(i, generation)
+    {
+        Some((address, size))
+    } else {
+        None
+    }
+}
+
+/// Inspects the [`View`] recorded at `handle` without cloning it, consulting the
+/// thread-local `MirrorCache` and validating non-inline records against `VIEWS`.
+pub(crate) fn view_with<R>(handle: u64, f: impl FnOnce(&View) -> R) -> Option<R> {
+    let words = super::record_at(handle)?;
+    view_with_words(words, f)
+}
+
+/// Inspects the [`View`] named by descriptor `words` without cloning it, decoding
+/// inline constants directly and validating cached `MirrorCache` entries against `VIEWS`.
+pub(crate) fn view_with_words<R>(words: [u32; 3], f: impl FnOnce(&View) -> R) -> Option<R> {
+    let [tag, i, generation] = words;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if (generation >> super::KIND_SHIFT) == super::CONSTANT {
+        let view = super::constant_of(i, generation);
+        return Some(f(&view));
+    }
+    let key = u64::from(generation) << 32 | u64::from(i);
+    let mut f = Some(f);
+    if key != 0
+        && let Some(out) = mirror_cache_with_key(key, &mut f)
+    {
+        return Some(out);
+    }
+    let view = view_at(i, generation)?;
+    if key != 0 {
+        mirror_cache_insert(key, &view);
+    }
+    Some((f.take()?)(&view))
 }
 
 /// Notes what is known of the record `words` in `recording`.
@@ -11095,4 +12142,93 @@ mod view_limit_tests {
 thread_local! {
     /// Whether this thread is in [`HostHeap::mirror_for_pass`].
     static FOR_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+mod stage18_minivi_tests {
+    use super::*;
+
+    #[test]
+    fn neutral_standin_rules_and_texel_formats() {
+        assert_eq!(standin_texel(false), [0x80, 0x80, 0x80, 0x00]);
+        assert_eq!(standin_texel(true), [0x80, 0x80, 0x80, 0xff]);
+        // Non-alpha picture/normal formats force A=1 to match hardware SRV semantics.
+        assert!(format_without_alpha(DXGI_FORMAT_BC5_UNORM.0 as u32));
+        assert!(format_without_alpha(DXGI_FORMAT_R8G8_UNORM.0 as u32));
+        assert!(format_without_alpha(DXGI_FORMAT_B8G8R8X8_UNORM.0 as u32));
+        assert!(format_without_alpha(DXGI_FORMAT_B5G6R5_UNORM.0 as u32));
+        assert!(!format_without_alpha(DXGI_FORMAT_BC7_UNORM.0 as u32));
+        assert!(!format_without_alpha(DXGI_FORMAT_BC3_UNORM.0 as u32));
+        assert!(!format_without_alpha(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
+        assert_eq!(
+            standin_component_mapping(DXGI_FORMAT_BC7_UNORM.0 as u32),
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        );
+        assert_ne!(
+            standin_component_mapping(DXGI_FORMAT_BC5_UNORM.0 as u32),
+            D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+        );
+        // Single-channel masks, HDR float/BC6H, integer, and depth formats stay null (reject gray stand-in).
+        assert!(!gray_fits(DXGI_FORMAT_BC4_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_BC6H_UF16.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R8_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R8_TYPELESS.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_A8_UNORM.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32));
+        assert!(integer_format(DXGI_FORMAT_R32_UINT.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_R32_FLOAT.0 as u32));
+        assert!(!gray_fits(DXGI_FORMAT_D32_FLOAT.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_BC7_UNORM.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_BC5_UNORM.0 as u32));
+        assert!(gray_fits(DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32));
+    }
+
+    #[test]
+    fn coalesces_contiguous_out_of_order_and_splits_gaps() {
+        let step = 32usize;
+        let dst_base = 0x10000usize;
+        let src_base = 0x20000usize;
+        let make = |dst_slot: u32, src_slot: u32, tag: u8| CopyEntry {
+            dst_slot,
+            dst: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: dst_base + dst_slot as usize * step },
+            src: D3D12_CPU_DESCRIPTOR_HANDLE { ptr: src_base + src_slot as usize * step },
+            src_step: step,
+            src_tag: tag,
+        };
+        // Out-of-order contiguous dst [10, 11, 12] + gap + [15, 16];
+        // src contiguous for [10, 11] (tag 1), different tag for 12 (tag 2),
+        // contiguous for [15, 16] (tag 1).
+        let mut entries = [
+            make(12, 2, 2),
+            make(10, 0, 1),
+            make(16, 6, 1),
+            make(11, 1, 1),
+            make(15, 5, 1),
+        ];
+        let out = coalesce_copy_entries(&mut entries, false, step);
+        assert_eq!(out.total, 5);
+        // Dst coalesces into 2 ranges: [10..13] (len 3) and [15..17] (len 2).
+        assert_eq!(out.dst_ranges, 2);
+        assert_eq!(&out.dst_sizes[..2], &[3, 2]);
+        assert_eq!(out.dst_starts[0].ptr, dst_base + 10 * step);
+        assert_eq!(out.dst_starts[1].ptr, dst_base + 15 * step);
+        // Src splits on tag boundary (10,11 tag 1 -> 2), (12 tag 2 -> 1), (15,16 tag 1 -> 2).
+        assert_eq!(out.src_ranges, 3);
+        assert_eq!(&out.src_sizes[..3], &[2, 1, 2]);
+    }
+
+    #[test]
+    fn mirror_cache_and_pending_copies_lifecycle() {
+        let view = View::Constant(0x1000_0000, 256);
+        let key = 0xDEAD_BEEF_0000_0001u64;
+        mirror_cache_insert(key, &view);
+        let mut hit = Some(|v: &View| matches!(*v, View::Constant(0x1000_0000, 256)));
+        assert_eq!(mirror_cache_with_key(key, &mut hit), Some(true));
+        let mut miss = Some(|_: &View| true);
+        assert_eq!(mirror_cache_with_key(key + 1, &mut miss), None);
+
+        // Empty PendingCopies flush is a no-op and does not panic.
+        let mut copies = PendingCopies::new();
+        copies.flush();
+    }
 }
