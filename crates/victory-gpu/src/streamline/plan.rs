@@ -124,8 +124,10 @@ pub fn one_size_for_all(sizes: &[(u32, Option<[u32; 2]>)]) -> Option<[u32; 2]> {
 }
 
 /// `VICTORY_DLSS_PRESET=auto`: not a `sl::DLSSPreset` but a promise to name
-/// one per the mode actually taken ([`resolve`]).
+/// one per the mode actually taken ([`resolve`], [`resolve_for_card`]).
 pub const AUTO: u32 = u32::MAX;
+/// `sl::DLSSPreset::ePresetE` (DLSS 3 CNN model, fastest on Turing/Ampere).
+pub const PRESET_E: u32 = 5;
 
 /// `VICTORY_DLSS_PRESET`: the DLSS model for every mode (`sl::DLSSPreset`),
 /// or [`AUTO`] to pick it by the mode.
@@ -133,7 +135,7 @@ pub fn preset(name: &str) -> Option<u32> {
     Some(match name.trim().to_ascii_lowercase().as_str() {
         "" | "default" => 0,
         "auto" | "recommended" => AUTO,
-        "e" => 5,
+        "e" => PRESET_E,
         "f" => 6,
         "j" => 10,
         "k" => 11,
@@ -143,15 +145,26 @@ pub fn preset(name: &str) -> Option<u32> {
     })
 }
 
-/// The model to hand to Streamline for `mode` (`sl::DLSSMode`): `asked`
-/// itself, or, for [`AUTO`], what NVIDIA's own recommendation names per
-/// mode — `M` for performance, `L` for ultra performance, `K` for the rest.
-/// `M` and `L` are the DLSS 4.5 models, whose extra tensor work is free on
-/// cards with native FP8 (RTX 40 and later) and is not on the ones before,
-/// which is why `default` (what the game ships) is left alone.
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`) on an Ada+ card
+/// (`pre_ada = false`): `asked` itself, or, for [`AUTO`], what NVIDIA's own
+/// recommendation names per mode — `M` for performance, `L` for ultra
+/// performance, `K` for the rest.
 pub fn resolve(asked: u32, mode: u32) -> u32 {
+    resolve_for_card(asked, mode, false)
+}
+
+/// The model to hand to Streamline for `mode` (`sl::DLSSMode`), accounting for
+/// pre-Ada NVIDIA cards (RTX 20 Turing / RTX 30 Ampere, which lack native FP8
+/// tensor acceleration for DLSS 4/4.5 transformer models):
+/// - Any explicit preset (anything other than [`AUTO`]) is returned verbatim.
+/// - [`AUTO`] resolves to Preset `E` ([`PRESET_E`], DLSS 3 CNN) on pre-Ada
+///   cards, and to `M` / `L` / `K` on Ada/Blackwell cards.
+pub fn resolve_for_card(asked: u32, mode: u32, pre_ada: bool) -> u32 {
     if asked != AUTO {
         return asked;
+    }
+    if pre_ada {
+        return PRESET_E;
     }
     match mode {
         abi::DLSS_MAX_PERFORMANCE => 13,
@@ -521,12 +534,22 @@ mod tests {
         assert_eq!(preset("K"), Some(11));
         assert_eq!(preset("default"), Some(0));
         assert_eq!(preset("a"), None);
-        // `auto` is not a model: it names one per the mode taken.
+        // `auto` is not a model: it names one per the mode taken (and Preset E on pre-Ada).
         assert_eq!(preset("auto"), Some(AUTO));
         assert_eq!(resolve(AUTO, abi::DLSS_MAX_PERFORMANCE), 13);
         assert_eq!(resolve(AUTO, abi::DLSS_ULTRA_PERFORMANCE), 12);
         assert_eq!(resolve(AUTO, abi::DLSS_MAX_QUALITY), 11);
         assert_eq!(resolve(AUTO, abi::DLSS_DLAA), 11);
+        // Pre-Ada (Turing/Ampere): `auto` resolves to Preset E across every mode,
+        // while any explicit preset (e.g. K, default) is honored verbatim.
+        for mode in MODES {
+            assert_eq!(resolve_for_card(AUTO, mode, true), PRESET_E);
+        }
+        assert_eq!(resolve_for_card(11, abi::DLSS_MAX_PERFORMANCE, true), 11);
+        assert_eq!(resolve_for_card(0, abi::DLSS_MAX_QUALITY, true), 0);
+        assert_eq!(resolve_for_card(AUTO, abi::DLSS_MAX_PERFORMANCE, false), 13);
+        assert_eq!(resolve_for_card(AUTO, abi::DLSS_ULTRA_PERFORMANCE, false), 12);
+        assert_eq!(resolve_for_card(AUTO, abi::DLSS_MAX_QUALITY, false), 11);
         // A named model is handed over as it was, whatever the mode.
         assert_eq!(resolve(12, abi::DLSS_MAX_PERFORMANCE), 12);
         assert_eq!(preset_name(AUTO), "auto");

@@ -1321,6 +1321,21 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// Lets the swap chain and what presents with it go before Streamline / FSR 3
+/// frame generation is shut down at process exit
+/// ([`crate::streamline::shutdown_for_exit`]): DLSS Frame Generation is turned
+/// off while its swap chain is still alive, the GPU work submitted is waited
+/// for when `settle`, FSR 3 frame generation is retired while the swap chain
+/// still lives, and the presenter is dropped before `slShutdown`. `false` when
+/// the presenter's lock (or a frame generation lock) is held by another thread:
+/// nothing is dropped then.
+pub(crate) fn release_presenter_for_shutdown(settle: bool) -> bool {
+    let Some(host) = made_host() else {
+        return true;
+    };
+    host.drop_presenter_for_shutdown(settle)
+}
+
 /// Capture the budgets at the failing reset; an earlier periodic sample may
 /// describe a different frame. The original error survives unavailable counters.
 fn reset_error(part: &str, error: &windows::core::Error) -> String {
@@ -5566,6 +5581,24 @@ pub(crate) fn settle_now(why: usize) {
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     host.settle(&mut submitted, why);
+}
+
+/// [`settle_now`], but without waiting for the submission lock: for the process
+/// exit hook, which runs while another thread (the title's, not yet ended) may
+/// hold it, and waiting on that thread hangs the exit. `false` when a submission
+/// is in flight and cannot be waited for; the caller goes on without settling then.
+pub(crate) fn settle_quietly(why: usize) -> bool {
+    if !late() {
+        return true;
+    }
+    let Some(host) = made_host() else {
+        return true;
+    };
+    let Ok(mut submitted) = host.submitted.try_lock() else {
+        return false;
+    };
+    host.settle(&mut submitted, why);
+    true
 }
 
 /// `VICTORY_SETTLE_UNLOCKED=1` (off by default), with [`relay`]: a
@@ -11991,6 +12024,13 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        // A host write noted for this submission has run: the textures it
+        // named are no longer "being written", so an upload of one recorded
+        // from now on is not held back by it. Left set, every later upload of
+        // that texture was held back for the rest of the run (a UI atlas the
+        // host wrote once and the title fills again: run 231416, 9 uploads of
+        // one 256x256 atlas skipped, the HUD's glyphs stale).
+        crate::texture::clear_writes_submitted();
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         crate::cores::log::note(crate::cores::log::COPIES, us.as_micros() as u64);
@@ -15454,6 +15494,45 @@ impl Host {
     pub(crate) fn drop_presenter(&self) {
         settle_now(WHY_SYNC);
         *self.presenter.lock().unwrap_or_else(|e| e.into_inner()) = Presentation::default();
+    }
+
+    /// Non-blocking process-exit counterpart to [`Self::drop_presenter`]:
+    /// turns DLSS Frame Generation off while its proxied swap chain is alive,
+    /// settles GPU work quietly when `settle`, retires and destroys FSR 3 frame
+    /// generation contexts while the interpolation swap chain still lives, and
+    /// drops the presenter before `slShutdown`. Returns `false` if another
+    /// thread holds the presenter or frame generation locks.
+    pub(super) fn drop_presenter_for_shutdown(&self, settle: bool) -> bool {
+        let Ok(mut presentation) = self.presenter.try_lock() else {
+            return false;
+        };
+        if presentation.presenter.is_none() {
+            if settle && !settle_quietly(WHY_SYNC) {
+                tracing::warn!(
+                    "process exit: GPU work could not be waited for (a thread holds the submission lock)"
+                );
+            }
+            return true;
+        }
+        if !crate::streamline::resizing_for_shutdown() {
+            tracing::warn!(
+                "process exit: Streamline state is held by another thread; skipping presenter drop"
+            );
+            return false;
+        }
+        if settle && !settle_quietly(WHY_SYNC) {
+            tracing::warn!(
+                "process exit: GPU work could not be waited for (a thread holds the submission lock); letting the presenter go anyway"
+            );
+        }
+        if !crate::streamline::fsr::drop_swap_chain_for_shutdown() {
+            tracing::warn!(
+                "process exit: FSR 3 frame generation state is held by another thread; skipping presenter drop"
+            );
+            return false;
+        }
+        *presentation = Presentation::default();
+        true
     }
 
     /// DXGI's own present counters for the live swap chain (`victory

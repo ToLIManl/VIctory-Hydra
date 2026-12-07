@@ -7,7 +7,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::{DLL_PROCESS_DETACH, LoadedImage};
@@ -78,11 +78,30 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 /// (a thread ended while holding a lock their detach code wants).
 const DETACH_DEADLINE: Duration = Duration::from_secs(5);
 
+static BEFORE_DLL_TEARDOWN: OnceLock<fn()> = OnceLock::new();
+
+/// Runs `hook` after the title's exit functions have run and while every other
+/// thread is still running — the title's, and the ones Streamline, its NGX
+/// plugins, FidelityFX and the driver started — just before this handler ends
+/// those threads and detaches the images. It does not run title code. For
+/// NVIDIA Streamline's `slShutdown` and FidelityFX's frame generation teardown,
+/// which have to run while those worker threads are alive: ending them first
+/// leaves their internal locks taken, and the teardown then waits for them
+/// until the exit watchdog ends the process. The process's own DLLs
+/// (Streamline, its NGX plugins, FidelityFX, the driver) are detached after
+/// this handler returns, so the hook still runs before that.
+pub fn set_before_dll_teardown(hook: fn()) {
+    let _ = BEFORE_DLL_TEARDOWN.set(hook);
+}
+
 /// Process exit (the CRT's `exit`, which titles call), in `ExitProcess`'s
 /// order: the title's exit functions have run; every other thread ends
 /// (title threads and ours); every attached image gets
 /// `DLL_PROCESS_DETACH`, DLLs in reverse initialisation order, then the
-/// exe's TLS callbacks; then the CRT ends the process.
+/// exe's TLS callbacks; then the CRT ends the process. The one step before
+/// that order: [`BEFORE_DLL_TEARDOWN`] runs before the other threads end, not
+/// after (see its documentation), because the libraries it tears down have
+/// worker threads among them.
 extern "C" fn detach_all() {
     // The first call (the CRT's exit or the HLE's ExitProcess) does the
     // work; a later one must not end threads or detach images twice.
@@ -131,6 +150,16 @@ extern "C" fn detach_all() {
             id => break id,
         }
     };
+    // Our own last hook, still with every other thread running: it talks to
+    // Streamline / FidelityFX (and through them to the driver), whose worker
+    // threads are among the ones `end_other_threads` below ends.
+    // `TerminateThread` leaves a lock a thread held when it ended taken
+    // forever, so running this after it would have the teardown wait for such
+    // a lock until the watchdog ends the process. It runs no title code, so it
+    // neither needs the title's images detached nor the other threads ended.
+    if let Some(hook) = BEFORE_DLL_TEARDOWN.get() {
+        hook();
+    }
     end_other_threads(&[watchdog]);
     for image in dlls.iter().chain(&exes) {
         // SAFETY: attached images are bound. A non-null third argument

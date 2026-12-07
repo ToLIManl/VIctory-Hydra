@@ -1426,11 +1426,6 @@ pub(crate) struct PreludeUpload {
     resource: usize,
 }
 
-/// Whether a host copy or resolve has written the title's texture `resource`.
-fn is_host_written(resource: usize) -> bool {
-    HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&resource))
-}
-
 /// `VICTORY_PRELUDE_RECHECK=0`: a prelude upload is not checked again at
 /// submission for a host write made after its list was recorded (as before).
 fn prelude_recheck() -> bool {
@@ -1458,7 +1453,12 @@ impl PreludeUpload {
         // uploads a host-written texture): a character's baked skin drawn as
         // coloured specks or a blue face for a whole scene, in about half the
         // runs (the diner's bartender).
-        if prelude_recheck() && is_host_written(self.resource) {
+        // A write of this texture submitted, not merely one recorded: a texture
+        // the host wrote an hour ago and the title uploads into now (a UI atlas
+        // reused for a later screen) has no write in the air, and skipping its
+        // upload left the atlas showing the texture that had lived there (run
+        // 143427: 12 uploads of 256x256 atlases skipped, the HUD's glyphs).
+        if prelude_recheck() && write_submitted(self.resource) {
             static SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = SKIPPED.fetch_add(1, Relaxed) + 1;
             if n <= 8 || n.is_power_of_two() {
@@ -1641,9 +1641,23 @@ pub(crate) static UPLOADS_OVER_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// still be submitted after this one.)
 pub(crate) fn host_write_listed(list: &HostList, resource: This) {
     let r = resource as usize;
+    // The flag holds only while the write is being submitted: an upload
+    // recorded before this step runs sees it and is held back, one recorded
+    // after does not. Left set for ever, every later upload of the texture
+    // was held back too - a UI atlas the host wrote once and the title
+    // uploads into again kept the old texels for the rest of the run (run
+    // 231416: 9 uploads of one 256x256 atlas skipped, the HUD's glyphs).
     list.defer_host(move || {
         WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(r);
     });
+}
+
+/// The writes noted for the submission that has just run: it is over, so an
+/// upload recorded from now on is not held back by them.
+pub(crate) fn clear_writes_submitted() {
+    if let Some(set) = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        set.clear();
+    }
 }
 
 fn write_submitted(resource: usize) -> bool {
@@ -2046,6 +2060,23 @@ mod movie_plane_tests {
         assert!(movie_alpha_plane_format(DXGI_FORMAT_A8_UNORM));
         assert!(!movie_alpha_plane_format(DXGI_FORMAT_R8_UNORM));
         assert!(!movie_alpha_plane_format(DXGI_FORMAT_R8_UINT));
+    }
+}
+
+#[cfg(test)]
+mod write_submitted_tests {
+    use super::{WRITE_SUBMITTED, clear_writes_submitted, write_submitted};
+
+    #[test]
+    fn clear_writes_submitted_releases_upload_guard_after_submission() {
+        const RESOURCE: usize = 0xDEAD_BEEF_1234;
+        {
+            let mut set = WRITE_SUBMITTED.lock().unwrap_or_else(|e| e.into_inner());
+            set.get_or_insert_with(Default::default).insert(RESOURCE);
+        }
+        assert!(write_submitted(RESOURCE), "submitted host write must be visible during its submission");
+        clear_writes_submitted();
+        assert!(!write_submitted(RESOURCE), "clear_writes_submitted must release guard after submission");
     }
 }
 
