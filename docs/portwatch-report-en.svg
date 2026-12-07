@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 84" width="960" height="84" role="img" aria-label="PortWatch VI Lab — Report a test for Victory Hydra 3.0">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#1b0826">
+        <animate attributeName="stop-color" values="#1b0826;#2c0830;#1e0a2e;#1b0826" dur="5s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="50%" stop-color="#3a0b3c">
+        <animate attributeName="stop-color" values="#3a0b3c;#4a0e3d;#2e0d42;#3a0b3c" dur="5s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#21092b">
+        <animate attributeName="stop-color" values="#21092b;#360b34;#260b38;#21092b" dur="5s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+
+    <linearGradient id="iridBorder" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff2e93">
+        <animate attributeName="stop-color" values="#ff2e93;#c084fc;#ff7eb6;#ff8552;#ff2e93" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="50%" stop-color="#ff77c8">
+        <animate attributeName="stop-color" values="#ff77c8;#ff8552;#ff2e93;#c084fc;#ff77c8" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#c084fc">
+        <animate attributeName="stop-color" values="#c084fc;#ff2e93;#ff8552;#ff77c8;#c084fc" dur="4s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+
+    <linearGradient id="ctaGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff2e93">
+        <animate attributeName="stop-color" values="#ff2e93;#e838b5;#ff5da2;#ff2e93" dur="3.5s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="55%" stop-color="#ff62b8">
+        <animate attributeName="stop-color" values="#ff62b8;#ff7b89;#d946ef;#ff62b8" dur="3.5s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#a855f7">
+        <animate attributeName="stop-color" values="#a855f7;#ff2e93;#f472b6;#a855f7" dur="3.5s" repeatCount="indefinite"/>
+      </stop>
+    </linearGradient>
+
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#fff0fa"/>
+      <stop offset="50%" stop-color="#ff9ee0">
+        <animate attributeName="stop-color" values="#ff9ee0;#ffd1f2;#e0b3ff;#ff9ee0" dur="4s" repeatCount="indefinite"/>
+      </stop>
+      <stop offset="100%" stop-color="#ffe4f5"/>
+    </linearGradient>
+
+    <linearGradient id="shimmerBeam" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#ff99dc" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="55%" stop-color="#d8b4fe" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+
+    <clipPath id="cardClip">
+      <rect x="4" y="6" width="952" height="72" rx="16"/>
+    </clipPath>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif; }
+    </style>
+  </defs>
+
+  <!-- Main rounded iridescent card -->
+  <rect x="4" y="6" width="952" height="72" rx="16" fill="url(#bgGrad)" stroke="url(#iridBorder)" stroke-width="2.2"/>
+
+  <!-- Animated pink-violet shimmer sweep -->
+  <g clip-path="url(#cardClip)">
+    <polygon points="-220,6 -70,6 -120,78 -270,78" fill="url(#shimmerBeam)">
+      <animateTransform attributeName="transform" type="translate" from="0 0" to="1320 0" dur="3.6s" repeatCount="indefinite"/>
+    </polygon>
+  </g>
+
+  <!-- Left badge: PORTWATCH LAB -->
+  <rect x="20" y="26" width="144" height="32" rx="16" fill="#2c0b36" stroke="url(#iridBorder)" stroke-width="1.3"/>
+  <circle cx="36" cy="42" r="4.5" fill="#ff3ca6">
+    <animate attributeName="opacity" values="1;0.35;1" dur="1.8s" repeatCount="indefinite"/>
+  </circle>
+  <text x="48" y="46.5" class="sans" font-size="11.5" font-weight="800" letter-spacing="0.8" fill="#ffd6f0">PORTWATCH LAB</text>
+
+  <!-- Center call to action -->
+  <text x="180" y="38" class="sans" font-size="16.5" font-weight="800" fill="url(#titleGrad)">
+    Tested Victory Hydra 3.0? Submit your test on PortWatch VI!
+  </text>
+  <text x="180" y="58" class="sans" font-size="12" fill="#f3c4e6">
+    Help move Victory Hydra 3.0 from Lab into the main PortWatch VI leaderboard · takes 30 seconds
+  </text>
+
+  <!-- Right iridescent pink CTA button -->
+  <rect x="768" y="21" width="172" height="42" rx="21" fill="url(#ctaGrad)" stroke="#ffd6f2" stroke-opacity="0.7" stroke-width="1.3"/>
+  <text x="854" y="47" text-anchor="middle" class="sans" font-size="14" font-weight="800" fill="#ffffff">
+    Report a test &#8594;
+  </text>
+</svg>
