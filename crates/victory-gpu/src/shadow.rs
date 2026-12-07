@@ -24,6 +24,38 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+#[path = "shadow_loose_made.rs"]
+mod loose_made;
+pub(crate) use loose_made::line as loose_made_line;
+
+/// Stripes of [`Shadow::merging`], indexed by 64 KiB title page (`page % 64`)
+/// and always locked in ascending stripe order so landings and under-flight
+/// merges in different parts of a large buffer do not block one another.
+const MERGE_STRIPES: usize = 64;
+
+/// Number of lock-free whole-range clean slots cached per [`Shadow`]
+/// (slot 0 holds the longest range; slots 1..RANGED_SLOTS form a round-robin
+/// cache of recently refreshed ranges so multi-region buffers don't thrash).
+const RANGED_SLOTS: usize = 8;
+
+/// Maximum gap (bytes) bridged when coalescing adjacent dirty card ranges that
+/// do not cross any in-flight GPU-written interval.
+const CARD_UPLOAD_COALESCE_GAP: usize = 4096;
+
+#[allow(dead_code)]
+enum MergeReadGuard<'a> {
+    None,
+    One(std::sync::RwLockReadGuard<'a, ()>),
+    Many(Vec<std::sync::RwLockReadGuard<'a, ()>>),
+}
+
+#[allow(dead_code)]
+enum MergeWriteGuard<'a> {
+    None,
+    One(std::sync::RwLockWriteGuard<'a, ()>),
+    Many(Vec<std::sync::RwLockWriteGuard<'a, ()>>),
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
@@ -46,12 +78,14 @@ pub(crate) struct Shadow {
     /// after which it was last copied (0: never). Written under `copy_lock`,
     /// read lock-free by [`Shadow::nothing_new_with`].
     copied: Box<[AtomicU64]>,
-    /// Two ranges of title memory taken whole, the last one and the longest,
-    /// and the asking after which each was ([`Shadow::copy_stale`]). A page
-    /// a range holds in part cannot say so in `copied`. Written under
-    /// `copy_lock`, read lock-free via SeqLock (`ranged_seq`).
+    /// Up to [`RANGED_SLOTS`] ranges of title memory taken whole (slot 0: the
+    /// longest; slots 1..: recent round-robin ring), and the asking after which
+    /// each was ([`Shadow::copy_stale`]). A page a range holds in part cannot
+    /// say so in `copied`. Written under `copy_lock`, read lock-free via
+    /// SeqLock (`ranged_seq`).
     ranged_seq: AtomicU64,
-    ranged: [(AtomicUsize, AtomicUsize, AtomicU64); 2],
+    ranged_next: AtomicUsize,
+    ranged: [(AtomicUsize, AtomicUsize, AtomicU64); RANGED_SLOTS],
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -71,8 +105,9 @@ pub(crate) struct Shadow {
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
-    /// takes `before`'s lock too. Taken ahead of that one.
-    merging: RwLock<()>,
+    /// takes `before`'s lock too. Striped by 64 KiB title page (`page % 64`)
+    /// and always locked in ascending stripe order ahead of `before`.
+    merging: [RwLock<()>; MERGE_STRIPES],
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -1337,6 +1372,59 @@ impl SentRuns {
 /// that send knows the card did not hold these bytes yet
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
+/// Coalesces sorted non-overlapping ranges whose gap is `<= max_gap`.
+fn coalesce_card_ranges(ranges: &mut Vec<(usize, usize)>, max_gap: usize) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1.saturating_add(max_gap) {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+/// Coalesces adjacent dirty ranges with gaps `<= max_gap` while never bridging
+/// across any interval in `avoid` (sorted, non-overlapping in-flight GPU writes).
+pub(crate) fn coalesce_card_ranges_avoiding(
+    ranges: &mut Vec<(usize, usize)>,
+    max_gap: usize,
+    avoid: &[(usize, usize)],
+) {
+    if ranges.len() <= 1 || max_gap == 0 {
+        return;
+    }
+    if avoid.is_empty() {
+        coalesce_card_ranges(ranges, max_gap);
+        return;
+    }
+    let mut write = 0;
+    let mut avoid_idx = 0;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        let prev_end = ranges[write].1;
+        if from <= prev_end.saturating_add(max_gap) {
+            while avoid_idx < avoid.len() && avoid[avoid_idx].1 <= prev_end {
+                avoid_idx += 1;
+            }
+            let blocked = avoid_idx < avoid.len() && avoid[avoid_idx].0 < from;
+            if !blocked {
+                ranges[write].1 = prev_end.max(to);
+                continue;
+            }
+        }
+        write += 1;
+        ranges[write] = (from, to);
+    }
+    ranges.truncate(write + 1);
+}
+
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
     let mut out: Vec<(Arc<Shadow>, DirtyRanges)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1347,13 +1435,47 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, DirtyRanges)> {
         let Some(shadow) = weak.upgrade() else {
             continue;
         };
+        // CRITICAL HYDRA GUARD: sparse `CardCpu::Private` mirrors only commit
+        // pages that were actually written. Never bridge gaps on a sparse mirror
+        // or `send::take` / `snapshot_private_ranges` would access-violate on
+        // uncommitted gap pages!
+        let (can_coalesce, avoid) = if shadow.is_sparse_mirror() {
+            (false, Vec::new())
+        } else if !shadow.card_has_before() {
+            (true, Vec::new())
+        } else if shadow.has_pending.load(Ordering::Acquire) {
+            (false, Vec::new())
+        } else {
+            let flights = shadow.flights.lock().unwrap_or_else(|e| e.into_inner());
+            if flights.0.is_empty() {
+                (true, Vec::new())
+            } else {
+                let base = shadow.span().0 as usize;
+                let mut intervals: Vec<(usize, usize)> = flights
+                    .0
+                    .keys()
+                    .filter_map(|&(a, b)| {
+                        let lo = a.saturating_sub(base);
+                        let hi = b.saturating_sub(base);
+                        (lo < hi).then_some((lo, hi))
+                    })
+                    .collect();
+                intervals.sort_unstable_by_key(|&(a, _)| a);
+                coalesce_card_ranges(&mut intervals, 0);
+                (true, intervals)
+            }
+        };
         let ranges = shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = Arc::new(joined(std::mem::take(&mut *dirty)));
+                let mut joined_ranges = joined(std::mem::take(&mut *dirty));
+                if can_coalesce && joined_ranges.len() > 1 {
+                    coalesce_card_ranges_avoiding(&mut joined_ranges, CARD_UPLOAD_COALESCE_GAP, &avoid);
+                }
+                let ranges = Arc::new(joined_ranges);
                 if relay() {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
@@ -4985,7 +5107,7 @@ mod landing_tests {
         // Page 2: the title's too.
         write(2);
         let (from, to) = page(0, 6);
-        copy.take_landed(from, to, true);
+        copy.take_landed(from, to, false);
         let mut dirty = copy.take_dirty();
         dirty.sort_unstable();
         let part = |a: usize, b: usize| (a * KERNEL_PAGE, b * KERNEL_PAGE);
@@ -4993,13 +5115,13 @@ mod landing_tests {
         assert_eq!(side[2 * KERNEL_PAGE + 9], 8);
         // Looked at: from here on as any other.
         let (from, to) = page(1, 2);
-        copy.take_landed(from, to, true);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), [part(1, 2)]);
         // In part: looked at again when the rest is.
         copy.note_landing(3 * KERNEL_PAGE, 3 * KERNEL_PAGE + 1);
         let (from, to) = page(3, 4);
-        copy.take_landed(from, from + 100, true);
-        copy.take_landed(from, to, true);
+        copy.take_landed(from, from + 100, false);
+        copy.take_landed(from, to, false);
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
@@ -5290,6 +5412,7 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let _hold = loose_made::Hold::new(loose_made::Site::Sweep);
         if map.is_empty() {
             return;
         }
@@ -5711,13 +5834,14 @@ impl Shadow {
             copy_lock: Mutex::new(()),
             copied: (0..pages as usize).map(|_| AtomicU64::new(0)).collect(),
             ranged_seq: AtomicU64::new(0),
-            ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; 2],
+            ranged_next: AtomicUsize::new(1),
+            ranged: [const { (AtomicUsize::new(0), AtomicUsize::new(0), AtomicU64::new(0)) }; RANGED_SLOTS],
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
             flights: Mutex::default(),
             before: Mutex::default(),
-            merging: RwLock::default(),
+            merging: [const { RwLock::new(()) }; MERGE_STRIPES],
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             frames: Default::default(),
@@ -6453,12 +6577,20 @@ impl Shadow {
             // reference under the same lock, and a page read before
             // such a merge and compared after it would take the card's
             // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            let mut mask = 0u64;
+            for &p in &stale {
+                mask |= 1u64 << (p % MERGE_STRIPES);
+            }
+            let merging = self.merge_write(mask);
+            let mut before = if self.card.is_none() {
+                Some(self.before.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                before.as_mut().and_then(|b| b.as_mut()).map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
                 note_stale(3);
@@ -6859,6 +6991,9 @@ impl Shadow {
     fn ranged_lockfree(&self, from: usize, to: usize) -> u64 {
         loop {
             let s1 = self.ranged_seq.load(Ordering::Acquire);
+            if s1 == 0 {
+                return 0;
+            }
             if s1 & 1 != 0 {
                 std::hint::spin_loop();
                 continue;
@@ -7117,19 +7252,36 @@ impl Shadow {
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
-            let prev1_len = self.ranged[1].1.load(Ordering::Relaxed).saturating_sub(self.ranged[1].0.load(Ordering::Relaxed));
-            let update_longest = to - from >= prev1_len;
+            // Slot 0 holds the longest range; slots 1..RANGED_SLOTS form a
+            // round-robin cache of recently refreshed ranges (updating an
+            // existing matching range in place).
+            let prev0_len = self.ranged[0]
+                .1
+                .load(Ordering::Relaxed)
+                .saturating_sub(self.ranged[0].0.load(Ordering::Relaxed));
+            let update_longest = to - from >= prev0_len;
+            let target = if let Some(pos) = self.ranged[1..]
+                .iter()
+                .position(|s| s.0.load(Ordering::Relaxed) == from && s.1.load(Ordering::Relaxed) == to)
+            {
+                pos + 1
+            } else {
+                let idx = self.ranged_next.load(Ordering::Relaxed);
+                let next = if idx + 1 >= RANGED_SLOTS { 1 } else { idx + 1 };
+                self.ranged_next.store(next, Ordering::Relaxed);
+                idx
+            };
             let seq = self.ranged_seq.load(Ordering::Relaxed);
             self.ranged_seq.store(seq + 1, Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Release);
-            self.ranged[0].0.store(from, Ordering::Relaxed);
-            self.ranged[0].1.store(to, Ordering::Relaxed);
-            self.ranged[0].2.store(now, Ordering::Relaxed);
             if update_longest {
-                self.ranged[1].0.store(from, Ordering::Relaxed);
-                self.ranged[1].1.store(to, Ordering::Relaxed);
-                self.ranged[1].2.store(now, Ordering::Relaxed);
+                self.ranged[0].0.store(from, Ordering::Relaxed);
+                self.ranged[0].1.store(to, Ordering::Relaxed);
+                self.ranged[0].2.store(now, Ordering::Relaxed);
             }
+            self.ranged[target].0.store(from, Ordering::Relaxed);
+            self.ranged[target].1.store(to, Ordering::Relaxed);
+            self.ranged[target].2.store(now, Ordering::Relaxed);
             self.ranged_seq.store(seq + 2, Ordering::Release);
         }
         bytes
@@ -7139,21 +7291,25 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
-        const PART: usize = 256 << 10;
-        let bytes = runs.iter().map(|r| r.1 - r.0).sum();
+        const LONG: usize = 128 << 10;
+        let bytes: usize = runs.iter().map(|r| r.1 - r.0).sum();
         if bytes < LONG || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
             return bytes;
         }
-        let mut parts = Vec::with_capacity(bytes / PART + runs.len());
+        // Scale chunk size to ~2 chunks per worker (clamped to [64 KiB, 1 MiB],
+        // page-aligned) to keep every worker fed without per-chunk lock/epoch overhead.
+        let target_chunks = ((wide_threads() + 1) * 2).max(1);
+        let part = bytes.div_ceil(target_chunks).div_ceil(PAGE).max(1) * PAGE;
+        let part = part.min(1 << 20);
+        let mut parts = Vec::with_capacity(bytes / part + runs.len());
         for (from, to, known) in runs {
             let mut at = from;
             while at < to {
                 // Whole pages to a part.
-                let next = ((at / PAGE) * PAGE + PART).min(to);
+                let next = ((at / PAGE) * PAGE + part).min(to);
                 parts.push((at, next, known));
                 at = next;
             }
@@ -7560,13 +7716,64 @@ impl Shadow {
     /// snapshot) takes them and nothing is sent. What the card makes of them
     /// is then what differs from them when the submission has run. The range
     /// is declared written by it, and its sends are taken.
+    /// Stripe bitmask of [`Shadow::merging`] covering `[from_addr, to_addr)`.
+    fn merge_mask(from_addr: usize, to_addr: usize) -> u64 {
+        if from_addr >= to_addr {
+            return 0;
+        }
+        let first = from_addr / PAGE;
+        let last = (to_addr - 1) / PAGE;
+        if last - first >= MERGE_STRIPES - 1 {
+            return u64::MAX;
+        }
+        let mut mask = 0u64;
+        for p in first..=last {
+            mask |= 1u64 << (p % MERGE_STRIPES);
+        }
+        mask
+    }
+
+    fn merge_read(&self, mut mask: u64) -> MergeReadGuard<'_> {
+        if mask == 0 {
+            return MergeReadGuard::None;
+        }
+        if mask.is_power_of_two() {
+            let s = mask.trailing_zeros() as usize;
+            return MergeReadGuard::One(self.merging[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergeReadGuard::Many(guards)
+    }
+
+    fn merge_write(&self, mut mask: u64) -> MergeWriteGuard<'_> {
+        if mask == 0 {
+            return MergeWriteGuard::None;
+        }
+        if mask.is_power_of_two() {
+            let s = mask.trailing_zeros() as usize;
+            return MergeWriteGuard::One(self.merging[s].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergeWriteGuard::Many(guards)
+    }
+
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
         if from >= to || self.place.is_some() {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_write(Self::merge_mask(self.start as usize + from, self.start as usize + to));
         if self.card.is_some() {
             self.pin_cpu_mirror();
             // SAFETY: inside the mapping of the CPU's side, in a range no
@@ -7937,8 +8144,14 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        let mut mask = 0u64;
+        for &(lo, hi, _) in pieces {
+            if lo < hi && hi <= self.len as usize {
+                mask |= Self::merge_mask(self.start as usize + lo, self.start as usize + hi);
+            }
+        }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_read(mask);
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
         let skip: Vec<(usize, usize)> = {
@@ -7987,7 +8200,7 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.merge_read(Self::merge_mask(self.start as usize + at, self.start as usize + at + n));
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
@@ -8373,6 +8586,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let _hold = loose_made::Hold::new(loose_made::Site::InPlace);
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW + reach()), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -9066,54 +9280,136 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // The window is there already (nearly always): readers share the lock across
     // all lookup shapes before ever falling back to `LOOSE.write()`.
-    {
-        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        let found_key = if unsized_ask && tails() {
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            longest_tail(there, address, end, reach())
-        } else if any && (fine() || take_longer()) && !unsized_ask {
-            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-            holder(there, address, end).or(Some(named))
-        } else {
-            Some(named)
-        };
-        if let Some(key) = found_key
-            && let Some(shadow) = map.get(&key)
+    loop {
         {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let found_key = if unsized_ask && tails() {
+                let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+                longest_tail(there, address, end, reach())
+            } else if any && (fine() || take_longer()) && !unsized_ask {
+                let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+                holder(there, address, end).or(Some(named))
+            } else {
+                Some(named)
+            };
+            if let Some(key) = found_key
+                && let Some(shadow) = map.get(&key)
+            {
+                note(shadow);
+                return Some(shadow.clone());
+            }
+        }
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        let hold = loose_made::Hold::new(loose_made::Site::Made);
+        let (start, len) = if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
+        } else if any && (fine() || take_longer()) && !unsized_ask {
+            // The windows that begin in the ask's cell at or below the ask (one
+            // that begins in a cell below and reaches this far is passed over:
+            // the ask then makes its own).
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            let held = holder(there, address, end);
+            if !fine()
+                && let Some(held) = held
+                && held != named
+                && !map.contains_key(&named)
+            {
+                TAKEN[0].fetch_add(1, Ordering::Relaxed);
+                TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+            }
+            held.unwrap_or(named)
+        } else {
+            named
+        };
+        if let Some(shadow) = map.get(&(start, len)) {
             note(shadow);
             return Some(shadow.clone());
         }
-    }
-    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end, reach()).unwrap_or_else(|| tail_of(address, end, reach()))
-    } else if any && (fine() || take_longer()) && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        let held = holder(there, address, end);
-        if !fine()
-            && let Some(held) = held
-            && held != named
-            && !map.contains_key(&named)
-        {
-            TAKEN[0].fetch_add(1, Ordering::Relaxed);
-            TAKEN[1].fetch_add(named.1, Ordering::Relaxed);
+        // Beside the lock (`VICTORY_LOOSE_MADE_ASIDE=1`): keep BOTH
+        // `port::place_for` and `inplace::place_for` strictly under
+        // `LOOSE.write()` (Hydra safety guard against `in_place_let_go`), and
+        // run GPU/VRAM/CPU-mirror & shared allocations aside from `LOOSE.write()`.
+        if loose_made::on() {
+            if let Some(placed) = crate::port::place_for(start, len, true) {
+                let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+                note(&shadow);
+                map.insert((start, len), shadow.clone());
+                return Some(shadow);
+            }
+            let claim = match loose_made::claim((start, len), address, end) {
+                Ok(claim) => claim,
+                Err(other) => {
+                    drop(hold);
+                    drop(map);
+                    loose_made::wait_for(other);
+                    continue;
+                }
+            };
+            drop(hold);
+            drop(map);
+            let began = std::time::Instant::now();
+            let made = match loose_made::make_aside(start, len) {
+                loose_made::MadeAside::Ready(shadow) => {
+                    loose_made::made(began.elapsed().as_nanos() as u64, true, true);
+                    shadow
+                }
+                loose_made::MadeAside::Failed => {
+                    loose_made::made(began.elapsed().as_nanos() as u64, true, false);
+                    return None;
+                }
+                loose_made::MadeAside::NeedInplaceOrShared => {
+                    // Re-acquire `LOOSE.write()` for `inplace::place_for` so
+                    // `in_place_let_go` can never race with a placed window.
+                    let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+                    let hold = loose_made::Hold::new(loose_made::Site::Made);
+                    if let Some(shadow) = map.get(&(start, len)) {
+                        note(shadow);
+                        let first = shadow.clone();
+                        drop(claim);
+                        drop(hold);
+                        return Some(first);
+                    }
+                    if let Some(placed) = crate::inplace::place_for(start, len, true) {
+                        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+                        loose_made::made(began.elapsed().as_nanos() as u64, false, true);
+                        note(&shadow);
+                        map.insert((start, len), shadow.clone());
+                        drop(claim);
+                        drop(hold);
+                        return Some(shadow);
+                    }
+                    drop(hold);
+                    drop(map);
+                    let shared = loose_made::make_shared_aside(start, len);
+                    loose_made::made(began.elapsed().as_nanos() as u64, true, shared.is_some());
+                    shared?
+                }
+            };
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            let hold = loose_made::Hold::new(loose_made::Site::Made);
+            if let Some(shadow) = map.get(&(start, len)) {
+                note(shadow);
+                let first = shadow.clone();
+                drop((claim, hold, map));
+                loose_made::unwanted(made);
+                return Some(first);
+            }
+            note(&made);
+            map.insert((start, len), made.clone());
+            // (Let go under the lock: a waiter finds the window put in.)
+            drop(claim);
+            drop(hold);
+            return Some(made);
         }
-        held.unwrap_or(named)
-    } else {
-        named
-    };
-    if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
-        return Some(shadow.clone());
+        let began = std::time::Instant::now();
+        let made = made_window(start, len);
+        loose_made::made(began.elapsed().as_nanos() as u64, false, made.is_some());
+        let shadow = made?;
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
     }
-    let shadow = made_window(start, len)?;
-    note(&shadow);
-    map.insert((start, len), shadow.clone());
-    Some(shadow)
 }
 
 /// A new copy of the window `[start, start + len)` of title memory outside
@@ -10766,6 +11062,39 @@ mod arena_card_tests {
         assert_eq!(arenas.load(Ordering::Relaxed), 3 << 30);
         assert!(take_under(&arenas, 1 << 30, 4 << 30), "exactly the most fits");
         assert!(!take_under(&windows, 1, 1 << 30));
+    }
+}
+
+#[cfg(test)]
+mod card_coalesce_and_ranged_tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_card_ranges_avoiding_respects_in_flight_gpu_writes_and_zero_gap() {
+        let mut ranges = vec![(0, 1024), (2048, 3072), (4096, 5120), (20000, 21024)];
+        // In-flight GPU write sits in [3072, 4096): blocks bridging (2048..3072) and (4096..5120),
+        // while (0..1024) and (2048..3072) still coalesce (gap 1024 <= 4096).
+        let avoid = [(3200, 3800)];
+        coalesce_card_ranges_avoiding(&mut ranges, CARD_UPLOAD_COALESCE_GAP, &avoid);
+        assert_eq!(ranges, vec![(0, 3072), (4096, 5120), (20000, 21024)]);
+
+        // Without avoid intervals, all gaps <= 4096 merge.
+        let mut ranges2 = vec![(0, 1024), (2048, 3072), (4096, 5120), (20000, 21024)];
+        coalesce_card_ranges_avoiding(&mut ranges2, CARD_UPLOAD_COALESCE_GAP, &[]);
+        assert_eq!(ranges2, vec![(0, 5120), (20000, 21024)]);
+
+        // Critical Hydra guard: max_gap == 0 never bridges any gap (sparse mirrors).
+        let mut ranges3 = vec![(0, 1024), (2048, 3072)];
+        coalesce_card_ranges_avoiding(&mut ranges3, 0, &[]);
+        assert_eq!(ranges3, vec![(0, 1024), (2048, 3072)]);
+    }
+
+    #[test]
+    fn merge_mask_stripes_pages_in_ascending_order() {
+        assert_eq!(Shadow::merge_mask(0, 0), 0);
+        assert_eq!(Shadow::merge_mask(0, PAGE), 1u64);
+        assert_eq!(Shadow::merge_mask(PAGE, 3 * PAGE), 0b110u64);
+        assert_eq!(Shadow::merge_mask(0, MERGE_STRIPES * PAGE), u64::MAX);
     }
 }
 

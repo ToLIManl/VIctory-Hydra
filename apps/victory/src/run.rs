@@ -1003,6 +1003,14 @@ pub fn run(
         unsafe { victory_loader::engine::apply_asked(image.base(), size) };
         // [EXP] Wave 5: merge split RAGE 9 cache-flush command-list submissions into one call.
         unsafe { victory_loader::submit_merge::apply_asked(image.base(), size) };
+        // The title's two root view setters tell each root shader resource
+        // view's size (VICTORY_ROOT_EXACT=1, or VICTORY_ROOT_EXACT_CHECK=1 to
+        // compare only; off without them). From Voidopcode/Vilocity
+        // 6d23dc0fff, eb0ccf088e.
+        // SAFETY: as above; the hook is a function of ours.
+        if unsafe { victory_loader::root_setters::apply_asked(image.base(), size, victory_hle::rootsize::learned) } {
+            victory_hle::rootsize::hooked();
+        }
     }
     if !execute {
         println!("not executing (pass --execute to start the title)");

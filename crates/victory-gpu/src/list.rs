@@ -2642,12 +2642,33 @@ mod state {
     ) {
         with_binding(this, |s| s.set_constants(false, slot, items(values, count), offset));
     }
-    /// Root constant buffer, shader resource and unordered access views.
+    /// Root constant buffer and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_binding(this, |s| s.set_view(true, slot, address));
+        with_binding(this, |s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_binding(this, |s| s.set_view(false, slot, address));
+        with_binding(this, |s| s.set_view(false, slot, address, 0));
+    }
+    /// Root shader resource views, with the size the title's setter stored
+    /// for the view on this thread just before (`crate::rootsize`; 0: none,
+    /// and always without `VICTORY_ROOT_EXACT` or its check). From
+    /// Voidopcode/Vilocity 6d23dc0fff (Voidopcode, `VILOCITY_ROOT_EXACT`).
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(true, address);
+        with_binding(this, |s| s.set_view(true, slot, address, size));
+    }
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let size = crate::rootsize::bound(false, address);
+        with_binding(this, |s| s.set_view(false, slot, address, size));
+    }
+    /// A root shader resource view with the size taken when its bind was
+    /// recorded (`VICTORY_THIN`: the replay runs on another thread, which the
+    /// setter never told). From Voidopcode/Vilocity eb0ccf088e.
+    pub(super) extern "system" fn compute_srv_sized(this: This, slot: u32, address: u64, size: u64) {
+        with_binding(this, |s| s.set_view(true, slot, address, size));
+    }
+    pub(super) extern "system" fn graphics_srv_sized(this: This, slot: u32, address: u64, size: u64) {
+        with_binding(this, |s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
@@ -2765,10 +2786,14 @@ mod state {
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
     pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_srv;
+    pub(super) use super::ignored_state as compute_srv_sized;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_srv;
+    pub(super) use super::ignored_state as graphics_srv_sized;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -3859,8 +3884,8 @@ const METHODS: [(usize, *const ()); 54] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),        // 0x158 SRV
+    (44, state::graphics_srv as *const ()),       // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178

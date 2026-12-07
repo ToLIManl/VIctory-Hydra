@@ -56,6 +56,8 @@ pub use victory_gpu::dxr;
 #[cfg(windows)]
 pub use victory_gpu::streamline;
 pub use victory_gpu::save_share;
+/// Root views at the title's size (VICTORY_ROOT_EXACT), for the run.
+pub use victory_gpu::rootsize;
 /// Lines the start adds to the notice at the top of the picture.
 #[cfg(windows)]
 pub use victory_gpu::start_notice;

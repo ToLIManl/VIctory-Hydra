@@ -42,6 +42,8 @@ pub mod prepare;
 #[cfg(any(windows, test))]
 pub(crate) mod publish;
 pub mod resolve;
+#[cfg(windows)]
+pub mod root_setters;
 pub mod scenes;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

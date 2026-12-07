@@ -2708,9 +2708,9 @@ mod tests {
         let mut kept_after_first_cs = 0;
         for (idx, (pso, consts, i)) in cs_calls.iter().enumerate() {
             state.set_constants(true, 0, consts, 0);
-            state.set_view(true, 1, cbvs[*i].1);
-            state.set_view(true, 2, srvs[*i].1);
-            state.set_view(true, 3, uavs[*i].1);
+            state.set_view(true, 1, cbvs[*i].1, 0);
+            state.set_view(true, 2, srvs[*i].1, 0);
+            state.set_view(true, 3, uavs[*i].1, 0);
             assert!(state.bind(&list, pso, true), "compute bind {idx} failed");
             assert_eq!(state.host_roots()[1], cs1.root.as_raw() as usize);
             assert_eq!(
@@ -2748,8 +2748,8 @@ mod tests {
         ];
         for (idx, (pso, consts, i)) in gfx_calls.iter().enumerate() {
             state.set_constants(false, 0, consts, 0);
-            state.set_view(false, 1, cbvs[*i].1);
-            state.set_view(false, 2, srvs[*i].1);
+            state.set_view(false, 1, cbvs[*i].1, 0);
+            state.set_view(false, 2, srvs[*i].1, 0);
             assert!(state.bind(&list, pso, false), "graphics bind {idx} failed");
             assert_eq!(state.host_roots()[0], gfx1.root.as_raw() as usize);
             assert_eq!(

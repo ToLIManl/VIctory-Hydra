@@ -3813,6 +3813,11 @@ struct CardRange {
     /// Picked by [`lazy`]: compared and stored (mode 2), and what is found
     /// tells `lazy` which pieces were written lately.
     lazy: bool,
+    /// With [`lean_on`]: pieces left by earlier compares that this
+    /// submission's sends hash again, compared ahead of the sends in a list
+    /// of their own (`lean::Lean::ahead`), not by the compare after its
+    /// lists.
+    ahead: bool,
 }
 
 impl CardPlan {
@@ -4231,6 +4236,66 @@ fn sweep_ahead() -> bool {
 pub(crate) fn relay() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| late_stage() > 0 && crate::shadow::relay())
+}
+
+/// Whether declared ranges are read whole only once in so many submissions
+/// ([`lean::every`], `VICTORY_CARD_COMPARE_EVERY=<D>`; off by default). Only
+/// with the relay, whose compares store the hashes they make.
+fn lean_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = lean::every().is_some() && relay();
+        if lean::every().is_some() {
+            tracing::info!(
+                on,
+                every = lean::every(),
+                hot = lean::hot_span(),
+                ahead = lean::ahead_on(),
+                "compares read a declared range whole once in so many submissions and its pieces found changed lately between \
+                 (VICTORY_CARD_COMPARE_EVERY; needs the relay); the pieces they left that sends hash again are compared ahead \
+                 of the sends (VICTORY_CARD_COMPARE_EVERY_AHEAD=0: not)"
+            );
+        }
+        on
+    })
+}
+
+/// The book of [`lean_on`]. Lock order: taken after [`QUEUE_ORDER`] where held
+/// (`Host::card_record`), never held while taking [`CARD_WORK`], and taken
+/// alone by the thread that reads what compares found (`Host::relay_card_back`).
+static LEAN: Mutex<Option<lean::Lean>> = Mutex::new(None);
+
+/// [`lean::LEAN_STATS`], as they stand: for telemetry, which takes no lock.
+#[allow(dead_code)]
+pub(crate) fn lean_stats_snapshot() -> [u64; 7] {
+    lean::snapshot()
+}
+
+/// The runs of pieces of `span` (of `shadow`) whose `chosen` says they are
+/// read, each as the compare takes it: its first piece, its pieces, and the
+/// offsets of the span the pieces hold. (Pieces `chosen` has no word on are
+/// read.)
+fn chosen_parts(shadow: &crate::shadow::Shadow, span: &crate::shadow::CardSpan, chosen: &[bool]) -> Vec<crate::shadow::CardSpan> {
+    let mut parts = Vec::new();
+    let mut i = 0u32;
+    while i < span.pieces {
+        if !chosen.get(i as usize).copied().unwrap_or(true) {
+            i += 1;
+            continue;
+        }
+        let from = i;
+        while i < span.pieces && chosen.get(i as usize).copied().unwrap_or(true) {
+            i += 1;
+        }
+        parts.push(crate::shadow::CardSpan {
+            from: shadow.card_piece(span, from).0 as u32,
+            to: shadow.card_piece(span, i - 1).1 as u32,
+            first: span.first + from,
+            pieces: i - from,
+            skew: span.skew,
+        });
+    }
+    parts
 }
 
 /// The relay's second stage (`VICTORY_RELAY=2`): a submission that reads
@@ -5855,8 +5920,100 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
 /// at the next call that settles, and a title thread that polls such a
 /// value while the submitting thread waits for that thread would never
 /// see it.
+/// Whether this process is running under Wine/Proton (`ntdll!wine_get_version`).
+fn on_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::GetProcAddress;
+        use windows::core::s;
+        // SAFETY: `ntdll.dll` is always loaded in every Windows/Wine process.
+        unsafe {
+            GetModuleHandleW(w!("ntdll.dll"))
+                .ok()
+                .and_then(|m| GetProcAddress(m, s!("wine_get_version")))
+                .is_some()
+        }
+    })
+}
+
+type AvSetMmThreadCharacteristicsWFn =
+    unsafe extern "system" fn(*const u16, *mut u32) -> *mut std::ffi::c_void;
+type AvRevertMmThreadCharacteristicsFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void) -> i32;
+
+struct AvrtFns {
+    set: AvSetMmThreadCharacteristicsWFn,
+    revert: AvRevertMmThreadCharacteristicsFn,
+}
+
+/// Dynamically resolves `avrt.dll` MMCSS entry points (`LoadLibraryW` +
+/// `GetProcAddress`) so `avrt.dll` never becomes a static PE import.
+fn avrt_fns() -> Option<&'static AvrtFns> {
+    static FNS: OnceLock<Option<AvrtFns>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        use windows::core::s;
+        // SAFETY: `avrt.dll` stays loaded for process lifetime; both symbol
+        // signatures match Win32 MMCSS (`AvSetMmThreadCharacteristicsW` /
+        // `AvRevertMmThreadCharacteristics`).
+        unsafe {
+            let module = LoadLibraryW(w!("avrt.dll")).ok()?;
+            let set_sym = GetProcAddress(module, s!("AvSetMmThreadCharacteristicsW"))?;
+            let revert_sym = GetProcAddress(module, s!("AvRevertMmThreadCharacteristics"))?;
+            Some(AvrtFns {
+                set: std::mem::transmute::<_, AvSetMmThreadCharacteristicsWFn>(set_sym),
+                revert: std::mem::transmute::<_, AvRevertMmThreadCharacteristicsFn>(revert_sym),
+            })
+        }
+    })
+    .as_ref()
+}
+
+/// RAII guard reverting dynamic `"Games"` MMCSS thread registration on drop.
+#[must_use]
+struct MmcssGuard {
+    task_handle: Option<*mut std::ffi::c_void>,
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let (Some(handle), Some(fns)) = (self.task_handle.take(), avrt_fns()) {
+            // SAFETY: `handle` came from `AvSetMmThreadCharacteristicsW` on this thread.
+            unsafe {
+                let _ = (fns.revert)(handle);
+            }
+        }
+    }
+}
+
+/// Elevates the current worker thread via dynamic `avrt.dll` MMCSS `"Games"`
+/// when natively available, falling back to `THREAD_PRIORITY_ABOVE_NORMAL`.
+fn boost_mmcss_games() -> MmcssGuard {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    if !on_wine()
+        && let Some(fns) = avrt_fns()
+    {
+        let mut task_index = 0u32;
+        // SAFETY: `w!("Games")` is null-terminated UTF-16 and `task_index` is valid.
+        let handle = unsafe { (fns.set)(w!("Games").as_ptr(), &mut task_index) };
+        if !handle.is_null() {
+            return MmcssGuard {
+                task_handle: Some(handle),
+            };
+        }
+    }
+    // SAFETY: valid pseudo-handle to the current thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    MmcssGuard { task_handle: None }
+}
+
 fn late_helper() {
     crate::cores::keep_on_fast_cores("victory-late-wait");
+    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };
@@ -6212,6 +6369,7 @@ fn relay_timing() -> bool {
 /// lists and looking at what queues hold are left to [`late_helper`].
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
+    let _mmcss = boost_mmcss_games();
     let Some(host) = host() else {
         return;
     };
@@ -6556,6 +6714,7 @@ mod fill_wait;
 pub(crate) mod indirects;
 mod font;
 mod lazy;
+pub(crate) mod lean;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
@@ -7316,6 +7475,149 @@ impl Host {
         // Whether this plan is counted out yet (`take_card_jobs`).
         let mut out_counted = false;
         let mut fallback_uploads = Vec::new();
+        // With `lean_on`: the pieces the sends below hash again that lie in a
+        // declared range a compare left in part since its last whole read
+        // (`lean::Lean::ahead`). Their stored hash may be from before a
+        // shader wrote them, and the sends would take that write into it
+        // where no compare finds it again. Asked first, before this
+        // submission's own plan, and for every submission, flown or not: the
+        // sends hash pieces again either way.
+        let mut ahead: Vec<CardRange> = Vec::new();
+        if lean_on() && lean::ahead_on() && !dirty.is_empty() {
+            let mut ahead_spans: Vec<(Arc<crate::shadow::Shadow>, crate::shadow::CardSpan)> = Vec::new();
+            {
+                let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+                let lean = lean.get_or_insert_with(Default::default);
+                for (shadow, ranges) in &dirty {
+                    if !shadow.card_has_before() {
+                        continue;
+                    }
+                    let runs: Option<Vec<(u32, u32)>> = (!whole.iter().any(|s| Arc::ptr_eq(s, shadow))).then(|| {
+                        ranges
+                            .iter()
+                            .map(|&(a, b)| {
+                                let run = shadow.card_run(a, b);
+                                (run.first, run.first + run.pieces)
+                            })
+                            .collect()
+                    });
+                    // Pieces that follow each other in one span.
+                    let mut spans: Vec<crate::shadow::CardSpan> = Vec::new();
+                    for (piece, from, to) in lean.ahead(shadow.id(), runs.as_deref()) {
+                        let range = shadow.card_run(from as usize, to as usize);
+                        if piece < range.first || piece - range.first >= range.pieces {
+                            continue;
+                        }
+                        let (lo, hi) = shadow.card_piece(&range, piece - range.first);
+                        if lo >= hi {
+                            continue;
+                        }
+                        match spans.last_mut() {
+                            Some(last) if last.first + last.pieces == piece && last.to as usize == lo => {
+                                last.pieces += 1;
+                                last.to = hi as u32;
+                            }
+                            _ => spans.push(shadow.card_run(lo, hi)),
+                        }
+                    }
+                    for span in spans {
+                        ahead_spans.push((shadow.clone(), span));
+                    }
+                }
+            }
+            if !ahead_spans.is_empty() {
+                let cached_pre = {
+                    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+                    let work = work.as_mut()?;
+                    let mut any_compared = false;
+                    for (shadow, span) in ahead_spans {
+                        let room = u64::from(work.taken + span.pieces) * 4 <= shared.differs.2;
+                        let at = work.taken;
+                        if room {
+                            work.taken += span.pieces;
+                            any_compared = true;
+                        } else {
+                            // Fetched whole when this submission lands.
+                            lean::LEAN_STATS[lean::lean_stat::AHEAD_UNCOMPARED]
+                                .fetch_add(u64::from(span.pieces), Ordering::Relaxed);
+                        }
+                        let base = shadow.span().0 as usize;
+                        ahead.push(CardRange {
+                            shadow,
+                            declared: (base + span.from as usize, base + span.to as usize),
+                            span,
+                            at,
+                            compared: room,
+                            picked: false,
+                            lazy: false,
+                            ahead: true,
+                        });
+                    }
+                    if any_compared && !out_counted {
+                        work.out += 1;
+                        out_counted = true;
+                    }
+                    any_compared.then(|| work.check.pop())
+                };
+                // The pieces of `ahead` are compared, storing their hashes, by a list
+                // of ours put on the queue now: behind the submissions before, ahead
+                // of this one's sends (the queue's order is held). Its results are
+                // this plan's, read when it lands, as those of its own compare.
+                if let Some(cached_pre) = cached_pre {
+                    let Some(pre) = cached_pre.or_else(|| self.make_prelude()) else {
+                        fail(format_args!(
+                            "no host list to compare pieces of host copies in the card's memory ahead of their sends"
+                        ));
+                    };
+                    let (allocator, list) = &pre;
+                    // SAFETY: the list's last run finished; live buffers; compare's own root signature.
+                    let recorded = unsafe {
+                        (|| -> windows::core::Result<()> {
+                            allocator.Reset()?;
+                            list.Reset(allocator, None)?;
+                            // What earlier submissions' shaders wrote, first.
+                            crate::barstat::rb(list, &[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                            let differs_gpu = shared.differs.0.GetGPUVirtualAddress();
+                            list.SetComputeRootSignature(&shared.root);
+                            list.SetPipelineState(&shared.pso);
+                            list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                            let mut last_bound = (0u64, 0u64);
+                            for r in ahead.iter().filter(|r| r.compared) {
+                                let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
+                                    continue;
+                                };
+                                let buf_gpu = r.shadow.buffer_gpu();
+                                if last_bound != (buf_gpu, before_gpu) {
+                                    list.SetComputeRootShaderResourceView(1, buf_gpu);
+                                    list.SetComputeRootUnorderedAccessView(2, before_gpu);
+                                    last_bound = (buf_gpu, before_gpu);
+                                }
+                                card_pass(list, &r.span, size as u32, r.at, 2);
+                                CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                            }
+                            list.Close()?;
+                            before_send(&self.queue);
+                            self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                            Ok(())
+                        })()
+                    };
+                    if let Err(e) = recorded {
+                        fail(format_args!(
+                            "the compare of host copies in the card's memory ahead of their sends could not be sent ({e})"
+                        ));
+                    }
+                    used.push((true, pre));
+                }
+            }
+        }
         if !dirty.is_empty() {
             let sync = CARD_WORK
                 .lock()
@@ -7484,7 +7786,7 @@ impl Host {
         }
         drop(order);
         let mut plan = CardPlan {
-            ranges: Vec::new(),
+            ranges: ahead,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -7498,6 +7800,10 @@ impl Host {
         // the merged spans outside `CARD_WORK` so the lock is held only to
         // reserve slots in `differs` and pop a pooled compare list.
         let mut prepared_ranges: Vec<(Arc<crate::shadow::Shadow>, usize, usize, crate::shadow::CardSpan, bool, bool, bool)> = Vec::new();
+        // With `lean_on`: a declared range with hashes is read whole once in
+        // so many submissions, and in its hot pieces by the compares between.
+        let mut book = (flown && lean_on()).then(|| LEAN.lock().unwrap_or_else(|e| e.into_inner()));
+        let every = lean::every().unwrap_or(0);
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -7527,9 +7833,28 @@ impl Host {
                     }
                     continue;
                 }
-                prepared_ranges.push((shadow.clone(), from, to, span, twin, false, false));
+                let chosen = match book.as_mut() {
+                    Some(book) if twin => book.get_or_insert_with(Default::default).plan(
+                        sent_as,
+                        every,
+                        lean::hot_span(),
+                        shadow.id(),
+                        span.first,
+                        span.pieces,
+                        (span.from, span.to),
+                    ),
+                    _ => None,
+                };
+                let parts = match chosen {
+                    Some(chosen) => chosen_parts(shadow, &span, &chosen),
+                    None => vec![span],
+                };
+                for part in parts {
+                    prepared_ranges.push((shadow.clone(), from, to, part, twin, false, false));
+                }
             }
         }
+        drop(book);
         // `lazy`: the pieces forced by a send and the sweep's next ones, of
         // the copies declared or sent up here.
         if lazy::min().is_some() {
@@ -7575,6 +7900,7 @@ impl Host {
                     compared,
                     picked: picked_range,
                     lazy,
+                    ahead: false,
                 });
                 if compared {
                     at += span.pieces;
@@ -7625,7 +7951,7 @@ impl Host {
                         }
                         let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
                         for (idx, r) in plan.ranges.iter().enumerate() {
-                            if !r.compared || r.span.pieces == 0 {
+                            if !r.compared || r.ahead || r.span.pieces == 0 {
                                 continue;
                             }
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
@@ -7709,7 +8035,7 @@ impl Host {
                         list.SetPipelineState(&shared.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                         let mut last_bound = (0u64, 0u64);
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for r in plan.ranges.iter().filter(|r| r.compared && !r.ahead) {
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
@@ -7960,10 +8286,24 @@ impl Host {
                 }
                 fetched.sort_unstable();
                 fetched.dedup();
+                // With `lean_on`: the pieces this plan's compares found
+                // changed, for the book ([`lean::Lean::found`]).
+                let mut found: Vec<(u64, u32)> = Vec::new();
                 for r in plan.ranges.iter().filter(|r| !r.picked) {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
+                    }
+                    if r.compared && lean_on() {
+                        let changed = (0..r.span.pieces)
+                            .filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)))
+                            .map(|p| (r.shadow.id(), r.span.first + p));
+                        let before = found.len();
+                        found.extend(changed);
+                        if r.ahead {
+                            lean::LEAN_STATS[lean::lean_stat::AHEAD_FOUND]
+                                .fetch_add((found.len() - before) as u64, Ordering::Relaxed);
+                        }
                     }
                     for &(_, piece) in flagged_in_range(&fetched, copy, r.span.first, r.span.pieces) {
                         let p = piece - r.span.first;
@@ -7989,6 +8329,13 @@ impl Host {
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                }
+                if !found.is_empty() {
+                    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+                    let lean = lean.get_or_insert_with(Default::default);
+                    for (copy, piece) in found {
+                        lean.found(copy, piece, plan.sent_as);
+                    }
                 }
             }
         }
@@ -13016,7 +13363,7 @@ impl Batch {
         let mut lap = std::time::Instant::now();
         // Very many are sifted on all threads with `VICTORY_FRONT_SIFT`.
         const FEW: usize = 256;
-        let mut ahead_asked = 0u64;
+        let mut ahead_asked;
         if batch {
             let all = spans.len();
             let mut same = crate::shadow::nothing_new_all(spans.iter().map(|(shadow, from, to)| (&**shadow, *from, *to))).into_iter();
@@ -13478,6 +13825,40 @@ fn read_sparse(src: *const u8, dst: *mut u8, len: usize) {
             }
             if n != 0 {
                 plain = n;
+            }
+        }
+        let at_usize = at as usize;
+        // Fast O(log V) VAD lookup (~1 us) avoids `VirtualQuery`'s full PTE walk
+        // (1-2 ms per call in the title's 24 GiB graphics pools) for placeholders,
+        // wholly-uncommitted or wholly-committed private VADs, and mapped views.
+        // Clamped to `plain` so soft views (`crate::watch::soft`) are never crossed.
+        if let Some(region) = crate::watch::query_region_addr(at_usize) {
+            let n = region
+                .allocation_base
+                .saturating_add(region.region_size)
+                .saturating_sub(at_usize)
+                .min(plain);
+            if n > 0 {
+                let is_placeholder = region.region_type & crate::watch::REGION_PLACEHOLDER != 0;
+                let is_private = region.region_type & crate::watch::REGION_PRIVATE != 0;
+                let is_mapped = !is_placeholder && region.region_type & crate::watch::REGION_MAPPED_PAGEFILE != 0;
+                if is_placeholder || (is_private && region.commit_size == 0) {
+                    #[cfg(feature = "diagnostics")]
+                    crate::copystat::add(crate::copystat::C::Unmapped, n as u64);
+                    // SAFETY: writable host destination; `[at, at + plain)` has no soft views.
+                    unsafe { to.write_bytes(0, n) };
+                    offset += n;
+                    continue;
+                }
+                if (is_mapped || (is_private && region.commit_size >= region.region_size))
+                    && region.allocation_protect != PAGE_NOACCESS
+                {
+                    if !read(at, to, n) {
+                        read_pieces(at, to, n);
+                    }
+                    offset += n;
+                    continue;
+                }
             }
         }
         // SAFETY: the query inspects an address and fills a local structure.
@@ -14457,6 +14838,12 @@ impl Meter {
                 );
             }
         }
+        if lean_on() {
+            lean::lean_line(frames);
+        }
+        crate::watch::port_guard_line(frames);
+        crate::rootsize::line(frames);
+        crate::shadow::loose_made_line(frames);
         let tex_refresh_ms = {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
@@ -17996,6 +18383,44 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_trim_to(false, true), 0);
         // Commit critical wins over plenty free: it is the harder state.
         assert_eq!(spare_trim_to(true, true), SPARE_MOST);
+    }
+
+    #[test]
+    fn read_sparse_handles_uncommitted_and_committed_regions() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        const PAGE: usize = 64 << 10;
+        // SAFETY: reserve 3 contiguous 64 KiB pages, commit only the middle one.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let mid = unsafe { VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert_eq!(mid, unsafe { base.add(PAGE) });
+        unsafe { std::ptr::write_bytes(mid, 0x5A, PAGE) };
+
+        let mut dst = vec![0xFFu8; 3 * PAGE];
+        super::read_sparse(base.cast_const(), dst.as_mut_ptr(), dst.len());
+
+        assert!(dst[..PAGE].iter().all(|&b| b == 0), "leading hole must zero-fill");
+        assert!(dst[PAGE..2 * PAGE].iter().all(|&b| b == 0x5A), "committed page must copy");
+        assert!(dst[2 * PAGE..].iter().all(|&b| b == 0), "trailing hole must zero-fill");
+
+        // SAFETY: releases our test reservation.
+        unsafe { VirtualFree(base.cast(), 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn boost_mmcss_games_runs_cleanly_and_drops_guard_on_worker_thread() {
+        let joined = std::thread::spawn(|| {
+            let guard = super::boost_mmcss_games();
+            if !super::on_wine() {
+                // On desktop Windows, avrt.dll exports resolve dynamically without static PE imports.
+                assert!(super::avrt_fns().is_some());
+            }
+            drop(guard);
+        })
+        .join();
+        assert!(joined.is_ok());
     }
 }
 

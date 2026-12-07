@@ -129,6 +129,8 @@ mod compilemem;
 pub mod resource;
 pub mod save_share;
 pub mod root;
+// Root shader resource views at the title's size (`VICTORY_ROOT_EXACT`).
+pub mod rootsize;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]
