@@ -61,3 +61,45 @@ pub const SITES: [Site; 6] = [
     // loop 3: [r10+r8]
     Site { window: 0x4eeca82, store: 11, store_len: 6, len: 24, digest: 0xccfe4b9b6cb8f5b1, tls: &[] },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sites_are_unique_by_window_and_digest() {
+        let mut windows: Vec<usize> = SITES.iter().map(|site| site.window).collect();
+        let count = windows.len();
+        windows.sort_unstable();
+        windows.dedup();
+        assert_eq!(windows.len(), count, "two sites at the same window offset");
+
+        let mut digests: Vec<u64> = SITES.iter().map(|site| site.digest).collect();
+        let count = digests.len();
+        digests.sort_unstable();
+        digests.dedup();
+        assert_eq!(digests.len(), count, "two sites with the same digest");
+    }
+
+    #[test]
+    fn stores_lie_within_their_windows() {
+        for site in &SITES {
+            assert!(site.store_len >= 1, "a store of length zero");
+            assert!(
+                site.store + usize::from(site.store_len) <= usize::from(site.len),
+                "store at +{} len {} exceeds window len {}",
+                site.store,
+                site.store_len,
+                site.len
+            );
+        }
+    }
+
+    #[test]
+    fn windows_are_in_image_order() {
+        assert!(
+            SITES.windows(2).all(|window| window[0].window < window[1].window),
+            "sites are not in image order"
+        );
+    }
+}
