@@ -2999,6 +2999,41 @@ mod host {
         }
     }
 
+    /// Pure pulse schedule for `VICTORY_AUTO_A=<seconds>`: taps A for 250 ms
+    /// every 2.5 s while `elapsed_ms < limit_secs * 1000` and not cancelled by
+    /// real user input.
+    pub(super) fn auto_a_pulse(elapsed_ms: u128, limit_secs: u64, cancelled: bool) -> bool {
+        limit_secs != 0 && !cancelled && elapsed_ms < u128::from(limit_secs) * 1000 && elapsed_ms % 2500 < 250
+    }
+
+    static AUTO_A_CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    fn auto_a_limit() -> u64 {
+        static AUTO_A: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *AUTO_A.get_or_init(|| {
+            std::env::var("VICTORY_AUTO_A")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
+    /// Cancels `VICTORY_AUTO_A` once real user input is observed after the
+    /// initial boot window (15 s), so gameplay is never interrupted.
+    fn note_user_input_for_auto_a(has_input: bool) {
+        if has_input && super::START.elapsed().as_secs() >= 15 {
+            AUTO_A_CANCELLED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    fn auto_a_active() -> bool {
+        auto_a_pulse(
+            super::START.elapsed().as_millis(),
+            auto_a_limit(),
+            AUTO_A_CANCELLED.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     impl Source for Host {
         fn mouse(&mut self) -> Option<MouseState> {
             let delta = crate::modules::lifecycle::captured_mouse_delta()?;
@@ -3130,6 +3165,16 @@ mod host {
                 {
                     *free = Some(stadia);
                 }
+                let real_pad_input = self.pads.iter().flatten().any(|pad| {
+                    pad.buttons != 0
+                        || pad.left_trigger > 0.1
+                        || pad.right_trigger > 0.1
+                        || pad.left_x.abs() > 0.25
+                        || pad.left_y.abs() > 0.25
+                        || pad.right_x.abs() > 0.25
+                        || pad.right_y.abs() > 0.25
+                });
+                note_user_input_for_auto_a(real_pad_input);
                 let mode = victory_gpu::settings_pad_mode();
                 // XInput and Sony HID can trade slot zero without an empty sample in between.
                 if mode != victory_gpu::SettingsPadMode::Off && previous_hid != self.hid_slots[0] {
@@ -3154,13 +3199,20 @@ mod host {
                     Instant::now,
                     victory_gpu::settings_pad_key,
                 );
-                return self.pad_activity.first_pad(
+                let mut pad = self.pad_activity.first_pad(
                     &self.pads,
                     Instant::now,
                     focused,
                     reset_idle_timers,
                     scripted,
                 );
+                if let Some(pad) = &mut pad
+                    && !victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed)
+                    && auto_a_active()
+                {
+                    pad.buttons |= A;
+                }
+                return pad;
             }
             self.pads[slot]
         }
@@ -3174,13 +3226,19 @@ mod host {
             }
             let mut down = scripted();
             let scripted_keys = down.len();
-            let held: Vec<u8> = self
-                .keyboard
-                .held(focused())
-                .into_iter()
-                .filter(|vk| !down.contains(vk))
-                .collect();
-            down.extend(held);
+            let raw_held = self.keyboard.held(focused());
+            note_user_input_for_auto_a(!raw_held.is_empty());
+            for vk in raw_held {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
+            // `VICTORY_AUTO_A=<seconds>`: taps Enter (stand-in pad A) and pad 0 A
+            // for 250 ms every 2.5 s during boot/menus even without focus, and
+            // stops automatically once real user input is seen after 15 s.
+            if auto_a_active() && !down.contains(&0x0D) {
+                down.push(0x0D);
+            }
             down.into_iter()
                 .enumerate()
                 .map(|(i, vk)| KeyState {
@@ -4544,6 +4602,18 @@ mod tests {
             effective_base_triggers(false, &no_pads, &keys, VehicleSeat::Driver, 0.0, 0.0),
             (0.0, 1.0)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn auto_a_pulse_schedule_and_cancel() {
+        assert!(!host::auto_a_pulse(0, 0, false));
+        assert!(host::auto_a_pulse(0, 90, false));
+        assert!(host::auto_a_pulse(249, 90, false));
+        assert!(!host::auto_a_pulse(250, 90, false));
+        assert!(host::auto_a_pulse(2500, 90, false));
+        assert!(!host::auto_a_pulse(90_000, 90, false));
+        assert!(!host::auto_a_pulse(100, 90, true));
     }
 }
 
