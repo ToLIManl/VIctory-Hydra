@@ -426,3 +426,32 @@ run).
 ## Warm once per translator (VICTORY_WARM_SHARED=1, off by default)
 
 Every new worktree re-warmed ~4,250 used pipelines (about 6.5 min) because the warm mark hashed the running victory.exe path. With VICTORY_WARM_SHARED=1, `warm --used` also stores what it makes in host-pipelines.bin, marks each pipeline done only after a save that holds it, and the mark leaves the program path out (translator, driver, samplers, card only). A second worktree on the same cache folder with the same translator then finds every mark and the library and makes nothing. Not measured yet.
+
+# Stage 20 Wave W0 Audit on RTX 3060 12 GB + Ryzen 5 5600X (2026-12-03 / 2026-12-04)
+
+One PC: Ryzen 5 5600X (6C/12T), 32 GB DDR4-3200, GeForce RTX 3060 12 GB (driver 566/621), Windows 11 23H2, title on HDD with 20 GB SSD BCPack cache. Output `2560x1440`, Series X profile, DLSS Balanced (`preset=e`), Frame Generation OFF, single release binary (`60d36c7` + W0 switches). In-world filter: `draws/frame > 3000` after 60 s warmup, 60 s motionless S1 + 64 s deterministic S3 tour. Two base pairs: daytime `w0_base` (`12.95, 12.00` -> `12.47 FPS`, noise `0.95`, `draws_med ~8,268`, `prep 51.5 ms`) and post-midnight heavy scene `w0_base_night` (`13.60, 13.65` -> `13.62 FPS`, noise `0.05`, `draws_med ~11,761`, `prep 43.2 ms`, `stut 93.0/run`).
+
+## Accepted in W0 (all OFF by default in Rust; enabled in launcher script)
+
+- `VICTORY_HEAP_TWIN=1` + `VICTORY_HEAP_TWIN_L0=1` + `VICTORY_CBV_ALIGN=1` + `VICTORY_LAND_BATCH=1` + `VICTORY_RAGE_HOOK=1` + `VICTORY_RAGE_BVH_SKIP=1` + `VICTORY_RAGE_BVH_JOB_SKIP=1`:
+  - Combined 2-run check (`w0_combined_accepted`, `draws_med ~10,918` vs `w0_base_night` `11,761`): `FPS med 13.62 -> 14.35` (`14.60, 14.10`, `Δ = +0.72 FPS > 2x_noise = 0.10`), `p10 11.91 -> 13.03`, `p1 10.54 -> 10.54`, `stut>=100ms 93.0 -> 58.5/run` (`-37%`), `prep 43.2 -> 29.3 ms` (`-13.9 ms`), `copy_back 20.3 -> 15.6 ms` (`-4.7 ms`), `THIN 274.0 -> 248.9 ms`, `GPU idle 6.4 -> 2.5 ms` (`96%` busy — bottleneck shifted from `victory-submit` to GPU execution).
+  - Deterministic `S0` (`victory replay` on `71` submissions / `12,408` draws): identical `blake3` (`3566e22f389b721f`), `MAE = 0.0000/255`, `area(>8/255) = 0.0000%`, replay GPU median `63.49 -> 59.61 ms`. Live S3 `MAE = 35.84/255` vs base-vs-base noise `37.69/255`; 250 ms burst temporal oscillation median `0.000`.
+
+## Measured and not worth it
+
+- `VICTORY_ASK_FAST=all`: `r1` reached `14.90 FPS`, but `r2` softlocked permanently on a black screen (`0` draws for 200 s) right after the loading slideshow. Rejected on stability.
+- `VICTORY_HEAP_HOOKS_SKIP_TWIN=1` (on top of `VICTORY_HEAP_TWIN=1`): `FPS med 14.05 -> 13.85` (`Δ = -0.20`), `p10 12.36 -> 11.07`, and introduced a solid black rectangle on character skin in S3 close-up. Rejected on FPS and visuals.
+- `VICTORY_THIN_UPLOAD_ORDER=1`: `FPS med 13.55` vs `w0_base_night` `13.62` (`Δ = -0.07`), `stut 93 -> 127/run`, and triggered `no free dynamic descriptor slots: a table is not made`. Rejected.
+- `VICTORY_ASK_BY_RES=1`: `FPS med 13.30` vs `w0_base` `12.47` (`Δ = +0.83 <= 1x_noise = 0.95`), `p1` dropped to `0.63 FPS`. Rejected.
+- `VICTORY_SCOPED_WRITES=1`: `FPS med 13.55` (`13.60, 13.50`) vs `w0_base_night` `13.62` (`Δ = -0.07`), `stut 93 -> 126/run`. Rejected.
+- `VICTORY_REFRESH_ADD_SIFT=1`: `FPS med 13.80` (`14.00, 13.60`, `+0.18` over `13.62`), but `stut>=100ms` degraded `93 -> 136/run`. Rejected.
+- `VICTORY_DLSS_PLANES_ORDER=1`: `FPS med 13.90` (`13.70, 14.10`, below `2x_noise = 1.90` vs `w0_base`, `stut 93 -> 103/run` vs `w0_base_night`). Rejected.
+- `VICTORY_FAST_TABLE_MIRROR=1`: `FPS med 14.00` (`14.70, 13.30`, inter-run spread `1.40 > 1.0 FPS`, `stut 93 -> 113.5/run`). Rejected.
+- `VICTORY_ROOT_ARG_SKIP=1`: `FPS med 14.50` (`15.40, 13.60`, inter-run spread `1.80 > 1.0 FPS`; at matching high draws `r2` read `13.60 FPS` = `w0_base_night` `13.62`, with `stut 93 -> 128.5/run`). Rejected.
+- `VICTORY_BVH_STUB=1`: `FPS med 15.15` (`14.20, 16.10`), inter-run spread `1.90 > 1.0 FPS`; superseded by deterministic engine-side `VICTORY_RAGE_BVH_SKIP=1` + `VICTORY_RAGE_BVH_JOB_SKIP=1` (`spread 0.10–0.70 FPS`). Kept off.
+- `VICTORY_RAGE_SR_FALLBACK=1`: `FPS med 15.00` (`15.70, 14.30`), inter-run spread `1.40 > 1.0 FPS`. Kept off.
+- `VICTORY_VRAM_DISCARD_TEXTURES=1`: `15.00 FPS` at low draws (`6,409`), `stut 93 -> 123/run`; note the 576-frame `a texture picked by index changed after its upload` warning (`~200x` in `w0_base`) actually comes from `VICTORY_KEEP_SHOWN=checked` rather than `VRAM_DISCARD_TEXTURES`, and `VICTORY_HEAP_TWIN=1` cut that warning from `201` down to `2–4` per run. Kept `VRAM_DISCARD_TEXTURES=0` to avoid discarding settled texture RAM for zero FPS benefit on 32 GB RAM.
+- `VICTORY_AMBIENT=0.9` + `VICTORY_AMBIENT_RT=0.85,1.6` + `VICTORY_AMBIENT_SPECULAR=0.45,0.15`: regressed `FPS med` from `13.62` to `12.40 FPS` (`prep 43.2 -> 60.8 ms`, `stut 93 -> 320`). Rejected.
+- `VICTORY_DLSS_MODE=performance` (vs `balanced`): `16.00 FPS` (`GPU 47.4 ms`), but reduces internal render resolution (`S3 MAE 56.08/255` vs base noise `37.69/255`). Not enabled as default Balanced target.
+- `VICTORY_EXP_TAKE_BLOCKS=0`: `14.28 FPS` (`15.55, 13.00`, spread `2.55 FPS`; `13.00 FPS` at `12,020` draws vs `13.62` with `=1`) and did not remove pre-existing dark skin/shirt decal spots. Kept `VICTORY_EXP_TAKE_BLOCKS=1`.
+- `VICTORY_FAST_FLOAT=1` (vs `34`): `13.50 FPS` vs `13.62 FPS` (`GPU 59.0 ms`, `S3 MAE 36.93/255` within base noise `37.69/255`); reduced arm blotches slightly while back tank-top spots remained. Deferred to granular per-bit `S0` `--retranslate` sweep in Wave W3.

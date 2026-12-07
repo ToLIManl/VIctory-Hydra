@@ -1,12 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" role="img" aria-label="VIctory-Hydra v2.0 Stage 17 progress tracker (PortWatch VI methodology)">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-label="Victory Hydra 3.0 Stage 21 MASSIVE UPDATE progress tracker — 90.0%, 25+ FPS Native without Frame Gen, Experimental DXR 1.1 RT">
   <defs>
-    <linearGradient id="pwGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#00d2ff"/>
-      <stop offset="52%" stop-color="#ff2e7e"/>
-      <stop offset="100%" stop-color="#ff9f43"/>
+    <linearGradient id="massiveGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff2442"/>
+      <stop offset="50%" stop-color="#ff7b00"/>
+      <stop offset="100%" stop-color="#ffd000"/>
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d90429"/>
+      <stop offset="100%" stop-color="#ff7b00"/>
+    </linearGradient>
+    <linearGradient id="borderGlow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff2442" stop-opacity="0.75"/>
+      <stop offset="50%" stop-color="#ff7b00" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#ffd000" stop-opacity="0.75"/>
     </linearGradient>
     <clipPath id="mainFillClip">
-      <rect x="32" y="168" width="785" height="24" rx="12"/>
+      <rect x="32" y="180" width="806" height="24" rx="12"/>
     </clipPath>
     <style>
       .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Arial, sans-serif; }
@@ -14,135 +23,146 @@
     </style>
   </defs>
 
-  <!-- Outer card -->
-  <rect x="8" y="8" width="944" height="404" rx="16" fill="#0d0f17" stroke="#222638" stroke-width="1.5"/>
+  <!-- Outer card with crimson-gold MASSIVE UPDATE accent border -->
+  <rect x="8" y="8" width="944" height="424" rx="16" fill="#0d0d14" stroke="url(#borderGlow)" stroke-width="2"/>
 
-  <!-- Top header -->
-  <text x="32" y="40" class="sans" font-size="11" font-weight="700" letter-spacing="1.3" fill="#8b92a6">
-    VICTORY-HYDRA v2.0 · PROGRESS TRACKER (PORTWATCH VI · STAGE 17 MAJOR UPDATE)
+  <!-- Top header + MASSIVE UPDATE pill -->
+  <text x="32" y="39" class="sans" font-size="11.5" font-weight="800" letter-spacing="1.3" fill="#ff9f43">
+    VICTORY HYDRA 3.0 · STAGE 21 PROGRESS TRACKER (PORTWATCH VI)
+  </text>
+  <rect x="692" y="21" width="236" height="24" rx="12" fill="url(#badgeGrad)"/>
+  <text x="810" y="37" text-anchor="middle" class="sans" font-size="11" font-weight="800" letter-spacing="0.9" fill="#ffffff">
+    MASSIVE UPDATE · HYDRA 3.0
   </text>
 
   <!-- Giant score -->
-  <text x="32" y="92" class="sans" font-size="48" font-weight="800" fill="url(#pwGrad)">87.6<tspan font-size="24" dx="3" dy="-18" fill="#ff2e7e">%</tspan></text>
-  <text x="32" y="114" class="sans" font-size="12" fill="#9ca3b8">
-    RTX 3060 12GB + R5 5600X · 1080p DLSS Perf + FSR 3 FG 2x · Stage 17 (Waves 1–7)
+  <text x="32" y="100" class="sans" font-size="52" font-weight="800" fill="url(#massiveGrad)">90.0<tspan font-size="25" dx="3" dy="-20" fill="#ffd000">%</tspan></text>
+  <text x="32" y="122" class="sans" font-size="12" fill="#d0d5e2">
+    RTX 3060 12GB + R5 5600X · 1080p DLSS Perf · <tspan font-weight="700" fill="#ffd000">Stable 25+ FPS Native (NO Frame Gen!)</tspan>
+  </text>
+  <text x="32" y="139" class="sans" font-size="11" fill="#9ca3b8">
+    Full larp v1.2 S0–S16 Core · ~10s Warm Boot · −48% Shader Compile · Experimental DXR 1.1 RT (F1)
   </text>
 
   <!-- 4 Stat tiles -->
-  <g transform="translate(468, 36)">
-    <rect x="0" y="0" width="110" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="12" y="30" class="sans" font-size="16" font-weight="700" fill="#f1f3f9">+36% p10</text>
-    <text x="12" y="50" class="sans" font-size="10.5" fill="#8b92a6">13.5 p10 · 15.9 med</text>
+  <g transform="translate(464, 56)">
+    <rect x="0" y="0" width="112" height="72" rx="10" fill="#1b1218" stroke="#ff2442" stroke-opacity="0.65"/>
+    <text x="12" y="31" class="sans" font-size="18" font-weight="800" fill="#ffd000">25+ FPS</text>
+    <text x="12" y="49" class="sans" font-size="10.5" font-weight="700" fill="#ff6b6b">Native (NO FG!)</text>
+    <text x="12" y="63" class="sans" font-size="9.5" fill="#9ca3b8">28–35 FPS highway</text>
 
-    <rect x="118" y="0" width="110" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="130" y="30" class="sans" font-size="16" font-weight="700" fill="#ff9f43">~32 FPS</text>
-    <text x="130" y="50" class="sans" font-size="10.5" fill="#8b92a6">FSR 3 FG 2x + DLSS</text>
+    <rect x="118" y="0" width="112" height="72" rx="10" fill="#191418" stroke="#ff7b00" stroke-opacity="0.55"/>
+    <text x="130" y="31" class="sans" font-size="18" font-weight="800" fill="#ff9f43">~50 FPS</text>
+    <text x="130" y="49" class="sans" font-size="10.5" fill="#e5e9f5">FSR 3 / DLSS FG</text>
+    <text x="130" y="63" class="sans" font-size="9.5" fill="#9ca3b8">Auto ASYNC_SUBMIT</text>
 
-    <rect x="236" y="0" width="110" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="248" y="30" class="sans" font-size="16" font-weight="700" fill="#00d2ff">-78% Hitch</text>
-    <text x="248" y="50" class="sans" font-size="10.5" fill="#8b92a6">2.6% ≥100ms · 0 ≥1s</text>
+    <rect x="236" y="0" width="112" height="72" rx="10" fill="#141722" stroke="#2c3552"/>
+    <text x="248" y="31" class="sans" font-size="18" font-weight="800" fill="#00e5ff">~10s Boot</text>
+    <text x="248" y="49" class="sans" font-size="10.5" fill="#e5e9f5">Warm · S12 Blobs</text>
+    <text x="248" y="63" class="sans" font-size="9.5" fill="#9ca3b8">−48% shader warm</text>
 
-    <rect x="354" y="0" width="106" height="68" rx="10" fill="#151824" stroke="#23283c"/>
-    <text x="366" y="30" class="sans" font-size="16" font-weight="700" fill="#f1f3f9">Stage 17</text>
-    <text x="366" y="50" class="sans" font-size="10.5" fill="#8b92a6">v2.0 · Waves 1–7</text>
+    <rect x="354" y="0" width="110" height="72" rx="10" fill="#1a1320" stroke="#ff2442" stroke-opacity="0.55"/>
+    <text x="366" y="31" class="sans" font-size="17" font-weight="800" fill="#ff4d6d">DXR 1.1</text>
+    <text x="366" y="49" class="sans" font-size="10.5" fill="#e5e9f5">RT Experimental</text>
+    <text x="366" y="63" class="sans" font-size="9.5" fill="#9ca3b8">F1 toggle · OFF def.</text>
   </g>
 
-  <!-- Callout pill above bar (87.6% = x 817) -->
-  <path d="M 817 156 C 817 162, 817 164, 817 168" stroke="#ff2e7e" stroke-width="2" fill="none"/>
-  <rect x="739" y="132" width="156" height="24" rx="12" fill="#1b1529" stroke="#ff2e7e" stroke-width="1.2"/>
-  <circle cx="753" cy="144" r="4" fill="#ff2e7e"/>
-  <text x="763" y="148" class="sans" font-size="11.5" font-weight="700" fill="#f3f5fa">VIctory-Hydra · 87.6%</text>
+  <!-- Callout pill above bar (90.0% = 32 + 806 = x 838) -->
+  <path d="M 838 168 C 838 174, 838 176, 838 180" stroke="#ffd000" stroke-width="2" fill="none"/>
+  <rect x="748" y="144" width="180" height="24" rx="12" fill="#231418" stroke="#ffd000" stroke-width="1.3"/>
+  <circle cx="763" cy="156" r="4" fill="#ff2442"/>
+  <text x="773" y="160" class="sans" font-size="11.5" font-weight="800" fill="#fff6d6">Victory Hydra 3.0 · 90.0%</text>
 
   <!-- Main progress bar track + fill + 10..50% segment dividers -->
-  <rect x="32" y="168" width="896" height="24" rx="12" fill="#1b1e2d"/>
+  <rect x="32" y="180" width="896" height="24" rx="12" fill="#1d1b26"/>
   <g clip-path="url(#mainFillClip)">
-    <rect x="32" y="168" width="896" height="24" fill="url(#pwGrad)"/>
+    <rect x="32" y="180" width="896" height="24" fill="url(#massiveGrad)"/>
   </g>
-  <rect x="121" y="168" width="2.5" height="24" fill="#0d0f17"/>
-  <rect x="210" y="168" width="2.5" height="24" fill="#0d0f17"/>
-  <rect x="300" y="168" width="2.5" height="24" fill="#0d0f17"/>
-  <rect x="389" y="168" width="2.5" height="24" fill="#0d0f17"/>
-  <rect x="479" y="168" width="2.5" height="24" fill="#0d0f17"/>
+  <rect x="121" y="180" width="2.5" height="24" fill="#0d0d14"/>
+  <rect x="210" y="180" width="2.5" height="24" fill="#0d0d14"/>
+  <rect x="300" y="180" width="2.5" height="24" fill="#0d0d14"/>
+  <rect x="389" y="180" width="2.5" height="24" fill="#0d0d14"/>
+  <rect x="479" y="180" width="2.5" height="24" fill="#0d0d14"/>
 
   <!-- Milestone row 1: 0%, 20%, 40%, 100% -->
-  <text x="32" y="210" class="sans" font-size="11" fill="#8b92a6">0%</text>
-  <circle cx="37" cy="224" r="4" fill="#00d2ff"/>
-  <text x="46" y="228" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Groundwork</text>
+  <text x="32" y="222" class="sans" font-size="11" fill="#8b92a6">0%</text>
+  <circle cx="37" cy="236" r="4" fill="#ff2442"/>
+  <text x="46" y="240" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Groundwork</text>
 
-  <text x="211" y="210" class="sans" font-size="11" fill="#8b92a6">20%</text>
-  <circle cx="216" cy="224" r="4" fill="#00d2ff"/>
-  <text x="225" y="228" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">First frame</text>
+  <text x="211" y="222" class="sans" font-size="11" fill="#8b92a6">20%</text>
+  <circle cx="216" cy="236" r="4" fill="#ff4d38"/>
+  <text x="225" y="240" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">First frame</text>
 
-  <text x="390" y="210" class="sans" font-size="11" fill="#8b92a6">40%</text>
-  <circle cx="395" cy="224" r="4" fill="#ff2e7e"/>
-  <text x="404" y="228" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">In the world</text>
+  <text x="390" y="222" class="sans" font-size="11" fill="#8b92a6">40%</text>
+  <circle cx="395" cy="236" r="4" fill="#ff7b00"/>
+  <text x="404" y="240" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">In the world</text>
 
-  <text x="530" y="216" class="sans" font-size="11" fill="#787f96">
-    Story · Rendering · Performance · Stability (v2.0 Major Update)
+  <text x="530" y="228" class="sans" font-size="11" fill="#a89f94">
+    Story · Rendering · Performance · Stability (v3.0 Massive Update)
   </text>
 
-  <text x="928" y="210" text-anchor="end" class="sans" font-size="11" fill="#8b92a6">100%</text>
-  <circle cx="854" cy="224" r="4" fill="#0d0f17" stroke="#ff9f43" stroke-width="2"/>
-  <text x="928" y="228" text-anchor="end" class="sans" font-size="12" font-weight="600" fill="#9ca3b8">Complete</text>
+  <text x="928" y="222" text-anchor="end" class="sans" font-size="11" fill="#8b92a6">100%</text>
+  <circle cx="854" cy="236" r="4" fill="#0d0d14" stroke="#ffd000" stroke-width="2"/>
+  <text x="928" y="240" text-anchor="end" class="sans" font-size="12" font-weight="600" fill="#9ca3b8">Complete</text>
 
   <!-- Milestone row 2: 10%, 30%, 50% -->
-  <text x="122" y="246" class="sans" font-size="11" fill="#8b92a6">10%</text>
-  <circle cx="127" cy="260" r="4" fill="#00d2ff"/>
-  <text x="136" y="264" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Exe runs</text>
+  <text x="122" y="258" class="sans" font-size="11" fill="#8b92a6">10%</text>
+  <circle cx="127" cy="272" r="4" fill="#ff363d"/>
+  <text x="136" y="276" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Exe runs</text>
 
-  <text x="301" y="246" class="sans" font-size="11" fill="#8b92a6">30%</text>
-  <circle cx="306" cy="260" r="4" fill="#ff2e7e"/>
-  <text x="315" y="264" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Main menu</text>
+  <text x="301" y="258" class="sans" font-size="11" fill="#8b92a6">30%</text>
+  <circle cx="306" cy="272" r="4" fill="#ff6620"/>
+  <text x="315" y="276" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Main menu</text>
 
-  <text x="480" y="246" class="sans" font-size="11" fill="#8b92a6">50%</text>
-  <circle cx="485" cy="260" r="4" fill="#ff2e7e"/>
-  <text x="494" y="264" class="sans" font-size="12" font-weight="700" fill="#e8ebf4">Playable (Early)</text>
+  <text x="480" y="258" class="sans" font-size="11" fill="#8b92a6">50%</text>
+  <circle cx="485" cy="272" r="4" fill="#ff9f00"/>
+  <text x="494" y="276" class="sans" font-size="12" font-weight="700" fill="#ffd000">Playable (Smooth 25+ FPS)</text>
 
   <!-- Divider -->
-  <line x1="32" y1="284" x2="928" y2="284" stroke="#1f2436" stroke-width="1"/>
+  <line x1="32" y1="296" x2="928" y2="296" stroke="#262030" stroke-width="1"/>
 
   <!-- 4 Subsystem sub-progress bars -->
-  <!-- 1: Story progress (35% -> width 66/188) -->
-  <g transform="translate(32, 300)">
-    <rect x="0" y="0" width="212" height="92" rx="10" fill="#131622" stroke="#22273a"/>
+  <!-- 1: Story progress (45% -> width 85/188) -->
+  <g transform="translate(32, 312)">
+    <rect x="0" y="0" width="212" height="98" rx="10" fill="#15141e" stroke="#292438"/>
     <text x="12" y="24" class="sans" font-size="12.5" font-weight="700" fill="#edf0f7">Story progress</text>
-    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="700" fill="#ff5b91">35%</text>
-    <text x="12" y="44" class="sans" font-size="11" fill="#8b92a6">Open world · early for full run</text>
-    <text x="12" y="59" class="mono" font-size="10" fill="#687086">6.1 / 17.5 pts</text>
-    <rect x="12" y="70" width="188" height="8" rx="4" fill="#1e2235"/>
-    <rect x="12" y="70" width="66" height="8" rx="4" fill="url(#pwGrad)"/>
+    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="800" fill="#ff6b6b">45%</text>
+    <text x="12" y="44" class="sans" font-size="11" fill="#9ca3b8">Open world · Post-prologue best</text>
+    <text x="12" y="60" class="mono" font-size="10" fill="#7c8296">7.9 / 17.5 pts</text>
+    <rect x="12" y="74" width="188" height="8" rx="4" fill="#231f2e"/>
+    <rect x="12" y="74" width="85" height="8" rx="4" fill="url(#massiveGrad)"/>
   </g>
 
-  <!-- 2: Rendering (96% -> width 180/188) -->
-  <g transform="translate(260, 300)">
-    <rect x="0" y="0" width="212" height="92" rx="10" fill="#131622" stroke="#22273a"/>
+  <!-- 2: Rendering (98% -> width 184/188) -->
+  <g transform="translate(260, 312)">
+    <rect x="0" y="0" width="212" height="98" rx="10" fill="#15141e" stroke="#292438"/>
     <text x="12" y="24" class="sans" font-size="12.5" font-weight="700" fill="#edf0f7">Rendering</text>
-    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="700" fill="#00d2ff">96%</text>
-    <text x="12" y="44" class="sans" font-size="11" fill="#8b92a6">BVH_MISS · F1 Presets · Full LOD</text>
-    <text x="12" y="59" class="mono" font-size="10" fill="#687086">12.0 / 12.5 pts · DLSS + FSR 3</text>
-    <rect x="12" y="70" width="188" height="8" rx="4" fill="#1e2235"/>
-    <rect x="12" y="70" width="180" height="8" rx="4" fill="url(#pwGrad)"/>
+    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="800" fill="#ffd000">98%</text>
+    <text x="12" y="44" class="sans" font-size="11" fill="#9ca3b8">Exp. DXR 1.1 RT · Clean Water</text>
+    <text x="12" y="60" class="mono" font-size="10" fill="#7c8296">12.3 / 12.5 · #1691/#2586</text>
+    <rect x="12" y="74" width="188" height="8" rx="4" fill="#231f2e"/>
+    <rect x="12" y="74" width="184" height="8" rx="4" fill="url(#massiveGrad)"/>
   </g>
 
-  <!-- 3: Performance (97% -> width 182/188) -->
-  <g transform="translate(488, 300)">
-    <rect x="0" y="0" width="212" height="92" rx="10" fill="#131622" stroke="#22273a"/>
+  <!-- 3: Performance (99% -> width 186/188) -->
+  <g transform="translate(488, 312)">
+    <rect x="0" y="0" width="212" height="98" rx="10" fill="#15141e" stroke="#292438"/>
     <text x="12" y="24" class="sans" font-size="12.5" font-weight="700" fill="#edf0f7">Performance</text>
-    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="700" fill="#ff9f43">97%</text>
-    <text x="12" y="44" class="sans" font-size="11" fill="#8b92a6">Waves 1–7 · AES-NI · GPU_ONLY</text>
-    <text x="12" y="59" class="mono" font-size="10" fill="#687086">9.7 / 10.0 pts · prep 38.4ms</text>
-    <rect x="12" y="70" width="188" height="8" rx="4" fill="#1e2235"/>
-    <rect x="12" y="70" width="182" height="8" rx="4" fill="url(#pwGrad)"/>
+    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="800" fill="#ff9f43">99%</text>
+    <text x="12" y="44" class="sans" font-size="11" fill="#9ca3b8">25+ FPS Native · 8 Subrender</text>
+    <text x="12" y="60" class="mono" font-size="10" fill="#7c8296">9.9 / 10.0 · −48% compile</text>
+    <rect x="12" y="74" width="188" height="8" rx="4" fill="#231f2e"/>
+    <rect x="12" y="74" width="186" height="8" rx="4" fill="url(#massiveGrad)"/>
   </g>
 
-  <!-- 4: Stability & Tooling (98% -> width 184/188) -->
-  <g transform="translate(716, 300)">
-    <rect x="0" y="0" width="212" height="92" rx="10" fill="#131622" stroke="#22273a"/>
+  <!-- 4: Stability & Tooling (99% -> width 186/188) -->
+  <g transform="translate(716, 312)">
+    <rect x="0" y="0" width="212" height="98" rx="10" fill="#15141e" stroke="#292438"/>
     <text x="12" y="24" class="sans" font-size="12.5" font-weight="700" fill="#edf0f7">Stability</text>
-    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="700" fill="#00d2ff">98%</text>
-    <text x="12" y="44" class="sans" font-size="11" fill="#8b92a6">0 ≥1s Freezes · 16M Sections</text>
-    <text x="12" y="59" class="mono" font-size="10" fill="#687086">9.8 / 10.0 pts · 1-Click Setup</text>
-    <rect x="12" y="70" width="188" height="8" rx="4" fill="#1e2235"/>
-    <rect x="12" y="70" width="184" height="8" rx="4" fill="url(#pwGrad)"/>
+    <text x="200" y="24" text-anchor="end" class="sans" font-size="12.5" font-weight="800" fill="#00e5ff">99%</text>
+    <text x="12" y="44" class="sans" font-size="11" fill="#9ca3b8">larp v1.2 S0–S16 · 6224M Pool</text>
+    <text x="12" y="60" class="mono" font-size="10" fill="#7c8296">9.9 / 10.0 · Setup Wizard v3</text>
+    <rect x="12" y="74" width="188" height="8" rx="4" fill="#231f2e"/>
+    <rect x="12" y="74" width="186" height="8" rx="4" fill="url(#massiveGrad)"/>
   </g>
 </svg>
