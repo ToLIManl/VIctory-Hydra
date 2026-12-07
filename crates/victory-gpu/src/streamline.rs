@@ -42,7 +42,7 @@ pub use plan::Mode;
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
@@ -110,12 +110,7 @@ impl Asked {
             None if (framegen || fsr_framegen) && !on("VICTORY_DLSS") => Mode::Dlaa,
             None => Mode::Quality,
         };
-        let preset = match var("VICTORY_DLSS_PRESET") {
-            Some(name) => plan::preset(&name)
-                .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m"))?,
-            // `auto` names the model per the mode the upscaling actually takes.
-            None => 0,
-        };
+        let preset = preset_from_env(var("VICTORY_DLSS_PRESET").as_deref(), adapter_pre_ada_rtx())?;
         Ok(Asked {
             dlss: on("VICTORY_DLSS"),
             framegen,
@@ -252,6 +247,15 @@ struct Sl {
 }
 
 static SL: OnceLock<Sl> = OnceLock::new();
+/// Set with Release ordering after `slInit` succeeds (with `SL` already stored).
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
+/// Set once Streamline / FSR 3 exit teardown begins: no Streamline or FSR 3 FG
+/// FFI call is started after it (`shutting_down()`).
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+/// Read-locked around Streamline FFI entry points; `teardown()` takes
+/// `try_write()` before `slShutdown()` so teardown never unloads Streamline
+/// underneath an in-flight call.
+static SL_CALL_GATE: RwLock<()> = RwLock::new(());
 
 /// What is on once the library is in: the switches and the features found.
 struct Plan {
@@ -300,7 +304,7 @@ unsafe impl Send for Proxies {}
 // SAFETY: as above.
 unsafe impl Sync for Proxies {}
 
-static PROXIES: OnceLock<Proxies> = OnceLock::new();
+static PROXIES: Mutex<Option<Proxies>> = Mutex::new(None);
 /// Our present goes through Streamline's swap chain.
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
@@ -750,6 +754,9 @@ fn load_and_init(asked: &Asked, require_line: bool, mfg_loaded: bool) -> Result<
     if code != 0 {
         return Err(format!("slInit failed: {} ({code})", abi::result_name(code)));
     }
+    // `SL` is already initialized above; publish `INITIALIZED` with Release
+    // ordering so `teardown()`'s Acquire load always observes `SL.get()`.
+    INITIALIZED.store(true, Release);
     let adapter = default_adapter();
     let luid = adapter.as_ref().map(|a| a.1);
     let supported = |feature: u32| -> Result<(), Option<i32>> {
@@ -936,6 +943,60 @@ pub fn dlss_framegen_card(name: &str) -> bool {
     rtx_generation(name).is_some_and(|(series, _)| series >= 40)
 }
 
+/// NVIDIA PCI vendor ID (`0x10DE`).
+const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+
+/// Whether an NVIDIA PCI device ID belongs to a Turing (RTX 20 / Quadro RTX /
+/// TITAN RTX) or Ampere (RTX 30 / RTX A-series) tensor-core GPU.
+fn is_pre_ada_nvidia_pci(vendor_id: u32, device_id: u32) -> bool {
+    vendor_id == PCI_VENDOR_NVIDIA && matches!(device_id, 0x1E00..=0x1FFF | 0x2200..=0x25FF)
+}
+
+/// Whether an adapter is a pre-Ada NVIDIA RTX GPU (Turing RTX 20 / Ampere
+/// RTX 30), which lacks native FP8 tensor acceleration and defaults to DLSS
+/// Preset E (DLSS 3 CNN) when `VICTORY_DLSS_PRESET` is unset or `auto`.
+///
+/// Prefers [`rtx_generation`] on the adapter name (classifying e.g.
+/// "NVIDIA RTX 2000 Ada Generation" as Ada), falling back to PCI
+/// `(VendorId, DeviceId)` for cards whose name omits an RTX series number.
+pub fn is_pre_ada_rtx(name: &str, pci: Option<(u32, u32)>) -> bool {
+    if let Some((series, _)) = rtx_generation(name) {
+        return matches!(series, 20 | 30);
+    }
+    pci.is_some_and(|(vendor, device)| is_pre_ada_nvidia_pci(vendor, device))
+}
+
+fn adapter_pre_ada_rtx() -> bool {
+    static PRE_ADA: OnceLock<bool> = OnceLock::new();
+    *PRE_ADA.get_or_init(|| {
+        let Some((adapter, name)) = game_adapter() else {
+            return false;
+        };
+        // SAFETY: a plain DXGI query.
+        let pci = unsafe { adapter.GetDesc1() }.ok().map(|d| (d.VendorId, d.DeviceId));
+        let pre_ada = is_pre_ada_rtx(&name, pci);
+        if pre_ada {
+            tracing::info!(
+                adapter = %name,
+                "pre-Ada NVIDIA GPU detected (Turing/Ampere): default/auto DLSS preset uses E (DLSS 3 CNN)"
+            );
+        }
+        pre_ada
+    })
+}
+
+/// Parses `VICTORY_DLSS_PRESET`, defaulting to Preset `E` ([`plan::PRESET_E`])
+/// when unset on pre-Ada NVIDIA GPUs (Turing/Ampere) while honoring any
+/// explicit setting.
+fn preset_from_env(raw: Option<&str>, pre_ada: bool) -> Result<u32, String> {
+    match raw {
+        Some(name) => plan::preset(name)
+            .ok_or_else(|| format!("VICTORY_DLSS_PRESET={name}: not one of default, auto, e, f, j, k, l, m")),
+        None if pre_ada => Ok(plan::PRESET_E),
+        None => Ok(0),
+    }
+}
+
 /// A card name's ASCII letters (upper case) and digits, anything else a
 /// space.
 fn letters_and_digits(name: &str) -> String {
@@ -1017,7 +1078,7 @@ pub fn highest_shader_model() -> Option<(u32, u32)> {
     // on a laptop, or with the monitor on the board's outputs, that one is the integrated GPU,
     // and its answer stopped `victory play` before a card that runs 6.6 was ever asked (#1035:
     // 6.5 with Microsoft's runtime in place, on Windows 11 and an RTX 5060).
-    let (adapter, _) = game_adapter()?;
+    let (_adapter, _) = game_adapter()?;
     // SAFETY: a plain D3D12 call with an owned result.
     let device = unsafe {
         let mut device: Option<ID3D12Device> = None;
@@ -1201,7 +1262,7 @@ pub fn enable_host_fsr4(dir: &Path) -> bool {
 }
 
 pub fn serving() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting()
+    !shutting_down() && (PLAN.get().is_some_and(|p| p.dlss || p.framegen) || fsr::noting())
 }
 
 /// Whether DLSS is to take the title's upscale dispatches (`VICTORY_DLSS=1`
@@ -1230,6 +1291,10 @@ pub fn upscaling() -> bool {
 /// queue is made through Streamline's device proxy. The native queue to use
 /// for everything, if it was made here.
 pub(crate) fn device_made(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return None };
+    if shutting_down() {
+        return None;
+    }
     let plan = PLAN.get()?;
     let sl = SL.get()?;
     // SAFETY: the native device.
@@ -1400,18 +1465,19 @@ fn proxied_queue(sl: &Sl, device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
     // SAFETY: the reference slGetNativeInterface added.
     let native = unsafe { ID3D12CommandQueue::from_raw(native) };
     tracing::info!("Streamline: the direct queue was made through the device proxy (frame generation)");
-    let _ = PROXIES.set(Proxies { _device: proxy_device, queue: proxy_queue });
+    *PROXIES.lock().unwrap_or_else(|e| e.into_inner()) = Some(Proxies { _device: proxy_device, queue: proxy_queue });
     Some(native)
 }
 
 /// For frame generation: Streamline's proxy of `factory` and the queue
 /// proxy to make the swap chain with; `None` to make it as before.
 pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactory2, ID3D12CommandQueue)> {
-    if !FG_READY.load(Acquire) {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return None };
+    if shutting_down() || !FG_READY.load(Acquire) {
         return None;
     }
     let sl = SL.get()?;
-    let queue = PROXIES.get()?.queue.clone();
+    let queue = PROXIES.lock().unwrap_or_else(|e| e.into_inner()).as_ref()?.queue.clone();
     let mut raw = factory.as_raw();
     // SAFETY: as for the device: a new proxy with its own reference.
     let code = unsafe { (sl.upgrade_interface)(&mut raw) };
@@ -1430,7 +1496,9 @@ pub(crate) fn swap_chain_factory(factory: &IDXGIFactory2) -> Option<(IDXGIFactor
 /// and reports its own Present result. Streamline sees the display presents
 /// without being placed between the app and the interpolation swap chain.
 fn fsr_present_factory(factory: &IDXGIFactory2) -> Option<IDXGIFactory2> {
-    if !std::env::var("VICTORY_FSR_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1")
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return None };
+    if shutting_down()
+        || !std::env::var("VICTORY_FSR_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1")
         || !DLSS_READY.load(Acquire)
     {
         return None;
@@ -1472,6 +1540,10 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// it retired). `swap_chain` itself if the switch is off, frame generation
 /// owns the swap chain, or the upgrade fails.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return swap_chain };
+    if shutting_down() {
+        return swap_chain;
+    }
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
     if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
         return swap_chain;
@@ -1506,6 +1578,9 @@ fn frame_token(sl: &Sl, index: u32) -> Option<*mut abi::FrameToken> {
 /// its inputs are noted there for the present); the title's own runs
 /// otherwise.
 pub fn upscale(up: &Upscale) -> Taken {
+    if shutting_down() {
+        return Taken::No("Streamline is shutting down");
+    }
     // DLSS given up: the title's own upscaling alone, as in a start without NVIDIA's files.
     // Nothing is noted for frame generation (turned off with it, `ngx_evaluate_failed`): the
     // title's FidelityFX beside our frame generation stops the title on a check (+0x2219650).
@@ -2011,7 +2086,7 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
             output = ?camera.output,
             mode = plan::sl_mode_name(recorded.mode),
             asked = plan.asked.mode.name(),
-            preset = plan::preset_name(plan::resolve(active_preset(plan), recorded.mode)),
+            preset = plan::preset_name(plan::resolve_for_card(active_preset(plan), recorded.mode, adapter_pre_ada_rtx())),
             optimal = ?recorded.optimal,
             hdr = camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0,
             depth_inverted = camera.depth_inverted(),
@@ -2106,6 +2181,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
 }
 
 fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exposure: f32, id: u64, selected: Option<u32>) -> Result<Recorded, String> {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+        return Err("Streamline is shutting down".into());
+    };
+    if shutting_down() {
+        return Err("Streamline is shutting down".into());
+    }
     let (Some(plan), Some(sl), Some(functions)) = (PLAN.get(), SL.get(), FUNCTIONS.get()) else {
         return Err("Streamline is not ready".into());
     };
@@ -2120,12 +2201,13 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         spent(T_UPSCALE_LOCK, began);
     }
     let asked_preset = active_preset(plan);
+    let pre_ada = adapter_pre_ada_rtx();
     let output = camera.output;
     let answered = |calls: &mut Calls, mode: u32| -> Option<[[u32; 2]; 3]> {
         if let Some(&(_, _, sizes)) = calls.optimal.iter().find(|(o, m, _)| *o == output && *m == mode) {
             return sizes;
         }
-        let options = abi::DlssOptions::new(mode, output, plan::resolve(asked_preset, mode));
+        let options = abi::DlssOptions::new(mode, output, plan::resolve_for_card(asked_preset, mode, pre_ada));
         let mut settings = abi::DlssOptimalSettings::default();
         // SAFETY: filled options and a structure to fill.
         let code = unsafe { optimal_of(&options, &mut settings) };
@@ -2193,7 +2275,8 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
         }
         return Err(format!("no DLSS mode takes a {:?} render for a {output:?} output", camera.render));
     };
-    let mut options = abi::DlssOptions::new(mode, output, plan::resolve(asked_preset, mode));
+    let resolved_preset = plan::resolve_for_card(asked_preset, mode, pre_ada);
+    let mut options = abi::DlssOptions::new(mode, output, resolved_preset);
     options.pre_exposure = if pre_exposure > 0.0 { pre_exposure } else { 1.0 };
     options.color_buffers_hdr = abi::boolean(camera.flags & plan::FFX_HIGH_DYNAMIC_RANGE != 0);
     options.use_auto_exposure = abi::boolean(textures[EXPOSURE].is_none());
@@ -2205,7 +2288,7 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
     }
     let changed = calls.last != Some((mode, camera.render, output));
     calls.last = Some((mode, camera.render, output));
-    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, asked_preset, std::time::Instant::now()));
+    *LAST_UPSCALE.lock().unwrap_or_else(|e| e.into_inner()) = Some((mode, camera.render, output, resolved_preset, std::time::Instant::now()));
     let token = frame_token(sl, id as u32).ok_or("no frame token")?;
     let mut constants = camera.constants(plan.asked.jitter, plan.asked.mvec);
     if DLSS_RESET_ONCE.swap(false, AcqRel) {
@@ -2257,6 +2340,10 @@ fn record_mode(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pr
 /// The title's FidelityFX upscaler `context` is destroyed: what DLSS made
 /// for it goes once submitted work has run.
 pub fn upscaler_destroyed(context: usize) {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return };
+    if shutting_down() {
+        return;
+    }
     let (Some(sl), true) = (SL.get(), DLSS_READY.load(Acquire)) else { return };
     let _ = context;
     crate::external::finish_submitted();
@@ -2501,7 +2588,10 @@ pub(crate) struct Presenting {
 /// frame generation runs on it (it does when an upscaling was submitted
 /// since the last present, and the present is not a movie plane).
 pub(crate) fn present_begins(frame: u64, planes: Planes<'_>, video: bool) -> Option<Presenting> {
-    if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+        return None;
+    };
+    if shutting_down() || !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
         return None;
     }
     // The tagged textures' states are those the submissions before this
@@ -2850,7 +2940,7 @@ pub(crate) fn set_framegen(times: u32) {
 
 /// Whether DLSS Super Resolution is active and can switch model presets or toggle on/off live.
 pub(crate) fn dlss_live() -> bool {
-    PLAN.get().is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire)
+    !shutting_down() && PLAN.get().is_some_and(|p| p.dlss) && DLSS_READY.load(Acquire)
 }
 
 /// Switches DLSS Super Resolution on/off live from the F1 menu (`"off"` falls back to the title's upscaler;
@@ -2888,7 +2978,7 @@ pub(crate) fn set_dlss_preset_live(name: &str) {
 
 /// Whether NVIDIA Reflex is ready and can be toggled live from the F1 menu.
 pub(crate) fn reflex_live() -> bool {
-    REFLEX_READY.load(Acquire)
+    !shutting_down() && REFLEX_READY.load(Acquire)
 }
 
 /// Switches NVIDIA Reflex (`"off"`, `"on"`, `"boost"`) live and returns the effective mode name.
@@ -2902,7 +2992,9 @@ pub(crate) fn set_reflex_live(name: &str) -> &'static str {
     } else {
         parsed
     };
-    if let Some(functions) = FUNCTIONS.get()
+    if let Ok(_sl_guard) = SL_CALL_GATE.try_read()
+        && !shutting_down()
+        && let Some(functions) = FUNCTIONS.get()
         && functions.reflex_set_options.is_some()
     {
         let mut c = calls();
@@ -2945,6 +3037,10 @@ pub(crate) fn framegen_reading() -> FramegenReading {
 /// After our swap chain's Present: the frame's last marker, the next
 /// frame's first, and what frame generation reports.
 pub(crate) fn present_ends(presenting: Option<Presenting>) {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else { return };
+    if shutting_down() {
+        return;
+    }
     let Some(Presenting { token, frame }) = presenting else { return };
     let (Some(sl), Some(functions)) = (SL.get(), FUNCTIONS.get()) else { return };
     let (Some(marker), Some(get_state)) = (functions.pcl_set_marker, functions.dlssg_get_state) else { return };
@@ -3088,20 +3184,158 @@ fn stuck_step(was: Stuck, asked: u32, shown: u32, limit: u32) -> (Stuck, bool) {
 /// Our swap chain's buffers are about to be made again: frame generation is
 /// off until the next present with an upscaling (Streamline asks so).
 pub(crate) fn resizing() {
+    let _ = resizing_inner(false);
+}
+
+/// Non-blocking process-exit counterpart to [`resizing`]: turns DLSS-G off
+/// without waiting on [`CALLS`] or [`SL_CALL_GATE`]. Returns `false` if another
+/// thread holds Streamline state so the caller can abort dropping the swap chain.
+pub(crate) fn resizing_for_shutdown() -> bool {
+    resizing_inner(true)
+}
+
+fn resizing_inner(non_blocking: bool) -> bool {
     if !FG_READY.load(Acquire) || !SWAP_CHAIN_PROXIED.load(Acquire) {
-        return;
+        return true;
     }
-    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
-    let mut calls = calls();
-    if calls.framegen_on {
+    let Ok(_sl_guard) = SL_CALL_GATE.try_read() else {
+        return !non_blocking;
+    };
+    let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else {
+        return true;
+    };
+    let mut guard = if non_blocking || shutting_down() {
+        let Ok(guard) = CALLS.try_lock() else {
+            return false;
+        };
+        guard
+    } else {
+        calls()
+    };
+    if guard.framegen_on {
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
-        calls.framegen_on = false;
-        calls.framegen_times = 0;
+        guard.framegen_on = false;
+        guard.framegen_times = 0;
         FG_PER.store(FG_DISABLED, Relaxed);
     }
+    true
+}
+
+/// Parses `VICTORY_DLSS_TEARDOWN` (on unless `0`): whether Streamline and
+/// FSR 3 frame generation are shut down before a clean process exit
+/// ([`shutdown_for_exit`]).
+fn parse_teardown_enabled(raw: Option<&str>) -> bool {
+    raw.is_none_or(|v| v.trim() != "0")
+}
+
+/// Whether exit teardown should run: Streamline or FSR 3 frame generation was
+/// initialized, teardown is enabled, and no caller is shutting down already.
+fn should_run_shutdown(active: bool, enabled: bool, shutting_down: bool) -> bool {
+    active && enabled && !shutting_down
+}
+
+/// Whether Streamline / FSR 3 exit teardown has begun: nothing of Streamline
+/// or FidelityFX frame generation is called afterwards.
+pub(crate) fn shutting_down() -> bool {
+    SHUTTING_DOWN.load(Acquire)
+}
+
+/// Shuts down NVIDIA Streamline cleanly if initialized.
+///
+/// Idempotent and safe to call from more than one thread: the first caller runs
+/// the teardown, later ones do nothing. `VICTORY_DLSS_TEARDOWN` has no effect
+/// here: it only switches off the process-exit hook ([`shutdown_for_exit`]).
+pub fn shutdown() {
+    let _ = teardown(false);
+}
+
+/// Shuts NVIDIA Streamline and FSR 3 frame generation down before this process
+/// ends, from the loader's last hook (`victory` registers it in `run`). The
+/// hook runs before the loader ends the process's other threads, so Streamline,
+/// its NGX plugins, FidelityFX, and the driver's own workers are still alive
+/// and none of their locks was left taken by `TerminateThread`: DLSS Frame
+/// Generation is turned off, GPU work is settled quietly, FSR 3 frame
+/// generation contexts and the swap chain are let go, proxy interfaces are
+/// released, and `slShutdown` runs before `DLL_PROCESS_DETACH` tears the
+/// plugins down.
+///
+/// `VICTORY_DLSS_TEARDOWN=0` switches this off (escape hatch). Skipped when the
+/// D3D12 device was removed (`GetDeviceRemovedReason().is_err()`): `slShutdown`
+/// against a removed device may hang, and the process is ending anyway.
+pub fn shutdown_for_exit() {
+    let enabled = parse_teardown_enabled(std::env::var("VICTORY_DLSS_TEARDOWN").ok().as_deref());
+    let active = INITIALIZED.load(Acquire) || fsr::has_live_swap_chain();
+    if !should_run_shutdown(active, enabled, shutting_down()) {
+        return;
+    }
+    if let Some(host) = crate::host::made_host() {
+        // SAFETY: a plain query of the host device.
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            tracing::warn!("process exit: the D3D12 device was removed; not shutting Streamline / FSR 3 down");
+            return;
+        }
+    }
+    tracing::info!("process exit: shutting Streamline / FSR 3 frame generation down");
+    let _ = teardown(true);
+}
+
+/// Runs Streamline / FSR 3 teardown once: releases the presenter and FSR 3
+/// swap-chain context when asked (`release_presenter`), waits non-blockingly
+/// for in-flight Streamline FFI calls via [`SL_CALL_GATE`], clears proxy
+/// references, and calls `slShutdown`. All locks are non-blocking (`try_lock` /
+/// `try_write`) so process exit can never deadlock on another thread.
+fn teardown(release_presenter: bool) -> Option<i32> {
+    let sl_init = INITIALIZED.load(Acquire);
+    let fsr_live = fsr::has_live_swap_chain();
+    if (!sl_init && !fsr_live) || SHUTTING_DOWN.swap(true, AcqRel) {
+        return None;
+    }
+    if release_presenter && !crate::host::release_presenter_for_shutdown(true) {
+        tracing::warn!(
+            "process exit: the presenter or frame generation state is held by another thread; skipping Streamline shutdown"
+        );
+        return None;
+    }
+    if !sl_init {
+        return None;
+    }
+    let Ok(_sl_write_guard) = SL_CALL_GATE.try_write() else {
+        tracing::warn!(
+            "process exit: a Streamline FFI call is still in flight on another thread; skipping Streamline shutdown"
+        );
+        return None;
+    };
+    {
+        let Ok(mut proxies) = PROXIES.try_lock() else {
+            tracing::warn!(
+                "process exit: the Streamline proxy table is held by another thread; skipping Streamline shutdown"
+            );
+            return None;
+        };
+        *proxies = None;
+    }
+    for ready in [&FG_READY, &DLSS_READY, &REFLEX_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
+        ready.store(false, Release);
+    }
+    if let Ok(mut submitted) = SUBMITTED.try_lock() {
+        *submitted = None;
+    }
+    if let Ok(mut hud) = HUD_SUBMITTED.try_lock() {
+        hud.clear();
+    }
+    if !INITIALIZED.swap(false, AcqRel) {
+        return None;
+    }
+    let sl = SL.get()?;
+    // SAFETY: `slInit` succeeded once (`INITIALIZED`), the swap chain and proxy
+    // objects are gone, no Streamline FFI call is in flight (`SL_CALL_GATE`),
+    // and nothing of Streamline is called afterwards (`SHUTTING_DOWN`).
+    let code = unsafe { (sl.shutdown)() };
+    tracing::info!(code, result = abi::result_name(code), "NVIDIA Streamline shut down");
+    Some(code)
 }
 
 /// `victory upscaler-check`: Streamline, DLSS and DLSS Frame Generation on
@@ -3134,20 +3368,10 @@ fn shut_down() -> Option<String> {
     if PLAN.get().is_none() || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
         return None;
     }
-    let sl = SL.get()?;
-    if CHECK_DEVICE.load(Relaxed) && let Some(host) = crate::host::host() {
-        resizing();
+    if CHECK_DEVICE.load(Relaxed) {
         crate::host::settle_for_fence();
-        fsr::drop_swap_chain();
-        host.drop_presenter();
     }
-    for ready in [&FG_READY, &DLSS_READY, &REFLEX_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
-        ready.store(false, Release);
-    }
-    *lock(&SUBMITTED) = None;
-    lock(&HUD_SUBMITTED).clear();
-    // SAFETY: initialised; nothing of it is in use or called from here on.
-    let code = unsafe { (sl.shutdown)() };
+    let code = teardown(CHECK_DEVICE.load(Relaxed))?;
     Some(format!("Streamline shut down: {} ({code})", abi::result_name(code)))
 }
 
@@ -3716,6 +3940,102 @@ mod card_tests {
         assert!(!dlss_framegen_card("NVIDIA RTX A6000"));
         assert!(dlss_framegen_card("NVIDIA RTX 2000 Ada Generation"));
         assert!(dlss_framegen_card("NVIDIA RTX PRO 4000 Blackwell SFF Edition"));
+    }
+
+    /// Pre-Ada NVIDIA cards (Turing RTX 20 / Ampere RTX 30, including workstation
+    /// cards and PCI DeviceId fallbacks) default to Preset E when `VICTORY_DLSS_PRESET`
+    /// is unset or `auto`, while Ada/Blackwell stay on default/K/L/M and explicit
+    /// presets are always honored.
+    #[test]
+    fn pre_ada_rtx_defaults_dlss_preset_to_e_while_honoring_overrides() {
+        use super::{PCI_VENDOR_NVIDIA, is_pre_ada_rtx, plan, preset_from_env};
+
+        // Turing (RTX 20 / Quadro RTX) and Ampere (RTX 30 / RTX A-series) -> pre-Ada.
+        for name in [
+            "NVIDIA GeForce RTX 2060 SUPER",
+            "NVIDIA GeForce RTX 2080 Ti",
+            "Quadro RTX 5000",
+            "NVIDIA GeForce RTX 3060",
+            "NVIDIA GeForce RTX 3080 Ti",
+            "NVIDIA GeForce RTX\u{2122} 3090",
+            "NVIDIA RTX A4500",
+            "NVIDIA RTX A6000",
+        ] {
+            assert!(is_pre_ada_rtx(name, None), "{name:?} must be pre-Ada");
+        }
+        // Ada (RTX 40 / RTX Ada) and Blackwell (RTX 50 / RTX PRO Blackwell) -> NOT pre-Ada.
+        for name in [
+            "NVIDIA GeForce RTX 4060 Laptop GPU",
+            "NVIDIA GeForce RTX 4090",
+            "NVIDIA RTX 2000 Ada Generation",
+            "NVIDIA RTX 4000 Ada Generation",
+            "NVIDIA GeForce RTX 5080",
+            "NVIDIA GeForce RTX\u{2122} 5090",
+            "NVIDIA RTX PRO 4000 Blackwell SFF Edition",
+            "AMD Radeon RX 7900 XTX",
+        ] {
+            assert!(!is_pre_ada_rtx(name, None), "{name:?} must NOT be pre-Ada");
+        }
+        // PCI DeviceId fallback when card name omits an RTX series number.
+        assert!(is_pre_ada_rtx("NVIDIA TITAN RTX", Some((PCI_VENDOR_NVIDIA, 0x1E02))));
+        assert!(is_pre_ada_rtx("NVIDIA A10", Some((PCI_VENDOR_NVIDIA, 0x2236))));
+        assert!(!is_pre_ada_rtx("NVIDIA L40", Some((PCI_VENDOR_NVIDIA, 0x26B5))));
+        assert!(!is_pre_ada_rtx("AMD Custom GPU", Some((0x1002, 0x1E02))));
+        // Name-based Ada classification wins over any ambiguous PCI id.
+        assert!(!is_pre_ada_rtx("NVIDIA RTX 2000 Ada Generation", Some((PCI_VENDOR_NVIDIA, 0x28B0))));
+
+        // Env parsing: unset -> Preset E on Turing/Ampere, 0 (default) on Ada/Blackwell.
+        assert_eq!(preset_from_env(None, true), Ok(plan::PRESET_E));
+        assert_eq!(preset_from_env(None, false), Ok(0));
+        // `auto` resolves to Preset E on Turing/Ampere and M/L/K on Ada/Blackwell.
+        assert_eq!(preset_from_env(Some("auto"), true), Ok(plan::AUTO));
+        assert_eq!(plan::resolve_for_card(plan::AUTO, super::abi::DLSS_MAX_QUALITY, true), plan::PRESET_E);
+        assert_eq!(plan::resolve_for_card(plan::AUTO, super::abi::DLSS_MAX_PERFORMANCE, true), plan::PRESET_E);
+        assert_eq!(plan::resolve_for_card(plan::AUTO, super::abi::DLSS_MAX_QUALITY, false), 11);
+        assert_eq!(plan::resolve_for_card(plan::AUTO, super::abi::DLSS_MAX_PERFORMANCE, false), 13);
+        // Explicit env overrides are always honored on pre-Ada GPUs too.
+        assert_eq!(preset_from_env(Some("k"), true), Ok(11));
+        assert_eq!(preset_from_env(Some("default"), true), Ok(0));
+        assert_eq!(preset_from_env(Some(""), true), Ok(0));
+        assert!(preset_from_env(Some("bogus"), true).is_err());
+    }
+}
+
+#[cfg(test)]
+mod teardown_tests {
+    use super::*;
+
+    #[test]
+    fn teardown_parser_defaults_on_and_disables_only_when_zero() {
+        assert!(parse_teardown_enabled(None));
+        assert!(parse_teardown_enabled(Some("1")));
+        assert!(parse_teardown_enabled(Some("true")));
+        assert!(parse_teardown_enabled(Some("")));
+        assert!(!parse_teardown_enabled(Some("0")));
+        assert!(!parse_teardown_enabled(Some(" 0 ")));
+    }
+
+    #[test]
+    fn shutdown_runs_only_when_active_enabled_and_not_already_shutting_down() {
+        assert!(should_run_shutdown(true, true, false));
+        assert!(!should_run_shutdown(false, true, false));
+        assert!(!should_run_shutdown(true, false, false));
+        assert!(!should_run_shutdown(true, true, true));
+        assert!(!should_run_shutdown(false, false, true));
+    }
+
+    #[test]
+    fn shutdown_is_a_no_op_without_streamline_and_idempotent_afterwards() {
+        assert!(!INITIALIZED.load(Acquire));
+        assert!(!fsr::has_live_swap_chain());
+        assert!(!shutting_down());
+        assert!(!dlss_live());
+        assert!(!reflex_live());
+        shutdown();
+        shutdown();
+        assert!(!shutting_down());
+        shutdown_for_exit();
+        assert!(!shutting_down());
     }
 }
 

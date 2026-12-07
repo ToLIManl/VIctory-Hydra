@@ -371,6 +371,10 @@ pub(crate) fn loaded() -> bool {
     FFX.get().is_some()
 }
 
+pub(crate) fn has_live_swap_chain() -> bool {
+    SWAP_CHAIN.load(Acquire)
+}
+
 pub(crate) fn ml_active() -> bool {
     ML_ACTIVE.load(Acquire)
 }
@@ -520,6 +524,9 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
+    if super::shutting_down() {
+        return None;
+    }
     let ffx = FFX.get()?;
     if super::FG_READY.load(Acquire) {
         tracing::info!("FSR 3 frame generation stays off: DLSS Frame Generation runs on this card");
@@ -647,8 +654,18 @@ fn make_swap_chain(
 /// run): the frame generation context goes, and is made again for the new
 /// size at the next present with an upscaling.
 pub(crate) fn resizing() {
-    camera::clear();
     let Some(ffx) = FFX.get() else { return };
+    if super::shutting_down() {
+        let Ok(mut guard) = LIVE.try_lock() else {
+            tracing::warn!("FSR 3 frame generation state is held by another thread during shutdown; skipping resize retire");
+            return;
+        };
+        if let Some(live) = guard.as_mut() {
+            let _ = retire(ffx, live);
+        }
+        return;
+    }
+    camera::clear();
     let mut live = live();
     if let Some(live) = live.as_mut()
         && retire(ffx, live)
@@ -657,16 +674,23 @@ pub(crate) fn resizing() {
     }
 }
 
-/// Shut down the diagnostic's FidelityFX contexts while the host still
-/// owns the interpolation swap chain and before Streamline shuts down.
-pub(crate) fn drop_swap_chain() {
-    let Some(ffx) = FFX.get() else { return };
-    let Some(mut live) = live().take() else { return };
+/// Process-exit teardown of FidelityFX's frame generation and interpolation
+/// swap-chain contexts without blocking on [`LIVE`]. Returns `false` if another
+/// thread holds [`LIVE`] (e.g. mid-Present), so the caller can abort dropping
+/// the swap chain underneath an in-flight FidelityFX call.
+pub(crate) fn drop_swap_chain_for_shutdown() -> bool {
+    let Some(ffx) = FFX.get() else { return true };
+    let Ok(mut guard) = LIVE.try_lock() else { return false };
+    let Some(mut live) = guard.take() else { return true };
     retire(ffx, &mut live);
-    // SAFETY: all presents have settled, and frame generation has retired.
+    // SAFETY: GPU work has settled (or been skipped when busy), frame
+    // generation has retired, and nothing calls FidelityFX after
+    // `SHUTTING_DOWN` is set.
     let code = unsafe { (ffx.destroy)(&mut *live.swap_chain_context, std::ptr::null()) };
-    tracing::info!(code, "FSR 3 frame generation: destroyed the diagnostic's swap chain context");
+    tracing::info!(code, "process exit: FSR 3 frame generation swap chain context destroyed");
     SWAP_CHAIN.store(false, Release);
+    ON.store(false, Release);
+    true
 }
 
 /// The frame generation context goes: the swap chain is told to stop calling
@@ -748,7 +772,7 @@ pub(crate) fn before_present(
 ) {
     // Always generate: no movie retire, no held-off presents.
     let video = false;
-    if !SWAP_CHAIN.load(Acquire) {
+    if super::shutting_down() || !SWAP_CHAIN.load(Acquire) {
         return;
     }
     let Some(ffx) = FFX.get() else { return };
@@ -977,7 +1001,7 @@ pub(crate) fn before_present(
 
 /// Once the ML generation callback has run, log the proxy's completed present count too.
 pub(crate) fn presented(swap_chain: &IDXGISwapChain3, frame: u64) {
-    if !ml_active() { return; }
+    if super::shutting_down() || !ml_active() { return; }
     let Some(ffx) = FFX.get() else { return };
     let mut guard = live();
     let Some(live) = guard.as_mut() else { return };

@@ -1009,6 +1009,12 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    // NVIDIA Streamline and FidelityFX frame generation are shut down before
+    // the process ends its other threads (so their worker threads are still
+    // alive and none of their locks was left taken) and before their DLLs are
+    // detached (`victory_hle::streamline::shutdown_for_exit`;
+    // `VICTORY_DLSS_TEARDOWN=0` disables).
+    victory_loader::set_before_dll_teardown(victory_hle::streamline::shutdown_for_exit);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();
     // SAFETY: the title image is mapped and bound, and no title thread runs yet.

@@ -4340,6 +4340,14 @@ impl State {
                     painted_at(at);
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                // The write that changed it was not told of here, so it was
+                // not told of the other slots over the same blocks either:
+                // each waits its own turn in `RECHECK_FRAMES` (up to 12
+                // frames after an upload) and shows the stale bytes until
+                // then. Record the range as remapped, which is what a write
+                // the watch did see does: every slot over it is due on the
+                // next pass, so the whole set comes up to date together.
+                crate::descriptor::host::remapped(at as usize, len as usize);
                 if n < 200 || n.is_multiple_of(1000) {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
